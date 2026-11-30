@@ -107,6 +107,12 @@ class ConfigStore:
         return int(self._keys["MeterValueSampleInterval"].value)
 
     @property
+    def connection_timeout(self) -> int:
+        """Seconds a connector may stay Preparing before the incipient use is cancelled
+        (§9.1.6). 0 means never: the spec does not define 0, this is our reading."""
+        return int(self._keys["ConnectionTimeOut"].value)
+
+    @property
     def sampled_measurands(self) -> list[Measurand]:
         """What each periodic MeterValues contains, in the order listed."""
         return [Measurand(name) for name in self._keys["MeterValuesSampledData"].value.split(",")]

@@ -5,4 +5,5 @@ name: b1-software-faulted
 seed: 102
 fleet: ../fleet.yaml
 faults:
+  # `at`: seconds after the charger's first accepted boot.
   - {fault: B1, charger: AMP-DC-003, connector: 1, at: 60}

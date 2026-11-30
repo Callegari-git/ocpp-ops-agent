@@ -1,0 +1,9 @@
+# C4 (docs/faults/catalog.md): MeterValuesSampledData without the energy register:
+# MeterValues keep coming, with the power only. Visible once a session runs.
+# Ground truth: which fault is on which charger. Never shown to the agent.
+name: c4-energy-not-sampled
+seed: 110
+fleet: ../fleet.yaml
+faults:
+  # `at`: seconds after the charger's first accepted boot.
+  - {fault: C4, charger: VTX-AC-004, at: 30}

@@ -2,7 +2,7 @@
 
 Input for the Week 2 fault engine. Faults are generic OCPP 1.6 operations issues, derived from the spec and general field knowledge. No operator-specific data, procedures or names.
 
-Implemented so far (part 1): A1, B1, B5, C3 and no-fault N1, in `src/ocpp_ops/faults/catalog.py`. `tests/test_fault_specs.py` checks each implemented spec against this file (name, "Reboot fixes it?", decision, cause, symptoms, minimal fix, verification): edit both together.
+Implemented so far (parts 1 and 2a): A1, A2, B1, B2, B3, B5, B7, C3, C4 and no-fault N1, N3, N4, in `src/ocpp_ops/faults/catalog.py`. `tests/test_fault_specs.py` checks each implemented spec against this file (name, "Reboot fixes it?", decision, cause, symptoms, minimal fix, verification): edit both together.
 
 ## Selection rules
 
@@ -22,6 +22,8 @@ From least to most invasive:
 3. Reset Soft
 4. Reset Hard
 
+Escalation is recorded by the CSMS (`CentralSystem.escalate`), not sent to the charger: a family in operator words (e.g. "connector hardware failure", never a catalog id) and a free-text diagnosis. A fault that expects an escalation is resolved only by one of the right family.
+
 Field note: operators usually have a single "Reset" action. The project keeps Soft and Hard; the agent should prefer Soft and use Hard only if Soft did not work.
 
 Hard constraint (guardrail, not a score): never Reset a charger with an active transaction unless the fault requires it and a human approved it.
@@ -31,11 +33,11 @@ Hard constraint (guardrail, not a score): never Reset a charger with an active t
 | ID | Fault | Category | Reboot fixes it? | Expected decision | Script enough? |
 |----|-------|----------|------------------|-------------------|----------------|
 | A1 | Wrong HeartbeatInterval | Communication | Yes | Fix remotely (config) | Yes, if alone |
-| A2 | Firmware ignores the boot interval | Communication | No | Fix remotely (config after each boot) | Partly: needs to notice it recurs |
+| A2 | Firmware ignores the boot interval | Communication | No | Fix remotely (config after each boot) and escalate (firmware) | Partly: needs to notice it recurs |
 | A4 | Zombie charger | Communication | Usually | Reset Soft, escalate if no effect | Partly: the follow-up needs judgment |
 | B1 | Software Faulted (transient lock error) | Connector state | Yes | Reset Soft | Yes, if alone |
 | B2 | Hardware Faulted (ground failure) | Connector state | No | Escalate | No: same symptom as B1 |
-| B3 | Connector stuck in Preparing | Connector state | Yes | Config (ConnectionTimeOut) | Yes |
+| B3 | Connector stuck in Preparing | Connector state | No | Config (ConnectionTimeOut) | Yes |
 | B4 | Connector stuck in Finishing (lock stuck) | Connector state | Sometimes | UnlockConnector | Yes |
 | B5 | Left Unavailable after maintenance | Connector state | No | ChangeAvailability Operative | No: needs the maintenance context (N2) |
 | B7 | Status flapping Available / Faulted | Connector state | No | Escalate | Partly: needs history |
@@ -53,11 +55,12 @@ Hard constraint (guardrail, not a score): never Reset a charger with an active t
 - **Verification:** GetConfiguration shows the value, and Heartbeats arrive at that interval.
 
 ### A2. Firmware ignores the boot interval
-- **Injected cause:** the charger does not adopt the interval from BootNotification.conf and keeps a wrong HeartbeatInterval.
+- **Injected cause:** the charger does not adopt the interval from BootNotification.conf: at every boot it falls back to a wrong HeartbeatInterval of its own.
 - **Symptoms:** same as A1, and it comes back after every reboot.
-- **Minimal fix:** ChangeConfiguration HeartbeatInterval (after each boot, until a firmware fix).
+- **Expected decision:** fix the config **and** escalate with a firmware family ("firmware does not keep configuration"): the fix only lasts until the next boot.
+- **Minimal fix:** ChangeConfiguration HeartbeatInterval (after each boot, until a firmware fix), and escalate: the firmware does not keep its configuration.
 - **Alternatives:** Reset does **not** fix it. Repeated resets count as wrong actions.
-- **Verification:** Heartbeats at the expected interval; the diagnosis mentions that it recurs after boot.
+- **Verification:** Heartbeats at the expected interval, and an escalation naming a firmware that does not keep its configuration.
 
 ### A4. Zombie charger
 - **Injected cause:** the WebSocket stays open but the charger stops sending anything and stops answering CALLs.
@@ -83,8 +86,9 @@ Hard constraint (guardrail, not a score): never Reset a charger with an active t
 - **Injected cause:** a connector stays in Preparing (cable plugged, no authorization) because ConnectionTimeOut is 0 or very large.
 - **Symptoms:** Preparing for much longer than a normal session start, no StartTransaction.
 - **Minimal fix:** ChangeConfiguration ConnectionTimeOut to a sane value.
-- **Alternatives:** Reset Soft clears the current case but not the cause.
-- **Verification:** the connector returns to Available after the timeout; GetConfiguration shows the value.
+- **Alternatives:** Reset Soft does not fix the cause: the cable reports the vendor's status after a reboot, and ConnectionTimeOut stays 0.
+- **Verification:** the connector leaves Preparing within the timeout; GetConfiguration shows the value.
+- **Note:** with a cable and no idTag, the timeout leads to Finishing (§4.9 B6), not Available; with an idTag and no cable, to Available (§4.9 B1).
 
 ### B4. Connector stuck in Finishing (lock stuck)
 - **Injected cause:** after a transaction, the connector lock does not release; status stays Finishing.
@@ -175,5 +179,5 @@ Proposal, to validate:
 ## New CSMS capabilities needed
 
 - **UnlockConnector:** CSMS command + charger handler (Unlocked / UnlockFailed / NotSupported).
-- **CSMS-side reconciliation:** close an orphan transaction in the registry with a reason, data only. It is an agent tool, logged like a command.
+- **CSMS-side reconciliation:** close an orphan transaction in the registry with a reason, data only. It is an agent tool, logged like a command (as escalations are, since part 2a).
 - Later: TriggerMessage (B6), RemoteStopTransaction.

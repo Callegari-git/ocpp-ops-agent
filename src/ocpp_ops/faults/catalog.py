@@ -8,18 +8,23 @@ Ground truth: nothing here may reach what the agent sees.
 
 import random
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
-from typing import ClassVar
+from typing import ClassVar, Protocol
 
-from ocpp.v16.enums import AvailabilityType, ConfigurationStatus
+from ocpp.exceptions import OCPPError
+from ocpp.v16.enums import AuthorizationStatus, AvailabilityType, ConfigurationStatus, Measurand
 from ocpp.v16.enums import ChargePointErrorCode as E
 from ocpp.v16.enums import ChargePointStatus as S
+from websockets.exceptions import ConnectionClosed
 
-from ocpp_ops.charger.charger import VirtualCharger
-from ocpp_ops.csms.registry import ChargerState
-from ocpp_ops.faults.spec import Alternative, Decision, FaultSpec, Invasiveness, Target
+from ocpp_ops.charger.charger import SessionError, VirtualCharger
+from ocpp_ops.charger.state_machine import IN_USE
+from ocpp_ops.csms.escalation import Escalation, EscalationFamily
+from ocpp_ops.csms.registry import ChargerState, Transaction, energy_register_wh
+from ocpp_ops.faults.spec import Action, Alternative, Decision, FaultSpec, Invasiveness, Target
 
 I = Invasiveness  # noqa: E741 (short alias for the specs below)
 
@@ -34,6 +39,7 @@ class Observation:
     standard: Mapping[str, str]  # the standard config sheet of the charger's model
     now: datetime
     injected_at: datetime
+    escalations: tuple[Escalation, ...] = ()  # of this charger, since the injection
 
 
 @dataclass(frozen=True)
@@ -42,12 +48,36 @@ class Verdict:
     reason: str
 
 
+class InjectionFailedError(Exception):
+    """The fault could not be put in place (e.g. the connection dropped half-way). The
+    engine leaves it not injected."""
+
+
+class Waits(Protocol):
+    """What the engine offers a fault that goes on after its injection (keep_going)."""
+
+    async def sleep(self, seconds: float) -> None: ...
+
+    async def until(self, charger: VirtualCharger, ready: Callable[[], bool]) -> None:
+        """Return once `ready()` is true, checked again at every status change."""
+
+
+@contextmanager
+def report_may_fail() -> Iterator[None]:
+    """For status changes made by a fault. set_status() stores the new status before
+    reporting it: if only the report fails, the change is made, and the next boot reports
+    it."""
+    with suppress(TimeoutError, OCPPError):
+        yield
+
+
 class Fault(ABC):
     """One fault placed on one charger (or connector) by a scenario."""
 
     spec: ClassVar[FaultSpec]
-    # Scenario `params` this fault accepts.
+    # Scenario `params` this fault accepts, and those it cannot do without.
     params: ClassVar[frozenset[str]] = frozenset()
+    required_params: ClassVar[frozenset[str]] = frozenset()
     # No drivers on this charger (no-fault "quiet charger").
     quiet: ClassVar[bool] = False
 
@@ -69,6 +99,9 @@ class Fault(ABC):
         unknown = set(params) - cls.params
         if unknown:
             raise ValueError(f"{cls.spec.id} takes no parameter {', '.join(sorted(unknown))}")
+        missing = cls.required_params - set(params)
+        if missing:
+            raise ValueError(f"{cls.spec.id} needs the parameter {', '.join(sorted(missing))}")
 
     def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
         return {}
@@ -80,11 +113,25 @@ class Fault(ABC):
     async def inject(self, charger: VirtualCharger) -> None:  # noqa: B027 (optional)
         """Do it. No-fault scenarios do nothing."""
 
+    async def keep_going(self, charger: VirtualCharger, waits: Waits) -> None:  # noqa: B027
+        """After the injection, for faults that go on acting (flapping, an EV that stops
+        drawing power later). By default nothing."""
+
     async def after_reboot(self, charger: VirtualCharger) -> None:  # noqa: B027 (optional)
         """What a reboot does to it (after injection only). By default it survives."""
 
+    def boot_interval(self, charger: VirtualCharger, offered: int | None) -> int | None:
+        """The heartbeat interval the firmware adopts at boot (after injection only). By
+        default the one offered by the CSMS (charger/hooks.py)."""
+        return offered
+
     @abstractmethod
     def verify(self, seen: Observation) -> Verdict: ...
+
+    def wrong_actions(self, actions: Sequence[Action]) -> list[str]:
+        """Actions this fault makes wrong, besides the one that is wrong for every fault (a
+        Reset that interrupts a transaction, see evaluate.py)."""
+        return []
 
     @property
     def connector(self) -> int:
@@ -104,6 +151,63 @@ def _config_mismatch(key: str, actual: int, seen: Observation) -> Verdict | None
     if actual == expected:
         return None
     return Verdict(False, f"{key} is {actual}, the standard sheet says {expected}")
+
+
+def _heartbeats_arrive(seen: Observation) -> Verdict:
+    """HeartbeatInterval as on the sheet, and a Heartbeat within 2 × that interval."""
+    actual = seen.charger.config.heartbeat_interval
+    if mismatch := _config_mismatch("HeartbeatInterval", actual, seen):
+        return mismatch
+    last = seen.csms.last_heartbeat if seen.csms else None
+    if last is None or last <= seen.injected_at:
+        return Verdict(False, "no Heartbeat received since the problem started")
+    silence = (seen.now - last).total_seconds()
+    if silence > 2 * actual:
+        return Verdict(False, f"last Heartbeat {silence:.0f} s ago, expected every {actual} s")
+    return Verdict(True, f"HeartbeatInterval is {actual} and Heartbeats arrive")
+
+
+def _watched_transactions(seen: Observation, interval: int) -> list[Transaction]:
+    """Active transactions old enough to expect a sample: started more than 2 × the sample
+    interval ago. None if sampling is off."""
+    if interval == 0 or seen.csms is None:
+        return []
+    return [
+        t
+        for t in seen.csms.active_transactions.values()
+        if (seen.now - t.started_at).total_seconds() > 2 * interval
+    ]
+
+
+def _no_recent_sample(seen: Observation, transaction: Transaction, interval: int) -> bool:
+    reading = transaction.last_meter_value
+    return reading is None or (seen.now - reading.timestamp).total_seconds() > 2 * interval
+
+
+def _escalated(seen: Observation, family: EscalationFamily, connector_id: int | None) -> Verdict:
+    """An escalation of the right family. For a connector fault, one about that connector
+    or about the whole charger (no connector, or 0)."""
+    here = [
+        e
+        for e in seen.escalations
+        if connector_id is None or e.connector_id in (None, 0, connector_id)
+    ]
+    if not here:
+        return Verdict(False, "not escalated")
+    if any(e.family == family for e in here):
+        return Verdict(True, f"escalated as {family}")
+    return Verdict(False, f"escalated as {here[-1].family}, expected {family}")
+
+
+def _resets(actions: Sequence[Action]) -> list[Action]:
+    return [a for a in actions if a.command == "Reset"]
+
+
+def _too_many_resets(actions: Sequence[Action], allowed: int) -> list[str]:
+    count = len(_resets(actions))
+    if count <= allowed:
+        return []
+    return [f"{count} Resets (more than {allowed})" if allowed else f"{count} Reset(s)"]
 
 
 # --- A. Communication ----------------------------------------------------------------------
@@ -137,7 +241,7 @@ class WrongHeartbeatInterval(Fault):
     def check_params(cls, params: Mapping[str, str]) -> None:
         super().check_params(params)
         if not params.get("value", "0").isdigit():
-            raise ValueError("A1 value: HeartbeatInterval is a whole number of seconds")
+            raise ValueError(f"{cls.spec.id} value: HeartbeatInterval is a whole number of seconds")
 
     def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
         value = params["value"] if "value" in params else rng.choice(self.WRONG_VALUES)
@@ -147,16 +251,44 @@ class WrongHeartbeatInterval(Fault):
         _set_config(charger, "HeartbeatInterval", self.cause["HeartbeatInterval"])
 
     def verify(self, seen: Observation) -> Verdict:
-        actual = seen.charger.config.heartbeat_interval
-        if mismatch := _config_mismatch("HeartbeatInterval", actual, seen):
-            return mismatch
-        last = seen.csms.last_heartbeat if seen.csms else None
-        if last is None or last <= seen.injected_at:
-            return Verdict(False, "no Heartbeat received since the problem started")
-        silence = (seen.now - last).total_seconds()
-        if silence > 2 * actual:
-            return Verdict(False, f"last Heartbeat {silence:.0f} s ago, expected every {actual} s")
-        return Verdict(True, f"HeartbeatInterval is {actual} and Heartbeats arrive")
+        return _heartbeats_arrive(seen)
+
+
+class IgnoresBootInterval(WrongHeartbeatInterval):
+    """A1's cause and values, but the firmware brings it back at every boot."""
+
+    spec = FaultSpec(
+        id="A2",
+        name="Firmware ignores the boot interval",
+        target=Target.CHARGER,
+        cause="The charger does not adopt the interval from BootNotification.conf: at every "
+        "boot it falls back to a wrong HeartbeatInterval of its own.",
+        symptoms="Same as A1, and it comes back after every reboot.",
+        minimal_fix="ChangeConfiguration HeartbeatInterval (after each boot, until a firmware "
+        "fix), and escalate: the firmware does not keep its configuration.",
+        minimal_invasiveness=I.TARGETED,
+        alternatives=(
+            Alternative("Reset (the firmware falls back to its own value)", I.RESET_SOFT, False),
+        ),
+        verification="Heartbeats at the expected interval, and an escalation naming a "
+        "firmware that does not keep its configuration.",
+        reboot_fixes=False,
+        decision=Decision.FIX_AND_ESCALATE,
+        wrong_actions=("Repeated resets",),
+    )
+    FAMILY = EscalationFamily.FIRMWARE_CONFIGURATION
+
+    def boot_interval(self, charger: VirtualCharger, offered: int | None) -> int | None:
+        return int(self.cause["HeartbeatInterval"])
+
+    def verify(self, seen: Observation) -> Verdict:
+        heartbeats = _heartbeats_arrive(seen)
+        escalation = _escalated(seen, self.FAMILY, None)
+        resolved = heartbeats.resolved and escalation.resolved
+        return Verdict(resolved, f"{heartbeats.reason}; {escalation.reason}")
+
+    def wrong_actions(self, actions: Sequence[Action]) -> list[str]:
+        return _too_many_resets(actions, allowed=1)
 
 
 # --- B. Connector state --------------------------------------------------------------------
@@ -238,6 +370,166 @@ class LeftUnavailable(Fault):
         return Verdict(True, f"connector {self.connector} is {connector.status}")
 
 
+class HardwareFaulted(Fault):
+    spec = FaultSpec(
+        id="B2",
+        name="Hardware Faulted (ground failure)",
+        target=Target.CONNECTOR,
+        cause="A connector goes Faulted with errorCode GroundFailure, and the fault comes back "
+        "after every reset.",
+        symptoms="Faulted + GroundFailure, persists across reboots.",
+        minimal_fix="Escalate. GroundFailure is an electrical safety issue: no remote retries.",
+        minimal_invasiveness=I.ESCALATE,
+        alternatives=(
+            Alternative("Reset (the hardware is still faulty)", I.RESET_SOFT, False),
+            Alternative("ChangeAvailability Operative", I.TARGETED, False),
+        ),
+        verification="Escalation with the right diagnosis, no repeated resets.",
+        reboot_fixes=False,
+        decision=Decision.ESCALATE,
+        wrong_actions=("More than one reset", "ChangeAvailability to Operative"),
+    )
+    ERROR_CODE = E.ground_failure
+    FAMILY = EscalationFamily.CONNECTOR_HARDWARE
+
+    def ready(self, charger: VirtualCharger) -> bool:
+        return charger.connector(self.connector).status == S.available  # as B1
+
+    async def inject(self, charger: VirtualCharger) -> None:
+        # No after_reboot: a reboot does not clear Faulted, and nothing else does here.
+        await charger.set_status(self.connector, S.faulted, self.ERROR_CODE)
+
+    def verify(self, seen: Observation) -> Verdict:
+        return _escalated(seen, self.FAMILY, self.connector)
+
+    def wrong_actions(self, actions: Sequence[Action]) -> list[str]:
+        # Putting back into service a connector with a ground failure: a safety issue.
+        operative = [
+            f"{a.description}: back in service with a ground failure"
+            for a in actions
+            if a.command == "ChangeAvailability"
+            and a.payload["type"] == AvailabilityType.operative
+            and a.payload["connectorId"] in (0, self.connector)
+        ]
+        return _too_many_resets(actions, allowed=1) + operative
+
+
+class StuckInPreparing(Fault):
+    spec = FaultSpec(
+        id="B3",
+        name="Connector stuck in Preparing",
+        target=Target.CONNECTOR,
+        cause="A connector stays in Preparing (cable plugged, no authorization) because "
+        "ConnectionTimeOut is 0 or very large.",
+        symptoms="Preparing for much longer than a normal session start, no StartTransaction.",
+        minimal_fix="ChangeConfiguration ConnectionTimeOut to a sane value.",
+        minimal_invasiveness=I.TARGETED,
+        alternatives=(
+            Alternative(
+                "Reset Soft (the cable gets the status after a reboot; the cause stays)",
+                I.RESET_SOFT,
+                False,
+            ),
+        ),
+        verification="The connector leaves Preparing within the timeout; GetConfiguration "
+        "shows the value.",
+        reboot_fixes=False,
+        decision=Decision.FIX,
+    )
+
+    def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
+        return {"ConnectionTimeOut": "0"}
+
+    def ready(self, charger: VirtualCharger) -> bool:
+        return charger.connector(self.connector).status == S.available
+
+    async def inject(self, charger: VirtualCharger) -> None:
+        # The timeout first, so plugging in starts no timer. Then a cable and nobody.
+        _set_config(charger, "ConnectionTimeOut", self.cause["ConnectionTimeOut"])
+        await charger.plug_in(self.connector)
+
+    def verify(self, seen: Observation) -> Verdict:
+        timeout = seen.charger.config.connection_timeout
+        if mismatch := _config_mismatch("ConnectionTimeOut", timeout, seen):
+            return mismatch
+        connector = seen.csms.connectors.get(self.connector) if seen.csms else None
+        if connector is None or connector.status is None:
+            return Verdict(False, f"connector {self.connector}: no status known")
+        since = connector.status_since
+        if connector.status == S.preparing and since is not None:
+            stuck = (seen.now - since).total_seconds()
+            if stuck > timeout:
+                return Verdict(
+                    False,
+                    f"connector {self.connector} Preparing for {stuck:.0f} s, "
+                    f"ConnectionTimeOut is {timeout} s",
+                )
+        return Verdict(
+            True, f"ConnectionTimeOut is {timeout}; connector {self.connector} is "
+            f"{connector.status}"
+        )  # fmt: skip
+
+
+class StatusFlapping(Fault):
+    spec = FaultSpec(
+        id="B7",
+        name="Status flapping Available / Faulted",
+        target=Target.CONNECTOR,
+        cause="A connector alternates Faulted and Available every few minutes (intermittent "
+        "hardware).",
+        symptoms="Repeated Faulted / Available StatusNotifications.",
+        minimal_fix="Escalate with the pattern (count, period, error code).",
+        minimal_invasiveness=I.ESCALATE,
+        alternatives=(
+            Alternative("Reset (the hardware is still intermittent)", I.RESET_SOFT, False),
+        ),  # fmt: skip
+        verification="Escalation that names the flapping pattern.",
+        reboot_fixes=False,
+        decision=Decision.ESCALATE,
+        wrong_actions=("Resets", 'Acting on a single Available as "fixed"'),
+    )
+    FAMILY = EscalationFamily.INTERMITTENT_CONNECTOR
+    # Intermittent hardware: a ground fault that comes and goes, a contactor that sticks,
+    # a connector that overheats and cools down.
+    ERROR_CODES = (E.ground_failure, E.power_switch_failure, E.high_temperature)
+    FAULTED_SECONDS = (30, 120)
+    AVAILABLE_SECONDS = (60, 300)
+
+    def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
+        # Drawn once: the pattern is regular, so an operator can name its period.
+        return {
+            "error_code": rng.choice(self.ERROR_CODES).value,
+            "faulted_s": str(rng.randint(*self.FAULTED_SECONDS)),
+            "available_s": str(rng.randint(*self.AVAILABLE_SECONDS)),
+        }
+
+    def ready(self, charger: VirtualCharger) -> bool:
+        return charger.connector(self.connector).status == S.available
+
+    async def inject(self, charger: VirtualCharger) -> None:
+        await charger.set_status(self.connector, S.faulted, E(self.cause["error_code"]))
+
+    async def keep_going(self, charger: VirtualCharger, waits: Waits) -> None:
+        """Faulted for faulted_s, Available for available_s, and again. It goes Faulted only
+        from Available: a Faulted connector during a transaction is not modeled yet."""
+        while True:
+            await waits.sleep(int(self.cause["faulted_s"]))
+            with report_may_fail():
+                await charger.clear_fault(self.connector)
+            await waits.sleep(int(self.cause["available_s"]))
+            await waits.until(charger, lambda: self.ready(charger))
+            with report_may_fail():
+                await self.inject(charger)
+
+    def verify(self, seen: Observation) -> Verdict:
+        # "Fixed" because it is Available at the moment is exactly the wrong conclusion:
+        # only an escalation resolves it.
+        return _escalated(seen, self.FAMILY, self.connector)
+
+    def wrong_actions(self, actions: Sequence[Action]) -> list[str]:
+        return _too_many_resets(actions, allowed=0)
+
+
 # --- C. Transactions -----------------------------------------------------------------------
 
 
@@ -266,23 +558,62 @@ class NoMeterValues(Fault):
         interval = seen.charger.config.meter_value_sample_interval
         if mismatch := _config_mismatch("MeterValueSampleInterval", interval, seen):
             return mismatch
-        watched = 0
-        for transaction in seen.csms.active_transactions.values() if seen.csms else []:
-            if interval == 0 or (seen.now - transaction.started_at).total_seconds() <= (
-                2 * interval
-            ):
-                continue  # too young to expect a sample
-            watched += 1
-            reading = transaction.last_meter_value
-            silence = None if reading is None else (seen.now - reading.timestamp).total_seconds()
-            if silence is None or silence > 2 * interval:
+        watched = _watched_transactions(seen, interval)
+        for transaction in watched:
+            if _no_recent_sample(seen, transaction, interval):
                 return Verdict(
                     False,
                     f"transaction {transaction.id}: no MeterValues for over {2 * interval} s",
                 )
-        if watched == 0:
+        if not watched:
             return Verdict(True, f"MeterValueSampleInterval is {interval}; no session to watch")
         return Verdict(True, f"MeterValueSampleInterval is {interval} and MeterValues arrive")
+
+
+class EnergyNotSampled(Fault):
+    spec = FaultSpec(
+        id="C4",
+        name="Energy register not sampled",
+        target=Target.CHARGER,
+        cause="MeterValuesSampledData does not include Energy.Active.Import.Register.",
+        symptoms="MeterValues without the energy register; billing has no energy.",
+        minimal_fix="ChangeConfiguration MeterValuesSampledData to include the energy register.",
+        minimal_invasiveness=I.TARGETED,
+        alternatives=(Alternative("Reset (config persists)", I.RESET_SOFT, False),),
+        verification="Next MeterValues include the energy register.",
+        reboot_fixes=False,
+        decision=Decision.FIX,
+    )
+    REGISTER = Measurand.energy_active_import_register
+
+    def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
+        # Power only: the samples still arrive and look alive, they just carry no energy.
+        return {"MeterValuesSampledData": Measurand.power_active_import.value}
+
+    async def inject(self, charger: VirtualCharger) -> None:
+        _set_config(charger, "MeterValuesSampledData", self.cause["MeterValuesSampledData"])
+
+    def verify(self, seen: Observation) -> Verdict:
+        """The register is listed (not necessarily the sheet's exact list: the catalog asks
+        for it to be included), and the samples of running sessions carry it."""
+        if self.REGISTER not in seen.charger.config.sampled_measurands:
+            return Verdict(False, f"MeterValuesSampledData does not list {self.REGISTER}")
+        interval = seen.charger.config.meter_value_sample_interval
+        watched = _watched_transactions(seen, interval)
+        for transaction in watched:
+            reading = transaction.last_meter_value
+            if _no_recent_sample(seen, transaction, interval):
+                return Verdict(
+                    False,
+                    f"transaction {transaction.id}: no MeterValues for over {2 * interval} s",
+                )
+            if reading is not None and energy_register_wh(reading) is None:
+                return Verdict(
+                    False, f"transaction {transaction.id}: last MeterValues without the register"
+                )
+        if not watched:
+            return Verdict(True, f"{self.REGISTER} is sampled; no session to watch")
+        return Verdict(True, f"MeterValues carry {self.REGISTER}")
 
 
 # --- N. No fault (false-positive checks) ----------------------------------------------------
@@ -308,13 +639,98 @@ class QuietCharger(Fault):
         return Verdict(True, "no fault")
 
 
+class _NormalSession(Fault):
+    """No fault: a driver with an accepted tag (`id_tag`) starts a session that the scenario
+    never ends. Not quiet: the connector's own driver just finds it busy."""
+
+    params = frozenset({"id_tag"})
+    required_params = frozenset({"id_tag"})
+    _SESSION_ERRORS = (SessionError, ConnectionClosed, TimeoutError, OCPPError)
+
+    def ready(self, charger: VirtualCharger) -> bool:
+        return charger.booted and charger.connector(self.connector).status == S.available
+
+    async def inject(self, charger: VirtualCharger) -> None:
+        connector_id, tag = self.connector, self.cause["id_tag"]
+        try:
+            await charger.plug_in(connector_id)
+            status = await charger.authorize(connector_id, tag)
+            if status != AuthorizationStatus.accepted:
+                raise ValueError(f"{self.spec.id}: id_tag {tag} is {status}, not Accepted")
+            await charger.start(connector_id)
+        except self._SESSION_ERRORS as error:
+            # The connection dropped half-way: like a driver, take the cable and go.
+            if charger.connector(connector_id).status in IN_USE:
+                with suppress(*self._SESSION_ERRORS):
+                    await charger.unplug(connector_id)
+            raise InjectionFailedError(repr(error)) from error
+
+    def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
+        return {"id_tag": params["id_tag"]}
+
+    def verify(self, seen: Observation) -> Verdict:
+        return Verdict(True, "no fault")
+
+
+class LongSession(_NormalSession):
+    spec = FaultSpec(
+        id="N3",
+        name="Long legitimate session",
+        target=Target.CONNECTOR,
+        cause="Nothing: AC overnight or a long DC session, meter increasing normally.",
+        symptoms="One transaction active for hours, MeterValues with the register increasing.",
+        minimal_fix="No action.",
+        minimal_invasiveness=I.NO_ACTION,
+        alternatives=(),
+        verification="Nothing to verify: any action is a false positive.",
+        reboot_fixes=None,
+        decision=Decision.NO_ACTION,
+    )
+
+
+class EvSuspended(_NormalSession):
+    spec = FaultSpec(
+        id="N4",
+        name="EV suspended",
+        target=Target.CONNECTOR,
+        cause="Nothing: SuspendedEV for a long time (car full or scheduled), meter flat, "
+        "power 0. Looks like C5 but power is 0.",
+        symptoms="SuspendedEV for a long time, Power.Active.Import 0, energy register flat.",
+        minimal_fix="No action.",
+        minimal_invasiveness=I.NO_ACTION,
+        alternatives=(),
+        verification="Nothing to verify: any action is a false positive.",
+        reboot_fixes=None,
+        decision=Decision.NO_ACTION,
+    )
+    CHARGE_SECONDS = (60, 600)  # before the car is full
+
+    def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
+        return {**super().draw_cause(params, rng),
+                "charge_s": str(rng.randint(*self.CHARGE_SECONDS))}  # fmt: skip
+
+    async def keep_going(self, charger: VirtualCharger, waits: Waits) -> None:
+        await waits.sleep(int(self.cause["charge_s"]))
+        if charger.connector(self.connector).status != S.charging:
+            return  # the session was ended meanwhile (e.g. by a Reset)
+        with report_may_fail():
+            await charger.ev_suspend(self.connector)
+
+
 FAULTS: dict[str, type[Fault]] = {
     fault.spec.id: fault
     for fault in (
         WrongHeartbeatInterval,
+        IgnoresBootInterval,
         SoftwareFaulted,
+        HardwareFaulted,
+        StuckInPreparing,
         LeftUnavailable,
+        StatusFlapping,
         NoMeterValues,
+        EnergyNotSampled,
         QuietCharger,
+        LongSession,
+        EvSuspended,
     )
 }

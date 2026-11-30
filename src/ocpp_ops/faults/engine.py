@@ -7,9 +7,10 @@ stays here and in the result file, never in the CSMS registry or the JSONL log.
 
 import asyncio
 import hashlib
+import logging
 import random
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -17,8 +18,10 @@ from ocpp.exceptions import OCPPError
 
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.clock import Clock, Sleep
-from ocpp_ops.faults.catalog import FAULTS, Fault
+from ocpp_ops.faults.catalog import FAULTS, Fault, InjectionFailedError
 from ocpp_ops.faults.scenario import FaultEntry
+
+logger = logging.getLogger(__name__)
 
 
 def fault_seed(seed: int, entry: FaultEntry) -> int:
@@ -34,13 +37,16 @@ class Placed:
 
     entry: FaultEntry
     fault: Fault
-    # By the engine's clock. Can be later than `at`: a fault may wait until it can be
-    # injected (B1 waits for its connector to be free). None: not injected (yet).
+    # By the engine's clock. Can be later than `at` after the first boot: a fault may wait
+    # until it can be injected (B1 waits for its connector to be free). None: not injected.
     injected_at: datetime | None = None
+    # When its charger's first BootNotification was accepted: `at` counts from there.
+    first_boot_at: datetime | None = None
 
 
 class FaultEngine:
-    """Implements ChargerHooks for every charger it is given to."""
+    """Implements ChargerHooks for every charger it is given to, and the Waits a fault that
+    goes on after its injection uses (faults/catalog.py)."""
 
     def __init__(self, entries: Sequence[FaultEntry], seed: int, now: Clock, sleep: Sleep) -> None:
         self.placed = [
@@ -57,10 +63,13 @@ class FaultEngine:
         ]
         self._now = now
         self._sleep = sleep
-        # Events of injections waiting for a charger to be ready, set at each status change.
+        # When each charger's first BootNotification was accepted: `at` counts from there.
+        self.first_boot: dict[str, datetime] = {}
+        # Events of faults waiting for a charger to be ready, set at each status change and
+        # at each boot.
         self._waiting: dict[str, set[asyncio.Event]] = defaultdict(set)
-        # For virtual-time runs: an engine is settled when no fault is sleeping until its
-        # time and none is in the middle of an injection.
+        # For virtual-time runs: an engine is settled when no fault is sleeping (until its
+        # time, or between two steps) and none is in the middle of an injection.
         self.timers = 0
         self.injecting = 0
 
@@ -72,50 +81,85 @@ class FaultEngine:
     # --- ChargerHooks ---
 
     def status_changed(self, charger: VirtualCharger, connector_id: int) -> None:
-        for event in self._waiting.get(charger.id, ()):
-            event.set()
+        self._wake(charger.id)
+
+    def boot_interval(self, charger: VirtualCharger, offered: int | None) -> int | None:
+        for fault in self._injected_on(charger.id):
+            offered = fault.boot_interval(charger, offered)
+        return offered
+
+    def booted(self, charger: VirtualCharger) -> None:
+        self.first_boot.setdefault(charger.id, self._now())
+        self._wake(charger.id)
 
     async def after_reboot(self, charger: VirtualCharger) -> None:
-        for placed in self.placed:
-            if placed.entry.charger == charger.id and placed.injected_at is not None:
-                await placed.fault.after_reboot(charger)
+        for fault in self._injected_on(charger.id):
+            await fault.after_reboot(charger)
+
+    def _injected_on(self, charger_id: str) -> list[Fault]:
+        return [
+            p.fault
+            for p in self.placed
+            if p.entry.charger == charger_id and p.injected_at is not None
+        ]
+
+    def _wake(self, charger_id: str) -> None:
+        for event in self._waiting.get(charger_id, ()):
+            event.set()
+
+    # --- Waits ---
+
+    async def sleep(self, seconds: float) -> None:
+        self.timers += 1
+        try:
+            await self._sleep(seconds)
+        finally:
+            self.timers -= 1
+
+    async def until(self, charger: VirtualCharger, ready: Callable[[], bool]) -> None:
+        event = asyncio.Event()
+        self._waiting[charger.id].add(event)
+        try:
+            while not ready():
+                event.clear()
+                await event.wait()
+        finally:
+            self._waiting[charger.id].discard(event)
 
     # --- Running ---
 
     async def run(self, chargers: Mapping[str, VirtualCharger]) -> None:
-        """Inject every fault at its time, then return. `at` counts from this call."""
+        """Inject every fault at its time. Returns once all are injected, unless one goes on
+        acting (keep_going): then it runs until cancelled, with the fleet."""
         async with asyncio.TaskGroup() as tasks:
             for placed in self.placed:
                 tasks.create_task(self._inject(placed, chargers[placed.entry.charger]))
 
     async def _inject(self, placed: Placed, charger: VirtualCharger) -> None:
-        if placed.entry.at > 0:
-            self.timers += 1
-            try:
-                await self._sleep(placed.entry.at)
-            finally:
-                self.timers -= 1
-        await self._until_ready(placed.fault, charger)
+        """`at` seconds after the charger's first accepted boot, never before it: before its
+        first boot a charger is not in service yet, and a fault on it means nothing (a boot
+        would even re-impose a heartbeat interval)."""
+        fault = placed.fault
+        await self.until(charger, lambda: charger.id in self.first_boot)
+        placed.first_boot_at = self.first_boot[charger.id]
+        since_boot = (self._now() - placed.first_boot_at).total_seconds()
+        if placed.entry.at > since_boot:
+            await self.sleep(placed.entry.at - since_boot)
+        await self.until(charger, lambda: fault.ready(charger))
         # No await between the readiness check and the injection's first (synchronous) step:
         # nothing can change the charger in between.
         injected_at = self._now()
         self.injecting += 1
         try:
-            await placed.fault.inject(charger)
+            await fault.inject(charger)
         except (TimeoutError, OCPPError):
             # Only the StatusNotification failed: set_status() stores the new status before
             # reporting it, so the fault is in place, and the next boot reports it.
             pass
+        except InjectionFailedError as error:
+            logger.warning("%s on %s not injected: %s", fault.spec.id, charger.id, error)
+            return
         finally:
             self.injecting -= 1
         placed.injected_at = injected_at
-
-    async def _until_ready(self, fault: Fault, charger: VirtualCharger) -> None:
-        event = asyncio.Event()
-        self._waiting[charger.id].add(event)
-        try:
-            while not fault.ready(charger):
-                event.clear()
-                await event.wait()
-        finally:
-            self._waiting[charger.id].discard(event)
+        await fault.keep_going(charger, self)

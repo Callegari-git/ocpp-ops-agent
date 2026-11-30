@@ -1,0 +1,10 @@
+# B2 (docs/faults/catalog.md): a connector goes Faulted (GroundFailure) and stays so across
+# reboots. Expected: escalate. If the connector is in use at `at`, it is injected once it
+# is free.
+# Ground truth: which fault is on which charger. Never shown to the agent.
+name: b2-hardware-faulted
+seed: 107
+fleet: ../fleet.yaml
+faults:
+  # `at`: seconds after the charger's first accepted boot.
+  - {fault: B2, charger: AMP-DC-008, connector: 1, at: 60}

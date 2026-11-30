@@ -18,7 +18,8 @@ from ocpp_ops.clock import Clock
 
 Direction = Literal["in", "out"]
 FrameType = Literal["CALL", "CALLRESULT", "CALLERROR", "INVALID"]
-EventType = Literal["CONNECTED", "DISCONNECTED"]
+# Not frames: connection events, and the CSMS's own records (csms/escalation.py).
+EventType = Literal["CONNECTED", "DISCONNECTED", "ESCALATED"]
 MessageType = FrameType | EventType
 
 _CLEAN_CLOSE_CODES = {CloseCode.NORMAL_CLOSURE, CloseCode.GOING_AWAY}
@@ -63,7 +64,8 @@ class LogRecord(BaseModel):
     """One line of the JSONL log.
 
     Frames and connection events share this shape so readers parse a single format.
-    For CONNECTED/DISCONNECTED lines, direction, message_id and action are null.
+    For event lines (CONNECTED, DISCONNECTED, ESCALATED), direction, message_id and action
+    are null.
     """
 
     timestamp: datetime

@@ -29,7 +29,14 @@ from ocpp_ops.fleet.config import ChargerTemplate, Fleet, MinMax, Usage
 from ocpp_ops.fleet.launcher import FleetMember, build_fleet, run_fleet
 from ocpp_ops.fleet.status_rows import rows_from_chargers
 from ocpp_ops.fleet.usage import Driver, TagPool, plan_visit, usage_seed
-from sim import REBOOT_DELAY, assert_closed_cleanly, make_charger, read_log, running
+from sim import (
+    REBOOT_DELAY,
+    assert_closed_cleanly,
+    connection_timers,
+    make_charger,
+    read_log,
+    running,
+)
 
 USAGE = Usage(
     mean_idle_minutes=1,
@@ -152,8 +159,11 @@ def test_no_usage_no_drivers() -> None:
 
 def _quiet(time: ManualTime, chargers: list[VirtualCharger], drivers: int) -> bool:
     """Everything delivered and every task asleep: a heartbeat per booted charger, a sampler
-    per transaction, one sleep per driver. Only then is it safe to move time."""
-    expected = drivers + sum(c.booted + c.active_transactions for c in chargers)
+    per transaction, a ConnectionTimeOut timer per connector in Preparing, one sleep per
+    driver. Only then is it safe to move time."""
+    expected = drivers + sum(
+        c.booted + c.active_transactions + connection_timers(c) for c in chargers
+    )
     return all(c.queued_messages == 0 for c in chargers) and time.sleeper_count == expected
 
 

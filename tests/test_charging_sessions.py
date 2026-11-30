@@ -178,6 +178,41 @@ async def test_ev_unplugged_while_charging(time: ManualTime, sim_csms: CsmsHarne
     assert statuses[-2:] == [("Finishing", "EV side disconnected"), ("Available", None)]
 
 
+@pytest.mark.parametrize("end", ["stop", "unplug"])
+async def test_ev_suspended_keeps_the_transaction_with_a_flat_meter(
+    time: ManualTime, sim_csms: CsmsHarness, end: str
+) -> None:
+    """The EV stops drawing power (battery full): SuspendedEV, samples go on with power 0
+    and the same register, and the session still ends as usual."""
+    charger = make_charger(sim_csms.url, time, max_power_w=POWER_W)
+    async with running(charger, csms=sim_csms):
+        await boot(time, sim_csms, charger)
+        await start_session(time, charger)
+        started_at = time()
+        settled = lambda: settle(time, charger, CHARGING)  # noqa: E731
+        await advance_to(time, started_at + timedelta(seconds=SAMPLE_INTERVAL), settled)
+
+        await charger.ev_suspend(1)
+        await settle(time, charger, CHARGING)  # sampling goes on
+        await advance_to(time, started_at + timedelta(seconds=3 * SAMPLE_INTERVAL), settled)
+
+        assert charger_state(sim_csms).connectors[1].status == S.suspended_ev
+        assert active_transaction(sim_csms).id == 1
+        assert charger.power_w == 0
+        samples = [_sample(r) for r in calls(read_log(sim_csms.log_path), "MeterValues")]
+        assert [s["Energy.Active.Import.Register"] for s in samples] == [str(WH_PER_SAMPLE)] * 3
+        assert [s["Power.Active.Import"] for s in samples] == [str(POWER_W), "0", "0"]
+
+        await (charger.stop(1) if end == "stop" else charger.unplug(1))
+        await settle(time, charger, IDLE)
+        [finished] = charger_state(sim_csms).finished_transactions
+        assert finished.meter_stop == WH_PER_SAMPLE
+        assert finished.stop_reason == (Reason.local if end == "stop" else Reason.ev_disconnected)
+
+        with pytest.raises(SessionError, match="is Finishing|is Available"):
+            await charger.ev_suspend(1)  # only a charging EV can suspend
+
+
 @pytest.mark.parametrize(
     ("id_tag", "expected"),
     [
@@ -212,12 +247,18 @@ async def test_session_actions_check_the_connector_state(
         await boot(time, sim_csms, charger)
 
         with pytest.raises(SessionError, match="is Available"):
-            await charger.authorize(1, ACCEPTED_TAG)  # nothing plugged in
-        with pytest.raises(SessionError, match="is Available"):
             await charger.unplug(1)
         await charger.plug_in(1)
+        with pytest.raises(SessionError, match="already has a cable"):
+            await charger.plug_in(1)
         with pytest.raises(SessionError, match="no accepted idTag"):
             await charger.start(1)
+        # Tag first on connector 2: Preparing, but no cable to start with or to unplug.
+        await charger.authorize(2, ACCEPTED_TAG)
+        with pytest.raises(SessionError, match="no cable"):
+            await charger.start(2)
+        with pytest.raises(SessionError, match="no cable"):
+            await charger.unplug(2)
         with pytest.raises(SessionError, match="no transaction"):
             await charger.stop(1)
         with pytest.raises(ValueError, match="only implements reason Local"):
@@ -463,7 +504,7 @@ async def test_start_while_offline_gets_its_id_after_reconnect(
 
         sim_csms.server.close(close_connections=False)
         drop_connection(charger)
-        await _offline_settle(time, charger, 1)
+        await _offline_settle(time, charger, 2)  # reconnect backoff + ConnectionTimeOut
 
         started_at = time()
         transaction = await charger.start(1)  # offline: StartTransaction is queued

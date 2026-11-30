@@ -4,7 +4,7 @@ import asyncio
 import logging
 import random
 import uuid
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Collection, Coroutine, Mapping
 from contextlib import suppress
 from datetime import datetime, timedelta
 from typing import Any
@@ -62,6 +62,9 @@ DEFAULT_MAX_POWER_W = 11_000
 # Finishing matches §7.7 ("a Transaction has stopped [...] e.g. the cable has not been
 # removed"). Available is a firmware that forgets the cable: a realistic fault.
 PLUGGED_STATUSES_AFTER_REBOOT = frozenset({S.finishing, S.preparing, S.available})
+# Statuses a connector can have during one of our transactions. SuspendedEVSE is never
+# entered by the simulator yet.
+_TRANSACTION_STATUSES = frozenset({S.charging, S.suspended_ev})
 
 
 def charger_endpoint(csms_url: str, charger_id: str) -> str:
@@ -145,11 +148,16 @@ class VirtualCharger:
         self._max_power_w = max_power_w
         self._meters = {i: EnergyMeter(now) for i in range(1, number_of_connectors + 1)}
         self._authorized_tags: dict[int, str] = {}  # accepted idTag, until start()
+        # Connectors with a cable plugged in, as the firmware knows it. A driver can present
+        # a tag first and plug in after, or the other way round (§4.9 A2).
+        self._plugged: set[int] = set()
         self._transactions: dict[int, ChargerTransaction] = {}  # by connector
         self._queue = TransactionQueue()
-        # Set while run() runs: tasks that outlive a connection (meter sampling).
+        # Set while run() runs: tasks that outlive a connection (meter sampling,
+        # ConnectionTimeOut timers).
         self._lifetime_tasks: asyncio.TaskGroup | None = None
         self._sampling_tasks: dict[int, asyncio.Task[None]] = {}  # by connector
+        self._connection_timers: dict[int, asyncio.Task[None]] = {}  # by connector
         # Session state: set while connected, cleared when the connection ends.
         self._websocket: ClientConnection | None = None
         self._charge_point: ChargerChargePoint | None = None
@@ -193,6 +201,9 @@ class VirtualCharger:
 
     def transaction(self, connector_id: int) -> ChargerTransaction | None:
         return self._transactions.get(connector_id)
+
+    def cable_plugged(self, connector_id: int) -> bool:
+        return connector_id in self._plugged
 
     def meter_wh(self, connector_id: int) -> int:
         """The connector's Energy.Active.Import.Register now, in Wh."""
@@ -251,6 +262,7 @@ class VirtualCharger:
         check_transition(connector_id, current.status, status, error_code)
         # Stored before any await, so nothing can interleave between check and update.
         self._connectors[connector_id] = ConnectorState(status, error_code, info)
+        self._watch_connection_timeout(connector_id, previous=current.status)
         if self._hooks is not None:
             self._hooks.status_changed(self, connector_id)
         charge_point = self._charge_point
@@ -282,6 +294,7 @@ class VirtualCharger:
                 # tasks next): from here on, nothing tries to add a task to it.
                 self._lifetime_tasks = None
                 self._sampling_tasks.clear()
+                self._connection_timers.clear()
 
     async def _connect_forever(self) -> None:
         failures = 0
@@ -375,9 +388,13 @@ class VirtualCharger:
             # OCPP 1.6 §4.2: Pending/Rejected, send nothing else and retry after `interval`.
             await self._sleep(response.interval or BOOT_RETRY_FALLBACK_SECONDS)
             response = await charge_point.send(request)
-        if response.interval > 0:
-            # OCPP 1.6 §4.2: on Accepted, `interval` is the heartbeat interval to use.
-            self.config.set_heartbeat_interval(response.interval)
+        # OCPP 1.6 §4.2: on Accepted, `interval` is the heartbeat interval to use (0: none
+        # given, keep ours). The hook is where a firmware can do otherwise.
+        interval = response.interval if response.interval > 0 else None
+        if self._hooks is not None:
+            interval = self._hooks.boot_interval(self, interval)
+        if interval is not None:
+            self.config.set_heartbeat_interval(interval)
         self._booted = True
         self._boot_time = self._now()
         for connector_id in self._connectors:  # connector 0 first, then 1..N
@@ -388,6 +405,8 @@ class VirtualCharger:
         self._sender_task = self._start_session_task(
             lambda: self._deliver_transaction_messages(charge_point)
         )
+        if self._hooks is not None:
+            self._hooks.booted(self)
 
     def _start_session_task(
         self, make: Callable[[], Coroutine[Any, Any, None]]
@@ -440,39 +459,55 @@ class VirtualCharger:
     #
     # Status changes go through set_status() like any other. Normal flow on a connector:
     # plug_in (Available -> Preparing), authorize, start (-> Charging), stop (-> Finishing),
-    # unplug (-> Available).
+    # unplug (-> Available). A driver may also present the tag first, then plug in.
 
     async def plug_in(self, connector_id: int) -> None:
-        """An EV is plugged in: Available -> Preparing (OCPP 1.6 §4.9 A2)."""
-        self._require_status(connector_id, {S.available})
-        await self.set_status(connector_id, S.preparing)
+        """A cable is plugged in: Available -> Preparing (OCPP 1.6 §4.9 A2), or, after a
+        tag presented first, the use goes on in Preparing."""
+        self._require_status(connector_id, {S.available, S.preparing})
+        if connector_id in self._plugged:
+            raise SessionError(f"{self.id}: connector {connector_id} already has a cable")
+        self._plugged.add(connector_id)
+        if self._connectors[connector_id].status == S.available:
+            await self.set_status(connector_id, S.preparing)
 
     async def authorize(self, connector_id: int, id_tag: str) -> AuthorizationStatus:
-        """The driver presents an idTag; the CSMS decides (Authorize, §4.1).
+        """The driver presents an idTag, before or after plugging in; the CSMS decides
+        (Authorize, §4.1).
 
-        Not Accepted: the use ends (back to Available, or Unavailable if that change was
-        scheduled) and nothing starts. The spec has no rule for this case; we end the
-        intended usage (§4.9 B1). Needs a connection: there is no local authorization list
-        or cache.
+        Accepted: the tag is kept until start(); presented first, it starts the use:
+        Available -> Preparing (§4.9 A2). Not Accepted: nothing starts, and a use in
+        progress ends (back to Available, or Unavailable if that change was scheduled). The
+        spec has no rule for this case; we end the intended usage (§4.9 B1). Needs a
+        connection: there is no local authorization list or cache.
         """
-        self._require_status(connector_id, {S.preparing})
+        usable = {S.available, S.preparing}
+        self._require_status(connector_id, usable)
         charge_point = self._charge_point
         if not self._booted or charge_point is None:
             raise SessionError(f"{self.id}: offline, cannot authorize {id_tag}")
         response = await charge_point.send(call.Authorize(id_tag=id_tag))
         status = AuthorizationStatus(response.id_tag_info["status"])
-        if status == AuthorizationStatus.accepted:
-            self._authorized_tags[connector_id] = id_tag
-        else:
-            await self._end_use(connector_id)
+        self._require_status(connector_id, usable)  # it may have changed while we waited
+        in_use = self._connectors[connector_id].status == S.preparing
+        if status != AuthorizationStatus.accepted:
+            if in_use:
+                await self._end_use(connector_id)
+            return status
+        self._authorized_tags[connector_id] = id_tag
+        if not in_use:
+            await self.set_status(connector_id, S.preparing)
         return status
 
     async def start(self, connector_id: int) -> ChargerTransaction:
-        """Charging starts: Preparing -> Charging (§4.9 B3), StartTransaction queued."""
+        """Charging starts: Preparing -> Charging (§4.9 B3), StartTransaction queued.
+        Needs both an accepted tag and a cable."""
         self._require_status(connector_id, {S.preparing})
         id_tag = self._authorized_tags.get(connector_id)
         if id_tag is None:
             raise SessionError(f"{self.id}: connector {connector_id} has no accepted idTag")
+        if connector_id not in self._plugged:
+            raise SessionError(f"{self.id}: connector {connector_id} has no cable plugged in")
         if self._lifetime_tasks is None:
             raise SessionError(f"{self.id}: not running")
         del self._authorized_tags[connector_id]
@@ -503,30 +538,42 @@ class VirtualCharger:
             raise ValueError(f"stop() only implements reason Local, not {reason}")
         await self._stop_transaction(connector_id, reason)
 
+    async def ev_suspend(self, connector_id: int) -> None:
+        """The EV stops drawing power (battery full, or its own charging schedule):
+        Charging -> SuspendedEV (§4.9 C4). The transaction goes on, and so do the samples:
+        power 0, a flat energy register."""
+        self._require_status(connector_id, {S.charging})
+        self._meters[connector_id].set_power(0)
+        await self.set_status(connector_id, S.suspended_ev)
+
     async def unplug(self, connector_id: int) -> None:
         """The cable is removed. During a transaction, that is the EV side disconnecting:
-        StopTransaction with reason EVDisconnected, Charging -> Finishing -> Available (or
-        Unavailable, if that change was scheduled).
+        StopTransaction with reason EVDisconnected, Charging (or SuspendedEV) -> Finishing ->
+        Available (or Unavailable, if that change was scheduled).
 
         §4.9 (StopTransactionOnEVSideDisconnect=true): a Finishing status "SHOULD be send",
         with info "EV side disconnected". The table also allows Charging -> Available (C1);
         we go through Finishing, as that paragraph describes.
         """
-        self._require_status(connector_id, {S.preparing, S.charging, S.finishing})
+        self._require_status(connector_id, {S.preparing, *_TRANSACTION_STATUSES, S.finishing})
+        if connector_id not in self._plugged:
+            raise SessionError(f"{self.id}: connector {connector_id} has no cable plugged in")
         if connector_id in self._transactions:
             await self._stop_transaction(
                 connector_id, Reason.ev_disconnected, info="EV side disconnected"
             )
-        self._authorized_tags.pop(connector_id, None)
         await self._end_use(connector_id)
 
     async def _end_use(self, connector_id: int) -> None:
         """The connector is free again: Available, then any scheduled availability change.
+        Whatever the firmware knew of the use (cable, tag) is gone.
 
         From Finishing, a scheduled Unavailable is applied directly (§4.9 F8), so the
         connector is never shown Available to a new driver in between. Preparing has no
         direct path to Unavailable (B8 is empty): Available first, then Unavailable.
         """
+        self._plugged.discard(connector_id)
+        self._authorized_tags.pop(connector_id, None)
         status = self._connectors[connector_id].status
         direct = status == S.finishing and not self._operative[connector_id]
         await self.set_status(connector_id, S.unavailable if direct else S.available)
@@ -538,7 +585,7 @@ class VirtualCharger:
         transaction = self._transactions.get(connector_id)
         if transaction is None:
             raise SessionError(f"{self.id}: no transaction on connector {connector_id}")
-        self._require_status(connector_id, {S.charging})
+        self._require_status(connector_id, _TRANSACTION_STATUSES)
         del self._transactions[connector_id]
         self._restart_sampling(connector_id)  # no transaction any more: just stops it
         meter = self._meters[connector_id]
@@ -557,12 +604,64 @@ class VirtualCharger:
         finally:
             self._queue_message(transaction, request)
 
-    def _require_status(self, connector_id: int, allowed: set[ChargePointStatus]) -> None:
+    def _require_status(self, connector_id: int, allowed: Collection[ChargePointStatus]) -> None:
         if connector_id not in self._meters:
             raise ValueError(f"{self.id} has no connector {connector_id}")
         status = self._connectors[connector_id].status
         if status not in allowed:
             raise SessionError(f"{self.id}: connector {connector_id} is {status.value}")
+
+    # --- ConnectionTimeOut ---
+
+    def _watch_connection_timeout(self, connector_id: int, previous: ChargePointStatus) -> None:
+        """Called by set_status(): entering Preparing starts the ConnectionTimeOut timer,
+        leaving it cancels the timer. A re-report of Preparing keeps the running one."""
+        status = self._connectors[connector_id].status
+        if status == S.preparing and previous == S.preparing:
+            return
+        self._stop_connection_timer(connector_id)
+        if status == S.preparing:
+            self._start_connection_timer(connector_id)
+
+    def _stop_connection_timer(self, connector_id: int) -> None:
+        timer = self._connection_timers.pop(connector_id, None)
+        if timer is not None:
+            timer.cancel()
+
+    def _start_connection_timer(self, connector_id: int) -> None:
+        """A timer in run()'s TaskGroup, like sampling: it runs offline too."""
+        if self._lifetime_tasks is None or self.config.connection_timeout == 0:
+            return
+        self._connection_timers[connector_id] = self._lifetime_tasks.create_task(
+            self._connection_timeout(connector_id)
+        )
+
+    async def _connection_timeout(self, connector_id: int) -> None:
+        """Preparing for ConnectionTimeOut seconds without the transaction starting. §4.9
+        has one transition for each half of the use that is missing:
+
+        - a tag but no cable: the intended usage ends (B1, §9.1.6 "back to the original
+          state, probably Available"), or Unavailable if that change was scheduled;
+        - a cable but no tag: Finishing (B6, "idTag not presented within timeout") until
+          the cable is removed.
+
+        With both, the transaction is about to start: nothing to cancel.
+        """
+        await self._sleep(self.config.connection_timeout)
+        # Done: the status change below must not cancel this very task.
+        self._connection_timers.pop(connector_id, None)
+        cable = connector_id in self._plugged
+        if cable == (connector_id in self._authorized_tags):
+            return  # both (about to start), or neither (not a use we know of)
+        try:
+            if cable:
+                await self.set_status(connector_id, S.finishing)
+            else:
+                await self._end_use(connector_id)
+        except (TimeoutError, OCPPError) as error:
+            # The status is stored before it is reported: the next boot reports it. Not a
+            # session task, so a failed report must not end the charger's run.
+            logger.warning("%s: connection timeout not reported: %r", self.id, error)
 
     # --- Transaction-related messages ---
 
@@ -705,12 +804,18 @@ class VirtualCharger:
         status = self.config.change(key, value)
         if status != ConfigurationStatus.accepted:
             return status
-        # Both take effect now, not after the current wait.
+        # These take effect now, not after the current wait.
         if key == "HeartbeatInterval":
             self._restart_heartbeat()
         if key == "MeterValueSampleInterval":
             for connector_id in self._transactions:
                 self._restart_sampling(connector_id)
+        if key == "ConnectionTimeOut":
+            # From the change, like the other two: the spec does not say.
+            for connector_id in self.connector_ids[1:]:
+                if self._connectors[connector_id].status == S.preparing:
+                    self._stop_connection_timer(connector_id)
+                    self._start_connection_timer(connector_id)
         return status
 
     def change_availability(
@@ -816,8 +921,9 @@ class VirtualCharger:
         non-volatile, and goes out after the next accepted boot (§5.14). Then the restart:
         authorizations in progress are lost; config, queue, meters and requested
         availability are kept. A connector with a cable still plugged in reports
-        `plugged_status_after_reboot`, and availability changes that were waiting are
-        applied. All of it is reported by the boot's StatusNotifications.
+        `plugged_status_after_reboot`; one in use without a cable (a tag presented, now
+        lost) is Available. Availability changes that were waiting are then applied. All of
+        it is reported by the boot's StatusNotifications.
         """
         for connector_id in list(self._transactions):
             # Soft: already stopped before the reset, unless one started in between.
@@ -831,6 +937,13 @@ class VirtualCharger:
         for connector_id in self.connector_ids[1:]:
             # Only Preparing and Finishing are left: every transaction was stopped above.
             status = self._connectors[connector_id].status
-            if status in IN_USE and status != after:
-                await self.set_status(connector_id, after)
+            if status not in IN_USE:
+                continue
+            if connector_id in self._plugged and after != S.available:
+                if status != after:
+                    await self.set_status(connector_id, after)
+                continue
+            # No cable, or a firmware that forgets it: nothing is left of the use.
+            self._plugged.discard(connector_id)
+            await self.set_status(connector_id, S.available)
         await self.apply_availability()

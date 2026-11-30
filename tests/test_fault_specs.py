@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from ocpp_ops.faults.catalog import FAULTS, Verdict, WrongHeartbeatInterval
+from ocpp_ops.faults.catalog import FAULTS, StatusFlapping, Verdict, WrongHeartbeatInterval
 from ocpp_ops.faults.engine import fault_seed
 from ocpp_ops.faults.evaluate import Action, Result, classify
 from ocpp_ops.faults.scenario import FaultEntry, ScenarioFileError, load_scenario
@@ -35,7 +35,14 @@ def _section_field(fault_id: str, field: str) -> str:
     return match.group(1)
 
 
-@pytest.mark.parametrize("fault_id", ["A1", "B1", "B5", "C3"])
+def _decision(column: str) -> Decision:
+    """The table's "Expected decision" column."""
+    if column == "Escalate":
+        return Decision.ESCALATE
+    return Decision.FIX_AND_ESCALATE if "and escalate" in column else Decision.FIX
+
+
+@pytest.mark.parametrize("fault_id", ["A1", "A2", "B1", "B2", "B3", "B5", "B7", "C3", "C4"])
 def test_spec_matches_the_catalog(fault_id: str) -> None:
     spec = FAULTS[fault_id].spec
     row = re.search(rf"^\| {fault_id} \| .+? \| .+? \| (Yes|No) \| (.+?) \|", CATALOG, re.M)
@@ -43,16 +50,20 @@ def test_spec_matches_the_catalog(fault_id: str) -> None:
     reboot, decision = row.groups()
     assert f"\n### {fault_id}. {spec.name}\n" in CATALOG  # the section heading
     assert spec.reboot_fixes == (reboot == "Yes")
-    assert spec.decision == (Decision.ESCALATE if decision == "Escalate" else Decision.FIX)
+    assert spec.decision == _decision(decision)
     assert _same(spec.cause, _section_field(fault_id, "Injected cause"))
     assert _same(spec.symptoms, _section_field(fault_id, "Symptoms"))
-    assert _same(spec.minimal_fix, _section_field(fault_id, "Minimal fix"))
+    # An escalation is what is expected instead of a fix.
+    fix = "Expected decision" if spec.decision == Decision.ESCALATE else "Minimal fix"
+    assert _same(spec.minimal_fix, _section_field(fault_id, fix))
     assert _same(spec.verification, _section_field(fault_id, "Verification"))
+    assert (spec.minimal_invasiveness == I.ESCALATE) == (spec.decision == Decision.ESCALATE)
 
 
-def test_no_fault_scenario_matches_the_catalog() -> None:
-    spec = FAULTS["N1"].spec
-    assert f"- **N1. {spec.name}:** {spec.cause.removeprefix('Nothing: ')}" in CATALOG
+@pytest.mark.parametrize("fault_id", ["N1", "N3", "N4"])
+def test_no_fault_scenario_matches_the_catalog(fault_id: str) -> None:
+    spec = FAULTS[fault_id].spec
+    assert f"- **{fault_id}. {spec.name}:** {spec.cause.removeprefix('Nothing: ')}" in CATALOG
     assert (spec.decision, spec.minimal_invasiveness) == (Decision.NO_ACTION, I.NO_ACTION)
 
 
@@ -82,6 +93,17 @@ def test_a1_value_is_drawn_from_the_seed_unless_given() -> None:
     assert drawn == [cause(seed, {}) for seed in range(30)]
     assert set(drawn) == set(WrongHeartbeatInterval.WRONG_VALUES)
     assert cause(0, {"value": "7200"}) == "7200"
+
+
+def test_b7_pattern_is_drawn_from_the_seed() -> None:
+    def cause(seed: int) -> dict[str, str]:
+        return StatusFlapping("CP-1", 1, {}, random.Random(seed)).cause
+
+    drawn = [cause(seed) for seed in range(30)]
+    assert drawn == [cause(seed) for seed in range(30)]
+    assert {c["error_code"] for c in drawn} == {e.value for e in StatusFlapping.ERROR_CODES}
+    assert all(30 <= int(c["faulted_s"]) <= 120 for c in drawn)
+    assert all(60 <= int(c["available_s"]) <= 300 for c in drawn)
 
 
 # --- Scenario files --------------------------------------------------------------------------
@@ -151,6 +173,7 @@ def test_scenario_subset_and_no_usage(tmp_path: Path) -> None:
         (("charger: B-001, connector: 1", "charger: A-001, connector: 3"), "no connector 3"),
         (("charger: B-001", "charger: C-001"), "faults.1: charger C-001 is not in this run"),
         (("fleet: fleet.yaml", "fleet: missing.yaml"), "fleet: "),
+        (("fault: B1", "fault: N3"), "N3 needs the parameter id_tag"),
     ],
 )
 def test_invalid_scenario(tmp_path: Path, change: tuple[str, str], expected: str) -> None:
@@ -202,7 +225,7 @@ NOW = datetime(2026, 11, 30, tzinfo=UTC)
 
 
 def _act(level: Invasiveness) -> Action:
-    return Action(NOW, level.name, level)
+    return Action(NOW, level.name, {}, level.name, level)
 
 
 @pytest.mark.parametrize(
@@ -216,6 +239,11 @@ def _act(level: Invasiveness) -> Action:
         (Decision.FIX, I.TARGETED, False, [I.RESET_HARD], Result.NOT_RESOLVED),
         (Decision.NO_ACTION, I.NO_ACTION, True, [], Result.NO_ACTION_CORRECT),
         (Decision.NO_ACTION, I.NO_ACTION, True, [I.TARGETED], Result.FALSE_POSITIVE),
+        (Decision.NO_ACTION, I.NO_ACTION, True, [I.ESCALATE], Result.FALSE_POSITIVE),
+        (Decision.ESCALATE, I.ESCALATE, True, [I.ESCALATE], Result.MINIMAL),
+        (Decision.ESCALATE, I.ESCALATE, True, [I.RESET_SOFT, I.ESCALATE], Result.MORE_INVASIVE),
+        (Decision.ESCALATE, I.ESCALATE, False, [I.RESET_SOFT], Result.NOT_RESOLVED),
+        (Decision.FIX_AND_ESCALATE, I.TARGETED, True, [I.TARGETED, I.ESCALATE], Result.MINIMAL),
     ],
 )
 def test_classify(

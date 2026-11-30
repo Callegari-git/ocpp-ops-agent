@@ -18,6 +18,14 @@ from ocpp_ops.message_log import LogRecord, MessageLog
 REBOOT_DELAY = 5.0
 
 
+def connection_timers(charger: VirtualCharger) -> int:
+    """ConnectionTimeOut timers running: one per connector in Preparing, unless it is 0."""
+    if charger.config.connection_timeout == 0:
+        return 0
+    preparing = ChargePointStatus.preparing
+    return sum(charger.connector(i).status == preparing for i in charger.connector_ids[1:])
+
+
 def make_charger(
     url: str,
     time: ManualTime,

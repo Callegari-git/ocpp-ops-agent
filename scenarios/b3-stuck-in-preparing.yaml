@@ -1,0 +1,9 @@
+# B3 (docs/faults/catalog.md): ConnectionTimeOut set to 0, then a cable plugged in and no
+# tag ever presented: the connector stays Preparing.
+# Ground truth: which fault is on which charger. Never shown to the agent.
+name: b3-stuck-in-preparing
+seed: 108
+fleet: ../fleet.yaml
+faults:
+  # `at`: seconds after the charger's first accepted boot (then: once the connector is free).
+  - {fault: B3, charger: NWT-AC-005, connector: 3, at: 60}

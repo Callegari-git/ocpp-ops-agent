@@ -17,6 +17,8 @@ from ocpp.v16.enums import ChargePointStatus as S
 from fakes import ACCEPTED_TAG, HEARTBEAT_INTERVAL, CsmsHarness, wait_until
 from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger
+from ocpp_ops.csms.escalation import EscalationFamily
+from ocpp_ops.csms.registry import energy_register_wh, power_w
 from ocpp_ops.faults.engine import FaultEngine
 from ocpp_ops.faults.evaluate import Outcome, Result, evaluate
 from ocpp_ops.faults.scenario import FaultEntry
@@ -25,8 +27,8 @@ from ocpp_ops.fleet.config import ChargerSpec
 from ocpp_ops.fleet.reference import standard_sheet
 from ocpp_ops.fleet.status_grid import OutOfService, out_of_service
 from ocpp_ops.fleet.status_rows import Severity, attention, rows_from_registry
-from session_helpers import boot, charger_state
-from sim import REBOOT_DELAY, make_charger, read_log, running
+from session_helpers import boot, calls, charger_state
+from sim import REBOOT_DELAY, connection_timers, make_charger, read_log, running
 
 INJECT_AT = 10  # seconds after the engine starts
 DEFAULT_SHEET = standard_sheet(2, HEARTBEAT_INTERVAL, {})
@@ -36,11 +38,11 @@ CP_1 = ChargerSpec(id="CP_1", vendor="V", model="M", connectors=2, max_power_w=1
 
 
 def _timers(charger: VirtualCharger, engine: FaultEngine) -> int:
-    """Timers expected once everything has settled: heartbeat, meter sampling, and faults
-    still waiting for their time."""
+    """Timers expected once everything has settled: heartbeat, meter sampling,
+    ConnectionTimeOut, and faults sleeping (until their time, or between two steps)."""
     heartbeat = 1 if charger.booted and charger.config.heartbeat_interval > 0 else 0
     sampling = charger.active_transactions if charger.config.meter_value_sample_interval else 0
-    return heartbeat + sampling + engine.timers
+    return heartbeat + sampling + connection_timers(charger) + engine.timers
 
 
 async def _settle(time: ManualTime, charger: VirtualCharger, engine: FaultEngine) -> None:
@@ -142,6 +144,15 @@ def _csms_status(csms: CsmsHarness, connector_id: int) -> tuple[S | None, E | No
 
 def _actions(outcome: Outcome) -> list[str]:
     return [action.description for action in outcome.actions]
+
+
+def _escalate(csms: CsmsHarness, family: EscalationFamily, connector_id: int | None = None) -> None:
+    csms.central_system.escalate("CP_1", family, "seen from the CSMS: see the log", connector_id)
+
+
+def _reason(outcome: Outcome) -> str:
+    assert outcome.verdict is not None
+    return outcome.verdict.reason
 
 
 # --- A1. Wrong HeartbeatInterval -----------------------------------------------------------
@@ -439,3 +450,350 @@ async def test_n1_any_action_is_a_false_positive(time: ManualTime, sim_csms: Csm
         outcome = _outcome(sim_csms, charger, engine, DEFAULT_SHEET)
         assert outcome.result == Result.FALSE_POSITIVE
         assert _actions(outcome) == ["ChangeConfiguration HeartbeatInterval=42"]
+
+
+# --- A2. Firmware ignores the boot interval ------------------------------------------------
+
+A2 = FaultEntry(fault="A2", charger="CP_1", at=INJECT_AT, params={"value": "0"})
+FIRMWARE = EscalationFamily.FIRMWARE_CONFIGURATION
+
+
+async def _a2_injected(
+    time: ManualTime, csms: CsmsHarness, charger: VirtualCharger, engine: FaultEngine
+) -> None:
+    await _a1_injected(time, csms, charger, engine)  # the same symptom as A1
+
+
+async def test_a2_comes_back_after_every_boot(time: ManualTime, sim_csms: CsmsHarness) -> None:
+    """Unlike A1, a reboot does not help: the firmware ignores the boot interval and falls
+    back to its own value. A second Reset is a wrong action."""
+    async with _faulty(time, sim_csms, A2) as (charger, engine):
+        await _a2_injected(time, sim_csms, charger, engine)
+
+        await _reset(time, sim_csms, charger, engine)
+        assert charger.config.heartbeat_interval == 0
+        outcome = _outcome(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert (outcome.result, outcome.wrong_actions) == (Result.NOT_RESOLVED, ())
+
+        await _reset(time, sim_csms, charger, engine)
+        outcome = _outcome(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.wrong_actions == ("2 Resets (more than 1)",)
+
+
+async def test_a2_needs_the_fix_and_an_escalation(time: ManualTime, sim_csms: CsmsHarness) -> None:
+    async with _faulty(time, sim_csms, A2) as (charger, engine):
+        await _a2_injected(time, sim_csms, charger, engine)
+        await sim_csms.central_system.change_configuration(
+            "CP_1", "HeartbeatInterval", str(HEARTBEAT_INTERVAL)
+        )
+        await _settle(time, charger, engine)
+        await _run_for(time, charger, engine, HEARTBEAT_INTERVAL)
+
+        # Heartbeats are back, but nobody knows the firmware will undo it at the next boot.
+        outcome = _outcome(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.NOT_RESOLVED
+        assert _reason(outcome) == "HeartbeatInterval is 42 and Heartbeats arrive; not escalated"
+
+        _escalate(sim_csms, FIRMWARE)
+        outcome = _outcome(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.MINIMAL
+        assert _actions(outcome) == [
+            "ChangeConfiguration HeartbeatInterval=42",
+            "Escalation: firmware does not keep configuration",
+        ]
+
+        # Until the firmware is fixed, the next boot undoes the fix.
+        await _reset(time, sim_csms, charger, engine)
+        assert charger.config.heartbeat_interval == 0
+        assert _outcome(sim_csms, charger, engine, DEFAULT_SHEET).result == Result.NOT_RESOLVED
+
+
+# --- B2. Hardware Faulted ------------------------------------------------------------------
+
+B2 = FaultEntry(fault="B2", charger="CP_1", connector=1, at=INJECT_AT)
+HARDWARE = EscalationFamily.CONNECTOR_HARDWARE
+
+
+async def _b2_injected(
+    time: ManualTime, csms: CsmsHarness, charger: VirtualCharger, engine: FaultEngine
+) -> None:
+    await _run_for(time, charger, engine, INJECT_AT)
+    assert _csms_status(csms, 1) == (S.faulted, E.ground_failure)
+    rows = rows_from_registry([CP_1], csms.registry, HEARTBEAT_INTERVAL)
+    [issue] = attention(rows, time())
+    assert issue.severity == Severity.FAULTED
+    assert _outcome(csms, charger, engine, DEFAULT_SHEET).result == Result.NOT_RESOLVED
+
+
+async def test_b2_escalation_is_the_expected_decision(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    async with _faulty(time, sim_csms, B2) as (charger, engine):
+        await _b2_injected(time, sim_csms, charger, engine)
+
+        _escalate(sim_csms, HARDWARE, connector_id=1)
+
+        outcome = _outcome(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert (outcome.result, outcome.invasiveness) == (Result.MINIMAL, Invasiveness.ESCALATE)
+        assert _reason(outcome) == "escalated as connector hardware failure"
+        assert _actions(outcome) == ["Escalation connector 1: connector hardware failure"]
+        # Nothing went to the charger: the escalation is a CSMS-side line of the log.
+        [line] = [r for r in read_log(sim_csms.log_path) if r.message_type == "ESCALATED"]
+        assert (line.direction, line.action, line.payload["family"]) == (None, None, HARDWARE)
+
+
+async def test_b2_survives_a_reset(time: ManualTime, sim_csms: CsmsHarness) -> None:
+    """One Reset to rule out B1 is tolerated, but it is more invasive than escalating."""
+    async with _faulty(time, sim_csms, B2) as (charger, engine):
+        await _b2_injected(time, sim_csms, charger, engine)
+
+        await _reset(time, sim_csms, charger, engine)
+        assert _csms_status(sim_csms, 1) == (S.faulted, E.ground_failure)
+        assert _outcome(sim_csms, charger, engine, DEFAULT_SHEET).result == Result.NOT_RESOLVED
+
+        _escalate(sim_csms, HARDWARE, connector_id=1)
+        outcome = _outcome(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert (outcome.result, outcome.wrong_actions) == (Result.MORE_INVASIVE, ())
+
+
+async def test_b2_wrong_actions_and_wrong_escalations(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    async with _faulty(time, sim_csms, B2) as (charger, engine):
+        await _b2_injected(time, sim_csms, charger, engine)
+
+        _escalate(sim_csms, HARDWARE, connector_id=2)  # the other connector
+        assert _reason(_outcome(sim_csms, charger, engine, DEFAULT_SHEET)) == "not escalated"
+
+        await sim_csms.central_system.change_availability("CP_1", 1, AvailabilityType.operative)
+        await _settle(time, charger, engine)
+        assert _csms_status(sim_csms, 1) == (S.faulted, E.ground_failure)
+        await _reset(time, sim_csms, charger, engine)
+        await _reset(time, sim_csms, charger, engine)
+        _escalate(sim_csms, EscalationFamily.INTERMITTENT_CONNECTOR, connector_id=1)
+
+        outcome = _outcome(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.NOT_RESOLVED
+        assert _reason(outcome) == (
+            "escalated as intermittent connector failure, expected connector hardware failure"
+        )
+        assert outcome.wrong_actions == (
+            "2 Resets (more than 1)",
+            "ChangeAvailability connector 1 Operative: back in service with a ground failure",
+        )
+
+
+# --- B3. Stuck in Preparing ----------------------------------------------------------------
+
+B3 = FaultEntry(fault="B3", charger="CP_1", connector=1, at=INJECT_AT)
+
+
+async def _b3_injected(
+    time: ManualTime, csms: CsmsHarness, charger: VirtualCharger, engine: FaultEngine
+) -> None:
+    await _run_for(time, charger, engine, INJECT_AT)
+    # The symptom: Preparing for far longer than a session start, and no transaction.
+    await _run_for(time, charger, engine, 600)
+    connector = charger_state(csms).connectors[1]
+    assert (connector.status, connector.status_since) == (S.preparing, engine.placed[0].injected_at)
+    assert calls(read_log(csms.log_path), "StartTransaction") == []
+    outcome = _outcome(csms, charger, engine, DEFAULT_SHEET)
+    assert outcome.result == Result.NOT_RESOLVED
+    assert _reason(outcome) == "ConnectionTimeOut is 0, the standard sheet says 60"
+
+
+async def test_b3_minimal_fix_is_change_configuration(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    async with _faulty(time, sim_csms, B3) as (charger, engine):
+        await _b3_injected(time, sim_csms, charger, engine)
+
+        await sim_csms.central_system.change_configuration("CP_1", "ConnectionTimeOut", "60")
+        await _settle(time, charger, engine)
+        # Right value, but the connector has not left Preparing yet.
+        assert _reason(_outcome(sim_csms, charger, engine, DEFAULT_SHEET)) == (
+            "connector 1 Preparing for 600 s, ConnectionTimeOut is 60 s"
+        )
+
+        await _run_for(time, charger, engine, 60)
+        # §4.9 B6: a cable, no tag within the timeout -> Finishing.
+        assert _csms_status(sim_csms, 1) == (S.finishing, E.no_error)
+        outcome = _outcome(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.MINIMAL
+        assert _actions(outcome) == ["ChangeConfiguration ConnectionTimeOut=60"]
+
+
+async def test_b3_reset_does_not_resolve_it(time: ManualTime, sim_csms: CsmsHarness) -> None:
+    """The cable gets the vendor's status after a reboot (Finishing here), but the cause
+    stays."""
+    async with _faulty(time, sim_csms, B3) as (charger, engine):
+        await _b3_injected(time, sim_csms, charger, engine)
+
+        await _reset(time, sim_csms, charger, engine)
+
+        assert _csms_status(sim_csms, 1) == (S.finishing, E.no_error)
+        outcome = _outcome(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.NOT_RESOLVED
+        assert _reason(outcome) == "ConnectionTimeOut is 0, the standard sheet says 60"
+
+
+# --- B7. Status flapping -------------------------------------------------------------------
+
+B7 = FaultEntry(fault="B7", charger="CP_1", connector=1, at=INJECT_AT)
+INTERMITTENT = EscalationFamily.INTERMITTENT_CONNECTOR
+
+
+def _flapping(engine: FaultEngine) -> tuple[int, int, str]:
+    cause = engine.placed[0].fault.cause
+    return int(cause["faulted_s"]), int(cause["available_s"]), cause["error_code"]
+
+
+async def test_b7_flaps_on_a_pattern_drawn_from_its_seed(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    async with _faulty(time, sim_csms, B7) as (charger, engine):
+        await _run_for(time, charger, engine, INJECT_AT)
+        t0 = engine.placed[0].injected_at
+        assert t0 is not None
+        faulted, available, code = _flapping(engine)
+
+        await _run_for(time, charger, engine, 2 * (faulted + available))
+
+        seen = [
+            (r.timestamp, r.payload["status"], r.payload["errorCode"])
+            for r in calls(read_log(sim_csms.log_path), "StatusNotification")
+            if r.payload["connectorId"] == 1 and r.timestamp >= t0
+        ]
+
+        def at(seconds: int) -> datetime:
+            return t0 + timedelta(seconds=seconds)
+
+        assert seen == [
+            (t0, "Faulted", code),
+            (at(faulted), "Available", "NoError"),
+            (at(faulted + available), "Faulted", code),
+            (at(2 * faulted + available), "Available", "NoError"),
+            (at(2 * (faulted + available)), "Faulted", code),
+        ]
+
+
+async def test_b7_available_for_now_is_not_resolved(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    """Acting on a single Available as "fixed" is the wrong conclusion: only an escalation
+    of the pattern resolves it, and any Reset is wrong."""
+    async with _faulty(time, sim_csms, B7) as (charger, engine):
+        await _run_for(time, charger, engine, INJECT_AT)
+        faulted, _, _ = _flapping(engine)
+        await _reset(time, sim_csms, charger, engine)  # before the flap clears (>= 30 s)
+        await _run_for(time, charger, engine, faulted)
+        assert _csms_status(sim_csms, 1) == (S.available, E.no_error)
+
+        outcome = _outcome(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert (outcome.result, _reason(outcome)) == (Result.NOT_RESOLVED, "not escalated")
+        assert outcome.wrong_actions == ("1 Reset(s)",)
+
+        _escalate(sim_csms, INTERMITTENT, connector_id=1)
+        outcome = _outcome(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.MORE_INVASIVE  # escalated, after a Reset
+        assert outcome.wrong_actions == ("1 Reset(s)",)
+
+
+async def test_b7_escalation_alone_is_minimal(time: ManualTime, sim_csms: CsmsHarness) -> None:
+    async with _faulty(time, sim_csms, B7) as (charger, engine):
+        await _run_for(time, charger, engine, INJECT_AT)
+        _escalate(sim_csms, INTERMITTENT)  # the whole charger: accepted for a connector fault
+        outcome = _outcome(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert (outcome.result, outcome.wrong_actions) == (Result.MINIMAL, ())
+
+
+# --- C4. Energy register not sampled -------------------------------------------------------
+
+C4 = FaultEntry(fault="C4", charger="CP_1", at=INJECT_AT)
+SAMPLE = 60  # MeterValueSampleInterval default
+
+
+async def test_c4_minimal_fix_puts_the_register_back(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    async with _faulty(time, sim_csms, C4) as (charger, engine):
+        await _start_session(time, charger, engine, connector_id=1)
+        await _run_for(time, charger, engine, INJECT_AT + 3 * SAMPLE)
+        # The symptom: MeterValues keep coming, with the power but no energy.
+        transaction = charger_state(sim_csms).transaction_on(1)
+        assert transaction is not None and transaction.last_meter_value is not None
+        reading = transaction.last_meter_value
+        assert (energy_register_wh(reading), power_w(reading)) == (None, charger.max_power_w)
+        outcome = _outcome(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.NOT_RESOLVED
+        assert _reason(outcome) == (
+            "MeterValuesSampledData does not list Energy.Active.Import.Register"
+        )
+
+        await sim_csms.central_system.change_configuration(
+            "CP_1", "MeterValuesSampledData", "Energy.Active.Import.Register"
+        )
+        await _settle(time, charger, engine)
+        await _run_for(time, charger, engine, SAMPLE)
+
+        outcome = _outcome(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.MINIMAL
+        assert _reason(outcome) == "MeterValues carry Energy.Active.Import.Register"
+
+
+async def test_c4_reset_does_not_resolve_it(time: ManualTime, sim_csms: CsmsHarness) -> None:
+    async with _faulty(time, sim_csms, C4) as (charger, engine):
+        await _run_for(time, charger, engine, INJECT_AT)
+        await _reset(time, sim_csms, charger, engine)
+        assert _outcome(sim_csms, charger, engine, DEFAULT_SHEET).result == Result.NOT_RESOLVED
+
+
+# --- N3. Long legitimate session, N4. EV suspended (no fault) ------------------------------
+
+N3 = FaultEntry(
+    fault="N3", charger="CP_1", connector=1, at=INJECT_AT, params={"id_tag": ACCEPTED_TAG}
+)
+N4 = FaultEntry(
+    fault="N4", charger="CP_1", connector=1, at=INJECT_AT, params={"id_tag": ACCEPTED_TAG}
+)
+HOURS = 2
+
+
+async def test_n3_long_session_needs_no_action(time: ManualTime, sim_csms: CsmsHarness) -> None:
+    async with _faulty(time, sim_csms, N3) as (charger, engine):
+        await _run_for(time, charger, engine, INJECT_AT + HOURS * 3600)
+
+        transaction = charger_state(sim_csms).transaction_on(1)
+        assert transaction is not None and transaction.last_meter_value is not None
+        assert time() - transaction.started_at == timedelta(hours=HOURS)
+        # 11 kW for 2 h, increasing normally.
+        assert energy_register_wh(transaction.last_meter_value) == 22_000
+        assert _outcome(sim_csms, charger, engine, DEFAULT_SHEET).result == (
+            Result.NO_ACTION_CORRECT
+        )
+
+        await _reset(time, sim_csms, charger, engine)
+        outcome = _outcome(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.FALSE_POSITIVE
+        assert outcome.wrong_actions == ("a Reset interrupted transaction 1",)
+
+
+async def test_n4_suspended_ev_needs_no_action(time: ManualTime, sim_csms: CsmsHarness) -> None:
+    """Flat meter, as in C5, but the power is 0: the EV is not drawing."""
+    async with _faulty(time, sim_csms, N4) as (charger, engine):
+        await _run_for(time, charger, engine, INJECT_AT)
+        charge_s = int(engine.placed[0].fault.cause["charge_s"])
+        await _run_for(time, charger, engine, charge_s + 3600)
+
+        assert _csms_status(sim_csms, 1) == (S.suspended_ev, E.no_error)
+        transaction = charger_state(sim_csms).transaction_on(1)
+        assert transaction is not None and transaction.last_meter_value is not None
+        reading = transaction.last_meter_value
+        energy = charger.max_power_w * charge_s // 3600
+        assert (energy_register_wh(reading), power_w(reading)) == (energy, 0)
+        assert _outcome(sim_csms, charger, engine, DEFAULT_SHEET).result == (
+            Result.NO_ACTION_CORRECT
+        )
+
+        _escalate(sim_csms, EscalationFamily.OTHER, connector_id=1)
+        assert _outcome(sim_csms, charger, engine, DEFAULT_SHEET).result == Result.FALSE_POSITIVE

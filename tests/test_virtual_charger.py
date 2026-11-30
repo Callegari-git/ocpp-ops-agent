@@ -474,7 +474,7 @@ async def _scenario(seed: int, run_dir: Path) -> tuple[list[tuple[Any, ...]], li
                     await _wait_idle(time, charger, booted=True)
                     time.advance_to_next()
                     await wait_until(lambda: _state(first).last_heartbeat == time())
-                await charger.set_status(1, S.preparing)
+                await charger.set_status(1, S.unavailable)  # one with no timer of its own
                 port = first.port
             await _wait_idle(time, charger, booted=False)
             async with running_csms(time, run_dir / "second.jsonl", port=port) as second:

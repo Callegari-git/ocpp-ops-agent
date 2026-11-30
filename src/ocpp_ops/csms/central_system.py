@@ -26,6 +26,7 @@ from ocpp_ops.csms.commands import (
     GetConfigurationResult,
     ResetResult,
 )
+from ocpp_ops.csms.escalation import Escalation, EscalationFamily, escalation_record
 from ocpp_ops.csms.handlers import CsmsChargePoint
 from ocpp_ops.csms.registry import ConfigurationKey, Registry
 from ocpp_ops.message_log import Connection, LoggingConnection, MessageLog, describe_close
@@ -133,6 +134,24 @@ class CentralSystem:
         return ChangeAvailabilityResult(
             connector_id=connector_id, type=type, status=AvailabilityStatus(response.status)
         )
+
+    def escalate(
+        self,
+        charger_id: str,
+        family: EscalationFamily,
+        diagnosis: str,
+        connector_id: int | None = None,
+    ) -> Escalation:
+        """Hand the charger (or one connector, 0 being the whole charger) over to a human,
+        with a diagnosis. Nothing is sent to the charger: it works even when the charger is
+        offline or silent. Recorded in the JSONL log, the audit trail."""
+        if not diagnosis.strip():
+            raise ValueError("an escalation needs a diagnosis")
+        if connector_id is not None and connector_id < 0:
+            raise ValueError(f"no connector {connector_id}")
+        escalation = Escalation(self._now(), charger_id, connector_id, family, diagnosis)
+        self._log.write(escalation_record(escalation))
+        return escalation
 
     async def _call(self, charger_id: str, request: Any) -> Any:
         """Send one CALL and return the charger's response payload, or raise a CommandError."""

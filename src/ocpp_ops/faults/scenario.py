@@ -26,7 +26,9 @@ class _Strict(BaseModel):
 
 
 class FaultEntry(_Strict):
-    """One fault on one charger (or connector), `at` seconds after the run starts."""
+    """One fault on one charger (or connector), `at` seconds after that charger's first
+    accepted boot (never before it: start-up jitter cannot make a fault hit a charger that
+    has not booted yet). A fault may wait longer for its target to be ready."""
 
     fault: str
     charger: str

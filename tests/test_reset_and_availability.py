@@ -184,8 +184,12 @@ async def test_status_after_reboot_with_a_cable_plugged_in(
     time: ManualTime, sim_csms: CsmsHarness, after: S
 ) -> None:
     """Connector 1 was charging, connector 2 plugged in but not authorized yet: after the
-    reboot both report the vendor's `plugged_status_after_reboot`."""
-    charger = make_charger(sim_csms.url, time, plugged_status_after_reboot=after)
+    reboot both report the vendor's `plugged_status_after_reboot`. ConnectionTimeOut off:
+    only the reboot rule is under test here."""
+    charger = make_charger(
+        sim_csms.url, time, plugged_status_after_reboot=after,
+        initial_config={"ConnectionTimeOut": "0"},
+    )  # fmt: skip
     async with running(charger, csms=sim_csms):
         await boot(time, sim_csms, charger)
         await start_session(time, charger)

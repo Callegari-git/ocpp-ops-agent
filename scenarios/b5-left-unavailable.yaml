@@ -4,4 +4,5 @@ name: b5-left-unavailable
 seed: 105
 fleet: ../fleet.yaml
 faults:
+  # `at`: seconds after the charger's first accepted boot.
   - {fault: B5, charger: NWT-AC-002, connector: 2, at: 60}

@@ -5,4 +5,5 @@ name: c3-no-meter-values
 seed: 103
 fleet: ../fleet.yaml
 faults:
+  # `at`: seconds after the charger's first accepted boot.
   - {fault: C3, charger: VTX-AC-012, at: 30}

@@ -1,0 +1,9 @@
+# B7 (docs/faults/catalog.md): a connector alternates Faulted / Available. Error code and
+# durations are drawn from the fault's own seeded RNG. Expected: escalate.
+# Ground truth: which fault is on which charger. Never shown to the agent.
+name: b7-status-flapping
+seed: 109
+fleet: ../fleet.yaml
+faults:
+  # `at`: seconds after the charger's first accepted boot (then: once the connector is free).
+  - {fault: B7, charger: VTX-AC-015, connector: 2, at: 30}

@@ -9,15 +9,16 @@ import signal
 import sys
 from collections import defaultdict
 from contextlib import suppress
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from fakes import DEFAULT_ID_TAGS, HEARTBEAT_INTERVAL, running_csms, wait_until
+from fakes import ACCEPTED_TAG, DEFAULT_ID_TAGS, HEARTBEAT_INTERVAL, running_csms, wait_until
 from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger
+from ocpp_ops.csms.escalation import EscalationFamily
 from ocpp_ops.faults.catalog import FAULTS, WrongHeartbeatInterval
 from ocpp_ops.faults.engine import FaultEngine
 from ocpp_ops.faults.evaluate import Result, evaluate
@@ -28,7 +29,7 @@ from ocpp_ops.fleet.config import ChargerTemplate, Fleet, MinMax, Usage
 from ocpp_ops.fleet.launcher import FleetMember, build_fleet, run_fleet
 from ocpp_ops.fleet.reference import sheets_by_charger, standard_config
 from ocpp_ops.fleet.usage import TagPool
-from sim import assert_closed_cleanly, read_log
+from sim import assert_closed_cleanly, connection_timers, read_log
 
 JITTER = 10.0
 RUN_SECONDS = 300
@@ -58,16 +59,33 @@ ALL_FAULTS = [
     FaultEntry(fault="C3", charger="B-001", at=35),
     FaultEntry(fault="N1", charger="A-003"),
 ]
+TAG = {"id_tag": ACCEPTED_TAG}
+PART_2A_FAULTS = [
+    FaultEntry(fault="A2", charger="A-001", at=20),
+    FaultEntry(fault="B2", charger="A-002", connector=1, at=25),
+    FaultEntry(fault="B7", charger="A-002", connector=2, at=30),
+    FaultEntry(fault="B3", charger="A-003", connector=1, at=35),
+    FaultEntry(fault="N3", charger="A-003", connector=2, at=15, params=TAG),
+    FaultEntry(fault="C4", charger="B-001", at=20),
+    FaultEntry(fault="N4", charger="B-001", connector=1, at=10, params=TAG),
+]
+# Nobody acts in these runs: every fault is still there, and the no-fault ones were rightly
+# left alone.
+UNTOUCHED = {
+    **dict.fromkeys(["A1", "A2", "B1", "B2", "B3", "B5", "B7", "C3", "C4"], Result.NOT_RESOLVED),
+    **dict.fromkeys(["N1", "N3", "N4"], Result.NO_ACTION_CORRECT),
+}
+FAULT_SETS = pytest.mark.parametrize("faults", [ALL_FAULTS, PART_2A_FAULTS], ids=["part1", "2a"])
 
 
 def _timers(charger: VirtualCharger) -> int:
-    """Timers of one settled charger: its start-up delay until it boots, then heartbeat and
-    meter sampling."""
+    """Timers of one settled charger: its start-up delay until it boots, then heartbeat,
+    meter sampling and ConnectionTimeOut."""
     if not charger.booted:
         return 1
     heartbeat = 1 if charger.config.heartbeat_interval > 0 else 0
     sampling = charger.active_transactions if charger.config.meter_value_sample_interval else 0
-    return heartbeat + sampling
+    return heartbeat + sampling + connection_timers(charger)
 
 
 async def _run(entries: list[FaultEntry], run_dir: Path, seed: int = 7) -> dict[str, Any]:
@@ -134,34 +152,41 @@ async def _stop(*tasks: asyncio.Task[None]) -> None:
 # --- Reproducibility --------------------------------------------------------------------------
 
 
-async def test_same_seed_same_run_faults_included(tmp_path: Path) -> None:
-    first = await _run(ALL_FAULTS, tmp_path / "a")
-    second = await _run(ALL_FAULTS, tmp_path / "b")
+@FAULT_SETS
+async def test_same_seed_same_run_faults_included(tmp_path: Path, faults: list[FaultEntry]) -> None:
+    first = await _run(faults, tmp_path / "a")
+    second = await _run(faults, tmp_path / "b")
 
     assert sorted(first["lines"]) == ["A-001", "A-002", "A-003", "B-001"]
     assert first["lines"] == second["lines"]  # every field, timestamps and message ids
     assert first["truth"] == second["truth"]
 
-    faults = {f["fault"]: f for f in first["truth"]["faults"]}
-    assert faults["A1"]["cause"]["HeartbeatInterval"] in WrongHeartbeatInterval.WRONG_VALUES
-    assert all(f["injected_at"] is not None for f in faults.values())
-    # Nobody acted: every fault is still there, and the quiet charger was rightly left alone.
-    assert {f: faults[f]["outcome"]["result"] for f in faults} == {
-        "A1": Result.NOT_RESOLVED,
-        "B1": Result.NOT_RESOLVED,
-        "B5": Result.NOT_RESOLVED,
-        "C3": Result.NOT_RESOLVED,
-        "N1": Result.NO_ACTION_CORRECT,
-    }
+    truth = {f["fault"]: f for f in first["truth"]["faults"]}
+    assert all(f["injected_at"] is not None for f in truth.values())
+    assert {f: truth[f]["outcome"]["result"] for f in truth} == {f: UNTOUCHED[f] for f in truth}
+    if "A1" in truth:
+        assert truth["A1"]["cause"]["HeartbeatInterval"] in WrongHeartbeatInterval.WRONG_VALUES
 
     path = tmp_path / "ground_truth" / "run.json"
     write_ground_truth(path, first["truth"])
     assert json.loads(path.read_text()) == json.loads(json.dumps(first["truth"]))
 
 
-async def test_adding_a_fault_leaves_the_other_chargers_unchanged(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "added",
+    [
+        FaultEntry(fault="A1", charger="B-001", at=20),
+        # Faults that go on acting after their injection, with timers of their own.
+        FaultEntry(fault="B7", charger="B-001", connector=1, at=20),
+        FaultEntry(fault="N4", charger="B-001", connector=1, at=20, params=TAG),
+    ],
+    ids=lambda entry: entry.fault,
+)
+async def test_adding_a_fault_leaves_the_other_chargers_unchanged(
+    tmp_path: Path, added: FaultEntry
+) -> None:
     one = [FaultEntry(fault="B5", charger="A-002", connector=1, at=30)]
-    more = [*one, FaultEntry(fault="A1", charger="B-001", at=20)]
+    more = [*one, added]
     base = await _run(one, tmp_path / "one")
     extra = await _run(more, tmp_path / "more")
 
@@ -170,6 +195,24 @@ async def test_adding_a_fault_leaves_the_other_chargers_unchanged(tmp_path: Path
         assert extra["lines"][charger_id] == base["lines"][charger_id]
     # The fault already there is injected identically.
     assert extra["truth"]["faults"][0] == base["truth"]["faults"][0]
+
+
+async def test_at_counts_from_the_first_boot(tmp_path: Path) -> None:
+    """Start-up jitter delays each charger's boot: a fault is due `at` seconds after its
+    own charger's first accepted boot, never before it."""
+    run = await _run(ALL_FAULTS, tmp_path)
+    boot_call = ("in", "CALL", "BootNotification")
+    boots = {
+        charger_id: next(line[0] for line in lines if (line[1], line[2], line[4]) == boot_call)
+        for charger_id, lines in run["lines"].items()
+    }
+    for fault in run["truth"]["faults"]:
+        first_boot = datetime.fromisoformat(fault["first_boot_at"])
+        assert first_boot == boots[fault["charger"]]
+        if fault["fault"] in ("A1", "C3"):  # ready at once: injected exactly at `at`
+            injected = datetime.fromisoformat(fault["injected_at"])
+            assert injected - first_boot == timedelta(seconds=fault["after_first_boot_s"])
+    assert len(set(boots.values())) == len(boots)  # the jitter did spread the boots
 
 
 # --- Ground truth stays hidden -------------------------------------------------------------------
@@ -196,20 +239,38 @@ def test_the_guard_patterns_ignore_ocpp_vocabulary() -> None:
     assert _FAULT_IDS.search("fault B5 on A-002") and _ENGINE_WORDS.search("injected at")
 
 
-async def test_agent_visible_surfaces_carry_no_ground_truth(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("faults", "symptoms"),
+    [
+        (ALL_FAULTS, ['"Faulted"', "ConnectorLockFailure", '"Unavailable"']),
+        (PART_2A_FAULTS, ['"Faulted"', "GroundFailure", '"Preparing"', '"Charging"']),
+    ],
+    ids=["part1", "2a"],
+)
+async def test_agent_visible_surfaces_carry_no_ground_truth(
+    tmp_path: Path, faults: list[FaultEntry], symptoms: list[str]
+) -> None:
     """The CSMS registry, the JSONL log and the standard sheet: what the agent may see."""
-    run = await _run(ALL_FAULTS, tmp_path)
+    run = await _run(faults, tmp_path)
     visible = "\n".join(run["visible"])
 
     # The symptoms are there for the agent to find...
-    assert '"Faulted"' in visible and "ConnectorLockFailure" in visible
-    assert '"Unavailable"' in visible
+    for symptom in symptoms:
+        assert symptom in visible, symptom
     # ...but nothing says which fault it is, or that anything was planted.
     assert _FAULT_IDS.findall(visible) == []
     assert _ENGINE_WORDS.findall(visible) == []
     assert SCENARIO_NAME not in visible
     for text in _spec_texts():
         assert text.lower() not in visible.lower(), text
+
+
+def test_escalation_families_carry_no_ground_truth() -> None:
+    """Escalations are written to the JSONL log, which the agent reads: their vocabulary
+    must not name the catalog."""
+    for family in EscalationFamily:
+        assert not _FAULT_IDS.search(family.value), family
+        assert not _ENGINE_WORDS.search(family.value), family
 
 
 # --- Quiet charger (N1) -------------------------------------------------------------------------

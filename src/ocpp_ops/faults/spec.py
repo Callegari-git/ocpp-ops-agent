@@ -4,8 +4,11 @@ Ground truth: nothing here may reach what the agent sees (CSMS registry, JSONL l
 standard config sheet).
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from enum import IntEnum, StrEnum
+from typing import Any
 
 
 class Invasiveness(IntEnum):
@@ -23,6 +26,8 @@ class Decision(StrEnum):
 
     FIX = "fix"
     ESCALATE = "escalate"
+    # Fix what can be fixed remotely, and escalate the cause (e.g. a firmware bug).
+    FIX_AND_ESCALATE = "fix and escalate"
     NO_ACTION = "no action"
 
 
@@ -58,3 +63,14 @@ class FaultSpec:
     decision: Decision
     # Besides the one that applies to every fault: a Reset that interrupts a transaction.
     wrong_actions: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Action:
+    """Something an operator did about a charger, as the CSMS recorded it."""
+
+    at: datetime  # by the CSMS clock
+    command: str  # the OCPP action (e.g. "Reset"), or "Escalation"
+    payload: Mapping[str, Any]
+    description: str  # e.g. "Reset Soft", "ChangeConfiguration HeartbeatInterval=30"
+    invasiveness: Invasiveness

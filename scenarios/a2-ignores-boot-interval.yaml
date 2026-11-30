@@ -1,0 +1,11 @@
+# A2 (docs/faults/catalog.md): a firmware that falls back to its own HeartbeatInterval at
+# every boot. A ChangeConfiguration fixes it until the next reboot; a Reset does not.
+# Expected: fix the config and escalate (firmware).
+# Ground truth: which fault is on which charger. Never shown to the agent.
+name: a2-ignores-boot-interval
+seed: 106
+fleet: ../fleet.yaml
+faults:
+  # `at`: seconds after the charger's first accepted boot. No `value`: drawn from the
+  # fault's own seeded RNG (0, 3600 or 86400 s).
+  - {fault: A2, charger: VTX-AC-009, at: 60}

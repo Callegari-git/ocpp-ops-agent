@@ -1,8 +1,9 @@
 """Was each fault resolved, by which actions, and how invasive were they?
 
-Actions are the state-changing commands the CSMS sent, read from its JSONL log (the audit
-trail): the agent's tools and the rule-based baseline both go through the CSMS, so both are
-counted the same way. Reads (GetConfiguration) are not actions.
+Actions are what the CSMS recorded in its JSONL log (the audit trail): the state-changing
+commands it sent, and escalations. The agent's tools and the rule-based baseline both go
+through the CSMS, so both are counted the same way. Reads (GetConfiguration) are not
+actions.
 """
 
 from collections.abc import Mapping
@@ -13,22 +14,16 @@ from enum import StrEnum
 from ocpp.v16.enums import Reason, ResetType
 
 from ocpp_ops.charger.charger import VirtualCharger
+from ocpp_ops.csms.escalation import ESCALATED, escalations_in_log
 from ocpp_ops.csms.registry import Registry
 from ocpp_ops.faults.catalog import Observation, Verdict
 from ocpp_ops.faults.engine import FaultEngine, Placed
-from ocpp_ops.faults.spec import Decision, Invasiveness
+from ocpp_ops.faults.spec import Action, Decision, Invasiveness
 from ocpp_ops.message_log import LogRecord
 
 _TARGETED_COMMANDS = {"ChangeConfiguration", "ChangeAvailability"}
 _RESET_LEVELS = {ResetType.soft: Invasiveness.RESET_SOFT, ResetType.hard: Invasiveness.RESET_HARD}
 _RESET_STOP_REASONS = {Reason.soft_reset, Reason.hard_reset}
-
-
-@dataclass(frozen=True)
-class Action:
-    at: datetime  # by the CSMS clock
-    description: str  # e.g. "Reset Soft", "ChangeConfiguration HeartbeatInterval=30"
-    invasiveness: Invasiveness
 
 
 class Result(StrEnum):
@@ -52,26 +47,37 @@ class Outcome:
 
 
 def actions_in_log(records: list[LogRecord], charger_id: str, since: datetime) -> list[Action]:
-    """State-changing commands the CSMS sent to this charger since `since`."""
+    """State-changing commands the CSMS sent to this charger, and its escalations, since
+    `since`."""
     actions = []
     for r in records:
-        if (r.charger_id, r.direction, r.message_type) != (charger_id, "out", "CALL"):
+        if r.charger_id != charger_id or r.timestamp < since:
             continue
-        if r.timestamp < since:
+        if r.message_type == ESCALATED:
+            actions.append(_action(r, "Escalation", Invasiveness.ESCALATE))
+        elif (r.direction, r.message_type) != ("out", "CALL") or r.action is None:
             continue
-        if r.action in _TARGETED_COMMANDS:
-            actions.append(Action(r.timestamp, _describe(r), Invasiveness.TARGETED))
+        elif r.action in _TARGETED_COMMANDS:
+            actions.append(_action(r, r.action, Invasiveness.TARGETED))
         elif r.action == "Reset":
-            reset_type = ResetType(r.payload["type"])
-            actions.append(Action(r.timestamp, f"Reset {reset_type}", _RESET_LEVELS[reset_type]))
+            actions.append(_action(r, r.action, _RESET_LEVELS[ResetType(r.payload["type"])]))
     return actions
 
 
-def _describe(record: LogRecord) -> str:
-    payload = record.payload
-    if record.action == "ChangeConfiguration":
+def _action(record: LogRecord, command: str, invasiveness: Invasiveness) -> Action:
+    return Action(record.timestamp, command, record.payload, _describe(command, record.payload),
+                  invasiveness)  # fmt: skip
+
+
+def _describe(command: str, payload: Mapping[str, object]) -> str:
+    if command == "ChangeConfiguration":
         return f"ChangeConfiguration {payload['key']}={payload['value']}"
-    return f"ChangeAvailability connector {payload['connectorId']} {payload['type']}"
+    if command == "ChangeAvailability":
+        return f"ChangeAvailability connector {payload['connectorId']} {payload['type']}"
+    if command == "Reset":
+        return f"Reset {payload['type']}"
+    where = "" if payload["connectorId"] is None else f" connector {payload['connectorId']}"
+    return f"Escalation{where}: {payload['family']}"
 
 
 def wrong_actions_in_log(records: list[LogRecord], charger_id: str, since: datetime) -> list[str]:
@@ -124,17 +130,24 @@ def _outcome(
     charger_id = placed.entry.charger
     if placed.injected_at is None:
         return Outcome(placed, None, (), Invasiveness.NO_ACTION, Result.NOT_INJECTED, ())
+    since = placed.injected_at
     seen = Observation(
-        chargers[charger_id], registry.get(charger_id), sheets[charger_id], now, placed.injected_at
+        chargers[charger_id],
+        registry.get(charger_id),
+        sheets[charger_id],
+        now,
+        since,
+        tuple(escalations_in_log(records, charger_id, since)),
     )
     verdict = placed.fault.verify(seen)
-    actions = actions_in_log(records, charger_id, placed.injected_at)
+    actions = actions_in_log(records, charger_id, since)
     spec = placed.fault.spec
+    wrong = wrong_actions_in_log(records, charger_id, since) + placed.fault.wrong_actions(actions)
     return Outcome(
         placed,
         verdict,
         tuple(actions),
         max((a.invasiveness for a in actions), default=Invasiveness.NO_ACTION),
         classify(spec.decision, spec.minimal_invasiveness, verdict, actions),
-        tuple(wrong_actions_in_log(records, charger_id, placed.injected_at)),
+        tuple(wrong),
     )
