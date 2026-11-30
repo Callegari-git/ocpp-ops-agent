@@ -19,6 +19,7 @@ from ocpp_ops.fleet.status_grid import (
     RED,
     YELLOW,
     cells_per_line,
+    duration_text,
     grid,
     render,
     show_status,
@@ -180,6 +181,94 @@ def test_all_chargers_healthy() -> None:
     assert render(_fleet(3), NOW, 100, color=True).splitlines()[-1] == _paint(
         "All chargers healthy", GREEN
     )
+
+
+# --- Out of service --------------------------------------------------------------------------
+
+U, A = S.unavailable, S.available
+
+
+def _bottom(rows: list[ChargerRow], color: bool = False) -> list[str]:
+    """Everything after the grid."""
+    lines = render(rows, NOW, width=100, color=color).splitlines()
+    return lines[lines.index("", 3) + 1 :]
+
+
+def test_unavailable_alone_is_not_healthy_and_not_a_problem() -> None:
+    """Unavailable may be planned maintenance: neutral, never green, never in Attention."""
+    rows = [row("CP-1"), row("NWT-AC-002", (A, A, U), since_ago={2: 12 * 60 + 5})]
+    expected = [
+        "No problem detected · 1 connector out of service",
+        "Out of service (1)",
+        "  NWT-AC-002  connector 2 Unavailable for 12 min",
+    ]
+    assert _bottom(rows) == expected
+    assert _bottom(rows, color=True) == expected  # no color: neutral
+    assert "healthy" not in render(rows, NOW, 100, color=False)
+
+
+def test_whole_charger_is_one_entry() -> None:
+    """Connector 0 Unavailable: its connectors all follow it, so one line, not N + 1."""
+    rows = [
+        row("CP-1", (U, U, U), since_ago={0: 2 * 3600 + 5 * 60}),
+        row("CP-2", (A, U, U), since_ago={1: 45}),  # duration unknown on connector 2
+    ]
+    assert _bottom(rows) == [
+        "No problem detected · 1 charger, 2 connectors out of service",
+        "Out of service (3)",
+        "  CP-1  whole charger Unavailable for 2 h 05 min",
+        "  CP-2  connector 1 Unavailable for 45 s",
+        "  CP-2  connector 2 Unavailable",
+    ]
+
+
+def test_attention_first_then_out_of_service() -> None:
+    rows = [
+        row("CP-1", (A, U, A), since_ago={1: 600}),
+        row("CP-2", (A, S.faulted, A), errors={1: E.ground_failure}),
+        # Offline: in Attention only; its last statuses may be stale.
+        row("CP-3", (A, U, A), connected=False),
+    ]
+    assert _bottom(rows) == [
+        "Attention (2)",
+        "  CP-3  offline",
+        "  CP-2  connector 1 Faulted (GroundFailure)",
+        "",
+        "Out of service (1)",
+        "  CP-1  connector 1 Unavailable for 10 min",
+    ]
+
+
+def test_out_of_service_is_truncated_after_five() -> None:
+    rows = [row(f"CP-{n}", (A, U), since_ago={1: 30}) for n in range(1, 8)]
+    lines = _bottom(rows)
+    assert lines[0] == "No problem detected · 7 connectors out of service"
+    assert lines[1] == "Out of service (7)"
+    assert lines[2:] == [f"  CP-{n}  connector 1 Unavailable for 30 s" for n in range(1, 6)] + [
+        "  … 2 more"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("seconds", "text"),
+    [(0, "0 s"), (59.9, "59 s"), (60, "1 min"), (3599, "59 min"), (3600, "1 h 00 min"),
+     (90061, "25 h 01 min"), (-3, "0 s")],
+)  # fmt: skip
+def test_duration_text(seconds: float, text: str) -> None:
+    assert duration_text(seconds) == text
+
+
+def test_worst_case_still_fits_100_by_30() -> None:
+    """50 chargers, both lists overflowing."""
+    rows = _fleet(50, connectors=3)
+    rows[:7] = [row(r.charger_id, connected=False) for r in rows[:7]]
+    rows[7:14] = [row(r.charger_id, (A, U, A, A), since_ago={1: 99}) for r in rows[7:14]]
+    lines = render(rows, NOW, width=100, color=True).splitlines()
+    assert "Attention (7)" in lines and "Out of service (7)" in lines
+    assert len(lines) <= 30
+    # The summary line (lines[0]) is left out: with several statuses it is already wider
+    # than 100 columns, before this list existed (ROADMAP open question).
+    assert max(len(_plain(line)) for line in lines[1:]) <= 100
 
 
 # --- Refresh loop --------------------------------------------------------------------------

@@ -73,6 +73,30 @@ def test_connector_zero_is_kept_apart_from_connector_one() -> None:
     assert charger.connectors[1].status == ChargePointStatus.available
 
 
+def test_status_since_survives_a_re_report_and_resets_on_a_change() -> None:
+    """Every boot re-sends all statuses: a re-report must not restart "Unavailable for ..."."""
+    clock = FakeClock()
+    registry = Registry(clock)
+    registry.connect("CP_1")
+    unavailable, available = ChargePointStatus.unavailable, ChargePointStatus.available
+    no_error = ChargePointErrorCode.no_error
+
+    def since() -> datetime | None:
+        state = registry.get("CP_1")
+        assert state is not None
+        return state.connectors[1].status_since
+
+    registry.record_status("CP_1", 1, unavailable, no_error)
+    went_unavailable = clock()
+    assert since() == went_unavailable
+    clock.advance(3600)
+    registry.record_status("CP_1", 1, unavailable, no_error)  # e.g. after a reboot
+    assert since() == went_unavailable
+    clock.advance(60)
+    registry.record_status("CP_1", 1, available, no_error)
+    assert since() == clock()
+
+
 def test_meter_value_keeps_connector_status() -> None:
     registry = Registry(FakeClock())
     registry.connect("CP_1")

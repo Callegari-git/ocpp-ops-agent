@@ -52,8 +52,9 @@ def test_rows_from_registry() -> None:
             True,
             True,
             {
-                0: ConnectorView(S.available, E.no_error),
-                1: ConnectorView(S.faulted, E.ground_failure),
+                # Since when, by the CSMS clock (all reported at the same instant here).
+                0: ConnectorView(S.available, E.no_error, clock()),
+                1: ConnectorView(S.faulted, E.ground_failure, clock()),
                 2: ConnectorView(None),  # not reported yet
             },
             clock(),

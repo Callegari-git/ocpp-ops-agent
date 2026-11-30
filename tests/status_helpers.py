@@ -26,16 +26,21 @@ def row(
     sessions: int = 0,
     power_w: float = 0.0,
     awaiting: int = 0,
+    since_ago: dict[int, float] | None = None,
 ) -> ChargerRow:
-    """`statuses[i]` is connector i's status (connector 0 first). Times are seconds before NOW.
+    """`statuses[i]` is connector i's status (connector 0 first). Times are seconds before NOW;
+    `since_ago[i]`: how long connector i has been in its status (default: unknown).
 
     By default the boot was 10 s ago, or just before the last heartbeat if that is older.
     """
     if boot_ago == "auto":
         boot_ago = 10 if heartbeat_ago is None else max(10, heartbeat_ago + 5)
     errors = errors or {}
+    since_ago = since_ago or {}
     connectors = {
-        i: ConnectorView(status, errors.get(i, E.no_error if status else None))
+        i: ConnectorView(
+            status, errors.get(i, E.no_error if status else None), _ago(since_ago.get(i))
+        )
         for i, status in enumerate(statuses)
     }
     return ChargerRow(

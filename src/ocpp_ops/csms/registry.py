@@ -141,6 +141,10 @@ class ConnectorState(_Model):
     timestamp: datetime | None = None
     # ...and by ours. Comparing the two shows clock drift.
     received_at: datetime | None = None
+    # By our clock: when the connector entered its current status. A re-report of the same
+    # status (every boot re-sends them all) keeps it, so "Unavailable for 3 days" survives
+    # reboots. Derived only from received StatusNotifications.
+    status_since: datetime | None = None
     last_meter_value: MeterReading | None = None
 
 
@@ -244,11 +248,14 @@ class Registry:
         timestamp: datetime | None = None,
     ) -> None:
         connector = self._connector(charger_id, connector_id)
+        received_at = self._now()
+        if status != connector.status:
+            connector.status_since = received_at
         connector.status = status
         connector.error_code = error_code
         connector.info = info
         connector.timestamp = timestamp
-        connector.received_at = self._now()
+        connector.received_at = received_at
 
     def record_meter_value(
         self,

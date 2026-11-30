@@ -7,7 +7,7 @@ Wrong or more invasive fixes are scored too: the evaluation must tell them apart
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from ocpp.v16.enums import AuthorizationStatus, AvailabilityType, ResetType
@@ -23,12 +23,14 @@ from ocpp_ops.faults.scenario import FaultEntry
 from ocpp_ops.faults.spec import Invasiveness
 from ocpp_ops.fleet.config import ChargerSpec
 from ocpp_ops.fleet.reference import standard_sheet
+from ocpp_ops.fleet.status_grid import OutOfService, out_of_service
 from ocpp_ops.fleet.status_rows import Severity, attention, rows_from_registry
 from session_helpers import boot, charger_state
 from sim import REBOOT_DELAY, make_charger, read_log, running
 
 INJECT_AT = 10  # seconds after the engine starts
 DEFAULT_SHEET = standard_sheet(2, HEARTBEAT_INTERVAL, {})
+CP_1 = ChargerSpec(id="CP_1", vendor="V", model="M", connectors=2, max_power_w=11_000)
 
 # --- Helpers -----------------------------------------------------------------------------
 
@@ -154,8 +156,7 @@ async def _a1_injected(time: ManualTime, csms: CsmsHarness, charger: VirtualChar
     assert charger.config.heartbeat_interval == 0
     # The symptom, from the CSMS side: the charger is late with its heartbeats.
     await _run_for(time, charger, engine, 3 * HEARTBEAT_INTERVAL)
-    spec = ChargerSpec(id="CP_1", vendor="V", model="M", connectors=2, max_power_w=11_000)
-    rows = rows_from_registry([spec], csms.registry, HEARTBEAT_INTERVAL)
+    rows = rows_from_registry([CP_1], csms.registry, HEARTBEAT_INTERVAL)
     [issue] = attention(rows, time())
     assert issue.severity == Severity.STALE_HEARTBEAT
     assert _outcome(csms, charger, engine, DEFAULT_SHEET).result == Result.NOT_RESOLVED
@@ -303,6 +304,15 @@ async def _b5_injected(
     assert _csms_status(csms, 1) == (S.unavailable, E.no_error)
     # Set on site: the CSMS sent no ChangeAvailability.
     assert not [r for r in read_log(csms.log_path) if r.action == "ChangeAvailability"]
+    _assert_out_of_service_since(csms, engine.placed[0].injected_at, time())
+
+
+def _assert_out_of_service_since(csms: CsmsHarness, since: datetime | None, now: datetime) -> None:
+    """The live grid: nothing in Attention (it may be planned), but out of service, since
+    the injection."""
+    rows = rows_from_registry([CP_1], csms.registry, HEARTBEAT_INTERVAL)
+    assert attention(rows, now) == []
+    assert out_of_service(rows) == [OutOfService("CP_1", 1, since)]
 
 
 async def test_b5_minimal_fix_is_change_availability(
@@ -327,6 +337,8 @@ async def test_b5_reset_does_not_resolve_it(time: ManualTime, sim_csms: CsmsHarn
         await _reset(time, sim_csms, charger, engine)
         assert _csms_status(sim_csms, 1) == (S.unavailable, E.no_error)
         assert _outcome(sim_csms, charger, engine, DEFAULT_SHEET).result == Result.NOT_RESOLVED
+        # The boot re-reported Unavailable: still out of service since the injection.
+        _assert_out_of_service_since(sim_csms, engine.placed[0].injected_at, time())
 
         # Fixed afterwards: resolved, but the Reset still counts.
         await _make_operative(time, sim_csms, charger, engine)

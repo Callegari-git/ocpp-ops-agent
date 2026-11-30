@@ -7,6 +7,7 @@ color in, text out); show_status() is the refresh loop around it.
 import os
 import shutil
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from typing import TextIO
 
@@ -25,7 +26,7 @@ from ocpp_ops.fleet.status_rows import (
 )
 
 GAP = "  "  # between grid cells
-MAX_ATTENTION_LINES = 5
+MAX_LIST_LINES = 5  # entries per list (Attention, Out of service), then "… N more"
 DOT = "●"
 
 # ANSI SGR color codes (the basic 16 colors work in every terminal). 90 is "bright black",
@@ -59,11 +60,11 @@ _CLEAR_TO_SCREEN_END = "\x1b[J"
 
 
 def render(rows: list[ChargerRow], now: datetime, width: int, color: bool) -> str:
-    """Summary, legend, grid, then the Attention list."""
+    """Summary, legend, grid, then the Attention list and the Out of service list."""
     lines = [summary(rows, now), legend(color), ""]
     lines += grid(rows, width, color)
     lines.append("")
-    lines += attention_lines(attention(rows, now), color)
+    lines += status_lines(attention(rows, now), out_of_service(rows), now, color)
     return "\n".join(lines)
 
 
@@ -119,16 +120,99 @@ def grid(rows: list[ChargerRow], width: int, color: bool) -> list[str]:
     return [GAP.join(cells[i : i + per_line]) for i in range(0, len(cells), per_line)]
 
 
-def attention_lines(issues: list[Issue], color: bool) -> list[str]:
-    if not issues:
+@dataclass(frozen=True)
+class OutOfService:
+    """A connector (or a whole charger) Unavailable: not a problem by itself (it may be
+    planned maintenance), so not in attention(), but not "healthy" either."""
+
+    charger_id: str
+    connector_id: int  # 0: the whole charger
+    since: datetime | None  # None: unknown (charger-side view)
+
+    def describe(self, now: datetime) -> str:
+        what = "whole charger" if self.connector_id == 0 else f"connector {self.connector_id}"
+        text = f"{what} Unavailable"
+        if self.since is not None:
+            text += f" for {duration_text((now - self.since).total_seconds())}"
+        return text
+
+
+def out_of_service(rows: list[ChargerRow]) -> list[OutOfService]:
+    """Unavailable connectors of online chargers, in fleet order. An offline charger is
+    already in Attention, and its statuses may be stale. Connector 0 Unavailable gives one
+    entry for the whole charger: its connectors all follow it."""
+    stopped = []
+    for row in rows:
+        if not row.online:
+            continue
+        unavailable = {
+            i: c.since for i, c in sorted(row.connectors.items()) if c.status == S.unavailable
+        }
+        if 0 in unavailable:
+            stopped.append(OutOfService(row.charger_id, 0, unavailable[0]))
+            continue
+        stopped += [OutOfService(row.charger_id, i, since) for i, since in unavailable.items()]
+    return stopped
+
+
+def duration_text(seconds: float) -> str:
+    """e.g. 45 s, 12 min, 2 h 05 min."""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds} s"
+    if seconds < 3600:
+        return f"{seconds // 60} min"
+    return f"{seconds // 3600} h {seconds % 3600 // 60:02d} min"
+
+
+def status_lines(
+    issues: list[Issue], stopped: list[OutOfService], now: datetime, color: bool
+) -> list[str]:
+    """ "All chargers healthy" only when nothing needs attention and nothing is out of
+    service. Out of service is neutral (no color): it may well be planned."""
+    if not issues and not stopped:
         return [_paint("All chargers healthy", GREEN) if color else "All chargers healthy"]
-    id_width = max(len(issue.charger_id) for issue in issues)
-    lines = [f"Attention ({len(issues)})"]
-    for issue in issues[:MAX_ATTENTION_LINES]:
-        lines.append(f"  {issue.charger_id:<{id_width}}  {issue.describe()}")
-    if len(issues) > MAX_ATTENTION_LINES:
-        lines.append(f"  … {len(issues) - MAX_ATTENTION_LINES} more")
+    if issues:
+        lines = attention_lines(issues)
+        if stopped:
+            lines.append("")
+    else:
+        lines = [f"No problem detected · {_out_of_service_count(stopped)} out of service"]
+    if stopped:
+        lines += _capped(
+            f"Out of service ({len(stopped)})",
+            [(s.charger_id, s.describe(now)) for s in stopped],
+        )
     return lines
+
+
+def attention_lines(issues: list[Issue]) -> list[str]:
+    return _capped(
+        f"Attention ({len(issues)})", [(issue.charger_id, issue.describe()) for issue in issues]
+    )
+
+
+def _capped(title: str, entries: list[tuple[str, str]]) -> list[str]:
+    """A title, then at most MAX_LIST_LINES entries, then "… N more"."""
+    id_width = max(len(charger_id) for charger_id, _ in entries)
+    lines = [title]
+    for charger_id, text in entries[:MAX_LIST_LINES]:
+        lines.append(f"  {charger_id:<{id_width}}  {text}")
+    if len(entries) > MAX_LIST_LINES:
+        lines.append(f"  … {len(entries) - MAX_LIST_LINES} more")
+    return lines
+
+
+def _out_of_service_count(stopped: list[OutOfService]) -> str:
+    """e.g. "1 connector", "2 chargers, 1 connector"."""
+    chargers = sum(1 for s in stopped if s.connector_id == 0)
+    connectors = len(stopped) - chargers
+    parts = [
+        f"{n} {noun}{'' if n == 1 else 's'}"
+        for n, noun in ((chargers, "charger"), (connectors, "connector"))
+        if n
+    ]
+    return ", ".join(parts)
 
 
 def _cell(row: ChargerRow, id_width: int, marks_width: int, color: bool) -> str:

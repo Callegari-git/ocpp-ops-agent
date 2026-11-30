@@ -23,6 +23,9 @@ STALE_HEARTBEAT_INTERVALS = 2
 class ConnectorView:
     status: ChargePointStatus | None  # None: never reported
     error_code: ChargePointErrorCode | None = None
+    # When it entered this status (CSMS view). None on the charger-side view: the charger
+    # keeps no such time.
+    since: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -113,7 +116,7 @@ def _power_w(state: ChargerState) -> tuple[float, int]:
 def _from_registry(connector: ConnectorState | None) -> ConnectorView:
     if connector is None:
         return ConnectorView(None)
-    return ConnectorView(connector.status, connector.error_code)
+    return ConnectorView(connector.status, connector.error_code, connector.status_since)
 
 
 def rows_from_chargers(chargers: list[VirtualCharger]) -> list[ChargerRow]:
