@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import itertools
 import os
 import re
 from contextlib import suppress
@@ -24,6 +25,7 @@ from ocpp_ops.fleet.status_grid import (
     render,
     show_status,
     summary,
+    summary_lines,
 )
 from ocpp_ops.fleet.status_rows import ChargerRow
 from status_helpers import NOW, row
@@ -123,13 +125,32 @@ def test_summary_line() -> None:
         row("C", connected=False, sessions=2, power_w=22_000),
         row("D", booted=False),
     ]
+    # On screen: two lines, each short enough for 100 columns.
+    assert summary_lines(rows, NOW, width=100) == [
+        "12:00:00 UTC · 3/4 connected, 2 booted · 1 session, 7.4 kW",
+        "Connectors: 1 Available · 1 Charging · 1 Faulted",
+    ]
+    # In a pipe: the same as one line, one per refresh.
     assert summary(rows, NOW) == (
-        "12:00:00 UTC  3/4 connected, 2 booted  |  1 session, 7.4 kW"
-        "  |  connectors: 1 Available, 1 Charging, 1 Faulted"
+        "12:00:00 UTC · 3/4 connected, 2 booted · 1 session, 7.4 kW"
+        " · Connectors: 1 Available · 1 Charging · 1 Faulted"
     )
     two = [row("A", sessions=1, power_w=11_000), row("B", sessions=1, power_w=150_000)]
-    assert "|  2 sessions, 161.0 kW  |" in summary(two, NOW)
-    assert summary([row(connected=False)], NOW).endswith("connectors: none online")
+    assert summary_lines(two, NOW, 100)[0].endswith(" · 2 sessions, 161.0 kW")
+    assert summary_lines([row(connected=False)], NOW, 100)[1] == "Connectors: none online"
+
+
+def test_connector_counts_wrap_at_a_separator() -> None:
+    """Every status at once (Suspended* included, which the simulator never produces yet)
+    on a narrow terminal: new lines start under the first count, never mid-count."""
+    every = (S.available, S.available, S.preparing, S.charging, S.suspended_ev,
+             S.suspended_evse, S.finishing, S.unavailable, S.faulted)  # fmt: skip
+    rows = [row("CP", every, errors={8: E.ground_failure})]
+    assert summary_lines(rows, NOW, width=60)[1:] == [
+        "Connectors: 1 Available · 1 Preparing · 1 Charging",
+        "            1 SuspendedEV · 1 SuspendedEVSE · 1 Finishing",
+        "            1 Unavailable · 1 Faulted",
+    ]
 
 
 def test_summary_counts_sessions_without_a_reading_apart() -> None:
@@ -138,9 +159,11 @@ def test_summary_counts_sessions_without_a_reading_apart() -> None:
         row("A", sessions=20, power_w=1_000_000, awaiting=3),
         row("B", sessions=9, power_w=268_000, awaiting=2),
     ]
-    assert "|  29 sessions, 1268.0 kW (5 awaiting first reading)  |" in summary(rows, NOW)
+    [overview, _] = summary_lines(rows, NOW, 100)
+    assert overview.endswith(" · 29 sessions, 1268.0 kW (5 awaiting first reading)")
     just_started = [row("A", sessions=1, awaiting=1)]
-    assert "|  1 session, 0.0 kW (1 awaiting first reading)  |" in summary(just_started, NOW)
+    [overview, _] = summary_lines(just_started, NOW, 100)
+    assert overview.endswith(" · 1 session, 0.0 kW (1 awaiting first reading)")
 
 
 def test_render_layout_with_attention_list() -> None:
@@ -150,9 +173,10 @@ def test_render_layout_with_attention_list() -> None:
         row("CP-3", connected=False),
     ]
     lines = render(rows, NOW, width=100, color=False).splitlines()
-    assert lines[0].startswith("12:00:00 UTC  2/3 connected, 2 booted")
-    assert lines[1].startswith("A Available  B In use")  # legend
-    assert lines[2:] == [
+    assert lines[0].startswith("12:00:00 UTC · 2/3 connected, 2 booted")
+    assert lines[1] == "Connectors: 3 Available · 1 Faulted"
+    assert lines[2].startswith("A Available  B In use")  # legend
+    assert lines[3:] == [
         "",
         "CP-1 AA  CP-2 FA  CP-3 --",
         "",
@@ -191,7 +215,8 @@ U, A = S.unavailable, S.available
 def _bottom(rows: list[ChargerRow], color: bool = False) -> list[str]:
     """Everything after the grid."""
     lines = render(rows, NOW, width=100, color=color).splitlines()
-    return lines[lines.index("", 3) + 1 :]
+    after_legend = lines.index("")
+    return lines[lines.index("", after_legend + 1) + 1 :]
 
 
 def test_unavailable_alone_is_not_healthy_and_not_a_problem() -> None:
@@ -258,17 +283,46 @@ def test_duration_text(seconds: float, text: str) -> None:
     assert duration_text(seconds) == text
 
 
-def test_worst_case_still_fits_100_by_30() -> None:
-    """50 chargers, both lists overflowing."""
-    rows = _fleet(50, connectors=3)
-    rows[:7] = [row(r.charger_id, connected=False) for r in rows[:7]]
-    rows[7:14] = [row(r.charger_id, (A, U, A, A), since_ago={1: 99}) for r in rows[7:14]]
-    lines = render(rows, NOW, width=100, color=True).splitlines()
-    assert "Attention (7)" in lines and "Out of service (7)" in lines
-    assert len(lines) <= 30
-    # The summary line (lines[0]) is left out: with several statuses it is already wider
-    # than 100 columns, before this list existed (ROADMAP open question).
-    assert max(len(_plain(line)) for line in lines[1:]) <= 100
+def _demo_worst_case() -> list[ChargerRow]:
+    """The default fleet's shape (25 x 2, 15 x 1, 10 x 3 connectors, 10-character ids), all
+    online, at its widest: every session drawing (95 sessions, 3680 kW: every connector at
+    full power), every one still awaiting its first reading, the six statuses the simulator
+    produces, and both lists overflowing (7 Faulted, 7 Unavailable for hours)."""
+    in_use = itertools.cycle([S.preparing, S.charging, S.charging, S.finishing])
+    rows: list[ChargerRow] = []
+    for prefix, connectors, count in (("VTX-AC-", 2, 25), ("AMP-DC-", 1, 15), ("NWT-AC-", 3, 10)):
+        for n in range(1, count + 1):
+            k = len(rows)
+            statuses = [A] + [next(in_use) for _ in range(connectors)]
+            errors: dict[int, E] = {}
+            since: dict[int, float] = {}
+            if k < 7:
+                statuses[1], errors = S.faulted, {1: E.connector_lock_failure}
+            elif k < 14:
+                statuses[1], since = U, {1: 23 * 3600 + 59 * 60}
+            elif k % 3 == 0:
+                statuses[1] = A
+            totals = {"sessions": 95, "power_w": 3_680_000, "awaiting": 95} if k == 0 else {}
+            rows.append(row(f"{prefix}{n:03d}", tuple(statuses), errors=errors,
+                            since_ago=since, **totals))  # fmt: skip
+    return rows
+
+
+def test_whole_view_fits_100_by_30_in_the_demo_worst_case() -> None:
+    """Summary included: every line of the screen within 100 columns, 30 lines in all."""
+    lines = render(_demo_worst_case(), NOW, width=100, color=True).splitlines()
+    plain = [_plain(line) for line in lines]
+
+    # It really is the worst case: the long summary parts and both full lists are there.
+    assert plain[0].endswith("95 sessions, 3680.0 kW (95 awaiting first reading)")
+    assert plain[1].startswith("Connectors: ")
+    for status in ("Available", "Preparing", "Charging", "Finishing", "Unavailable", "Faulted"):
+        assert f" {status}" in plain[1]
+    assert "Attention (7)" in plain and "Out of service (7)" in plain
+    assert "  … 2 more" in plain
+
+    assert len(lines) <= 30, len(lines)
+    assert max(len(line) for line in plain) <= 100, max(plain, key=len)
 
 
 # --- Refresh loop --------------------------------------------------------------------------
@@ -312,9 +366,8 @@ async def test_pipe_gets_one_summary_line_per_refresh() -> None:
     out = io.StringIO()  # isatty() is False, like a pipe
     time = await _run_refreshes(out, [row("CP-1")], refreshes=3)
     assert out.getvalue().splitlines() == [
-        "12:00:00 UTC  1/1 connected, 1 booted  |  0 sessions, 0.0 kW  |  connectors: 2 Available",
-        "12:00:01 UTC  1/1 connected, 1 booted  |  0 sessions, 0.0 kW  |  connectors: 2 Available",
-        "12:00:02 UTC  1/1 connected, 1 booted  |  0 sessions, 0.0 kW  |  connectors: 2 Available",
+        f"12:00:0{n} UTC · 1/1 connected, 1 booted · 0 sessions, 0.0 kW · Connectors: 2 Available"
+        for n in range(3)
     ]
     assert time.requested == [1.0, 1.0, 1.0]
 

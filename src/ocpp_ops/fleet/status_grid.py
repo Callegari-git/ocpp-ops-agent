@@ -26,6 +26,8 @@ from ocpp_ops.fleet.status_rows import (
 )
 
 GAP = "  "  # between grid cells
+SEP = " · "  # between the parts of a summary line
+_CONNECTORS = "Connectors: "
 MAX_LIST_LINES = 5  # entries per list (Attention, Out of service), then "… N more"
 DOT = "●"
 
@@ -61,23 +63,53 @@ _CLEAR_TO_SCREEN_END = "\x1b[J"
 
 def render(rows: list[ChargerRow], now: datetime, width: int, color: bool) -> str:
     """Summary, legend, grid, then the Attention list and the Out of service list."""
-    lines = [summary(rows, now), legend(color), ""]
+    lines = [*summary_lines(rows, now, width), legend(color), ""]
     lines += grid(rows, width, color)
     lines.append("")
     lines += status_lines(attention(rows, now), out_of_service(rows), now, color)
     return "\n".join(lines)
 
 
+def summary_lines(rows: list[ChargerRow], now: datetime, width: int) -> list[str]:
+    """The screen's summary: the overview, then the connector counts. Each fits `width`:
+    the counts wrap at a separator if they don't (never with today's demo statuses)."""
+    return [_overview(rows, now), *_wrap(_CONNECTORS, _connector_parts(rows), width)]
+
+
 def summary(rows: list[ChargerRow], now: datetime) -> str:
+    """The same as one line, for pipes (one line per refresh, easy to grep) and the
+    scrollback on exit: no screen width to fit there."""
+    return _overview(rows, now) + SEP + _CONNECTORS + SEP.join(_connector_parts(rows))
+
+
+def _overview(rows: list[ChargerRow], now: datetime) -> str:
+    """e.g. `12:00:00 UTC · 50/50 connected, 50 booted · 41 sessions, 1900.0 kW`."""
     connected = sum(row.connected for row in rows)
     booted = sum(row.online for row in rows)
-    counts = connector_counts(rows)
-    statuses = ", ".join(f"{counts[s]} {s.value}" for s in _STATUS_ORDER if counts.get(s))
     return (
-        f"{now:%H:%M:%S} UTC  {connected}/{len(rows)} connected, {booted} booted"
-        f"  |  {_sessions_text(sessions_and_power(rows))}"
-        f"  |  connectors: {statuses or 'none online'}"
+        f"{now:%H:%M:%S} UTC{SEP}{connected}/{len(rows)} connected, {booted} booted"
+        f"{SEP}{_sessions_text(sessions_and_power(rows))}"
     )
+
+
+def _connector_parts(rows: list[ChargerRow]) -> list[str]:
+    """Non-zero counts in status order, e.g. ["69 Available", "3 Preparing"]."""
+    counts = connector_counts(rows)
+    parts = [f"{counts[s]} {s.value}" for s in _STATUS_ORDER if counts.get(s)]
+    return parts or ["none online"]
+
+
+def _wrap(prefix: str, parts: list[str], width: int) -> list[str]:
+    """`prefix` + parts joined by SEP, starting a new line (indented under the first part)
+    before a part that would go past `width`."""
+    indent = " " * len(prefix)
+    lines = [prefix + parts[0]]
+    for part in parts[1:]:
+        if len(lines[-1] + SEP + part) <= width:
+            lines[-1] += SEP + part
+        else:
+            lines.append(indent + part)
+    return lines
 
 
 def _sessions_text(totals: SessionTotals) -> str:
