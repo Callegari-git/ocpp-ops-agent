@@ -1,0 +1,7 @@
+# B5 (docs/faults/catalog.md): a connector set Unavailable on site and never set back.
+# Ground truth: which fault is on which charger. Never shown to the agent.
+name: b5-left-unavailable
+seed: 105
+fleet: ../fleet.yaml
+faults:
+  - {fault: B5, charger: NWT-AC-002, connector: 2, at: 60}

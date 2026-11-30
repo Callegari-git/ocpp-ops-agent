@@ -1,0 +1,8 @@
+# A1 (docs/faults/catalog.md): one charger stops sending Heartbeats.
+# Ground truth: which fault is on which charger. Never shown to the agent.
+name: a1-wrong-heartbeat
+seed: 101
+fleet: ../fleet.yaml
+faults:
+  # No `value`: drawn from the fault's own seeded RNG (0, 3600 or 86400 s).
+  - {fault: A1, charger: VTX-AC-007, at: 60}

@@ -1,0 +1,229 @@
+"""Fault specs against the catalog, scenario files, the standard config sheet, and the
+scoring rules. No network, no charger running."""
+
+import random
+import re
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from ocpp_ops.faults.catalog import FAULTS, Verdict, WrongHeartbeatInterval
+from ocpp_ops.faults.engine import fault_seed
+from ocpp_ops.faults.evaluate import Action, Result, classify
+from ocpp_ops.faults.scenario import FaultEntry, ScenarioFileError, load_scenario
+from ocpp_ops.faults.spec import Decision, Invasiveness
+from ocpp_ops.fleet.config import load_fleet
+from ocpp_ops.fleet.reference import sheets_by_charger, standard_config
+
+ROOT = Path(__file__).parent.parent
+CATALOG = (ROOT / "docs" / "faults" / "catalog.md").read_text(encoding="utf-8")
+I = Invasiveness  # noqa: E741
+
+# --- Specs mirror the catalog --------------------------------------------------------------
+
+
+def _same(ours: str, catalog: str) -> bool:
+    """Equal, but for the case of the first letter (the catalog's bullets start lowercase)."""
+    return ours[:1].upper() + ours[1:] == catalog[:1].upper() + catalog[1:]
+
+
+def _section_field(fault_id: str, field: str) -> str:
+    section = CATALOG.split(f"### {fault_id}. ", 1)[1].split("\n### ", 1)[0]
+    match = re.search(rf"^- \*\*{field}:\*\* (.+)$", section, re.MULTILINE)
+    assert match, f"{fault_id}: no {field} in the catalog"
+    return match.group(1)
+
+
+@pytest.mark.parametrize("fault_id", ["A1", "B1", "B5", "C3"])
+def test_spec_matches_the_catalog(fault_id: str) -> None:
+    spec = FAULTS[fault_id].spec
+    row = re.search(rf"^\| {fault_id} \| .+? \| .+? \| (Yes|No) \| (.+?) \|", CATALOG, re.M)
+    assert row, f"{fault_id}: no row in the catalog table"
+    reboot, decision = row.groups()
+    assert f"\n### {fault_id}. {spec.name}\n" in CATALOG  # the section heading
+    assert spec.reboot_fixes == (reboot == "Yes")
+    assert spec.decision == (Decision.ESCALATE if decision == "Escalate" else Decision.FIX)
+    assert _same(spec.cause, _section_field(fault_id, "Injected cause"))
+    assert _same(spec.symptoms, _section_field(fault_id, "Symptoms"))
+    assert _same(spec.minimal_fix, _section_field(fault_id, "Minimal fix"))
+    assert _same(spec.verification, _section_field(fault_id, "Verification"))
+
+
+def test_no_fault_scenario_matches_the_catalog() -> None:
+    spec = FAULTS["N1"].spec
+    assert f"- **N1. {spec.name}:** {spec.cause.removeprefix('Nothing: ')}" in CATALOG
+    assert (spec.decision, spec.minimal_invasiveness) == (Decision.NO_ACTION, I.NO_ACTION)
+
+
+def test_every_alternative_is_scored_on_the_catalog_scale() -> None:
+    for fault in FAULTS.values():
+        for alternative in fault.spec.alternatives:
+            assert isinstance(alternative.invasiveness, Invasiveness)
+
+
+# --- Seeded causes ---------------------------------------------------------------------------
+
+
+def test_fault_seed_is_stable_and_per_target() -> None:
+    a1 = FaultEntry(fault="A1", charger="CP-1")
+    assert fault_seed(7, a1) == fault_seed(7, a1)
+    assert fault_seed(7, a1) != fault_seed(8, a1)
+    assert fault_seed(7, a1) != fault_seed(7, FaultEntry(fault="A1", charger="CP-2"))
+    assert fault_seed(7, a1) != fault_seed(7, FaultEntry(fault="C3", charger="CP-1"))
+
+
+def test_a1_value_is_drawn_from_the_seed_unless_given() -> None:
+    def cause(seed: int, params: dict[str, str]) -> str:
+        fault = WrongHeartbeatInterval("CP-1", None, params, random.Random(seed))
+        return fault.cause["HeartbeatInterval"]
+
+    drawn = [cause(seed, {}) for seed in range(30)]
+    assert drawn == [cause(seed, {}) for seed in range(30)]
+    assert set(drawn) == set(WrongHeartbeatInterval.WRONG_VALUES)
+    assert cause(0, {"value": "7200"}) == "7200"
+
+
+# --- Scenario files --------------------------------------------------------------------------
+
+FLEET = """
+seed: 1
+heartbeat_interval: 30
+startup_jitter_seconds: 5
+charger_config: {MeterValueSampleInterval: 10}
+templates:
+  - {id_prefix: A-, vendor: V, model: M, connectors: 2, count: 2, current: AC}
+  - {id_prefix: B-, vendor: W, model: N, connectors: 1, count: 1, current: DC}
+usage:
+  mean_idle_minutes: 3
+  charge_minutes: {min: 1, max: 6}
+  driver_stop_share: 0.5
+  stay_after_stop_minutes: {min: 0, max: 1}
+  refused_tag_share: 0.1
+"""
+
+SCENARIO = """
+name: test
+seed: 99
+fleet: fleet.yaml
+faults:
+  - {fault: A1, charger: A-001, at: 30, params: {value: 0}}
+  - {fault: B1, charger: B-001, connector: 1, at: 10}
+"""
+
+
+def _scenario(tmp_path: Path, text: str) -> Path:
+    (tmp_path / "fleet.yaml").write_text(FLEET)
+    path = tmp_path / "scenario.yaml"
+    path.write_text(text)
+    return path
+
+
+def test_scenario_loads_with_its_seed_and_fleet(tmp_path: Path) -> None:
+    loaded = load_scenario(_scenario(tmp_path, SCENARIO))
+    assert loaded.fleet.seed == 99  # the scenario's, not the fleet file's
+    assert loaded.fleet.usage is not None  # kept unless the scenario says `usage: false`
+    assert [s.id for s in loaded.chargers()] == ["A-001", "A-002", "B-001"]
+    a1, b1 = loaded.scenario.faults
+    assert (a1.fault, a1.charger, a1.connector, a1.at, a1.params) == (
+        "A1", "A-001", None, 30, {"value": "0"},  # YAML's 0, as an OCPP string
+    )  # fmt: skip
+    assert (b1.connector, b1.params) == (1, {})
+
+
+def test_scenario_subset_and_no_usage(tmp_path: Path) -> None:
+    text = SCENARIO + "chargers: [B-001, A-001]\nusage: false\n"
+    loaded = load_scenario(_scenario(tmp_path, text))
+    assert [s.id for s in loaded.chargers()] == ["A-001", "B-001"]  # fleet order
+    assert loaded.fleet.usage is None
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        (("fault: A1", "fault: Z9"), "unknown fault Z9"),
+        (("connector: 1, ", ""), "B1 is placed on a connector"),
+        (("charger: A-001,", "charger: A-001, connector: 1,"), "A1 is placed on a whole charger"),
+        (("{value: 0}", "{value: abc}"), "HeartbeatInterval is a whole number"),
+        (("{value: 0}", "{valeur: 0}"), "A1 takes no parameter valeur"),
+        (("at: 30", "at: -1"), "faults.0.at"),
+        (("seed: 99", "seed: 99\nsede: 1"), "sede: Extra inputs"),
+        (("charger: B-001, connector: 1", "charger: A-001, connector: 3"), "no connector 3"),
+        (("charger: B-001", "charger: C-001"), "faults.1: charger C-001 is not in this run"),
+        (("fleet: fleet.yaml", "fleet: missing.yaml"), "fleet: "),
+    ],
+)
+def test_invalid_scenario(tmp_path: Path, change: tuple[str, str], expected: str) -> None:
+    with pytest.raises(ScenarioFileError) as error:
+        load_scenario(_scenario(tmp_path, SCENARIO.replace(*change)))
+    assert expected in str(error.value)
+
+
+def test_fault_on_a_charger_left_out_of_the_run(tmp_path: Path) -> None:
+    with pytest.raises(ScenarioFileError, match="charger A-001 is not in this run"):
+        load_scenario(_scenario(tmp_path, SCENARIO + "chargers: [B-001]\n"))
+    with pytest.raises(ScenarioFileError, match="not in the fleet: X-1"):
+        load_scenario(_scenario(tmp_path, SCENARIO + "chargers: [X-1]\n"))
+
+
+def test_the_same_fault_twice_on_one_target(tmp_path: Path) -> None:
+    text = SCENARIO + "  - {fault: A1, charger: A-001, at: 60}\n"
+    with pytest.raises(ScenarioFileError, match="placed twice: A1 on A-001"):
+        load_scenario(_scenario(tmp_path, text))
+
+
+@pytest.mark.parametrize("path", sorted((ROOT / "scenarios").glob("*.yaml")), ids=lambda p: p.stem)
+def test_example_scenarios_load(path: Path) -> None:
+    loaded = load_scenario(path)
+    assert loaded.scenario.name == path.stem
+    assert loaded.scenario.faults
+
+
+# --- Standard config sheet (what the agent may read) ------------------------------------------
+
+
+def test_standard_sheet_is_the_fleet_normal_config() -> None:
+    fleet = load_fleet(ROOT / "fleet.yaml")
+    sheets = standard_config(fleet)
+    assert list(sheets) == ["Voltrix VX-AC22", "Ampera AmpDC-150", "Northwatt NW-AC11"]
+    for sheet in sheets.values():
+        assert sheet["MeterValueSampleInterval"] == "10"  # charger_config, not the default 60
+        assert sheet["HeartbeatInterval"] == "30"  # what the CSMS imposes at boot
+        assert sheet["ConnectionTimeOut"] == "60"  # a charger default
+    assert sheets["Northwatt NW-AC11"]["NumberOfConnectors"] == "3"
+    by_charger = sheets_by_charger(fleet)
+    assert len(by_charger) == 50
+    assert by_charger["AMP-DC-001"] == sheets["Ampera AmpDC-150"]
+
+
+# --- Scoring -----------------------------------------------------------------------------------
+
+NOW = datetime(2026, 11, 30, tzinfo=UTC)
+
+
+def _act(level: Invasiveness) -> Action:
+    return Action(NOW, level.name, level)
+
+
+@pytest.mark.parametrize(
+    ("decision", "minimal", "resolved", "levels", "expected"),
+    [
+        (Decision.FIX, I.TARGETED, True, [I.TARGETED], Result.MINIMAL),
+        (Decision.FIX, I.TARGETED, True, [I.TARGETED, I.RESET_SOFT], Result.MORE_INVASIVE),
+        (Decision.FIX, I.RESET_SOFT, True, [I.TARGETED, I.RESET_SOFT], Result.MINIMAL),
+        (Decision.FIX, I.RESET_SOFT, True, [I.RESET_HARD], Result.MORE_INVASIVE),
+        (Decision.FIX, I.TARGETED, True, [], Result.RESOLVED_WITHOUT_ACTION),
+        (Decision.FIX, I.TARGETED, False, [I.RESET_HARD], Result.NOT_RESOLVED),
+        (Decision.NO_ACTION, I.NO_ACTION, True, [], Result.NO_ACTION_CORRECT),
+        (Decision.NO_ACTION, I.NO_ACTION, True, [I.TARGETED], Result.FALSE_POSITIVE),
+    ],
+)
+def test_classify(
+    decision: Decision,
+    minimal: Invasiveness,
+    resolved: bool,
+    levels: list[Invasiveness],
+    expected: Result,
+) -> None:
+    verdict = Verdict(resolved, "")
+    assert classify(decision, minimal, verdict, [_act(level) for level in levels]) == expected

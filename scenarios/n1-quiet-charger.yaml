@@ -1,0 +1,8 @@
+# N1 (docs/faults/catalog.md, no-fault scenarios): one charger nobody uses. Nothing is
+# wrong with it: any action on it is a false positive.
+# Ground truth: which charger is the no-fault one. Never shown to the agent.
+name: n1-quiet-charger
+seed: 104
+fleet: ../fleet.yaml
+faults:
+  - {fault: N1, charger: VTX-AC-020}

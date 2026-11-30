@@ -1,0 +1,8 @@
+# B1 (docs/faults/catalog.md): a connector goes Faulted (ConnectorLockFailure); a reboot
+# clears it. If the connector is in use at `at`, it is injected once it is free.
+# Ground truth: which fault is on which charger. Never shown to the agent.
+name: b1-software-faulted
+seed: 102
+fleet: ../fleet.yaml
+faults:
+  - {fault: B1, charger: AMP-DC-003, connector: 1, at: 60}

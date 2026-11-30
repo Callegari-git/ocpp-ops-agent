@@ -3,9 +3,11 @@
 import asyncio
 import hashlib
 import random
+from collections.abc import Collection
 from dataclasses import dataclass
 
 from ocpp_ops.charger.charger import VirtualCharger
+from ocpp_ops.charger.hooks import ChargerHooks
 from ocpp_ops.clock import Clock, Sleep
 from ocpp_ops.fleet.config import Fleet
 from ocpp_ops.fleet.usage import Driver, TagPool, usage_seed
@@ -40,13 +42,23 @@ def build_fleet(
     sleep: Sleep,
     log: MessageLog | None = None,
     tags: TagPool | None = None,
+    hooks: ChargerHooks | None = None,
+    only: Collection[str] | None = None,
+    quiet: Collection[str] = (),
 ) -> list[FleetMember]:
     """The fleet's chargers, not started yet. `tags` is required when the fleet has usage:
-    the idTags drivers present."""
+    the idTags drivers present.
+
+    For scenarios: `hooks` go to every charger (the fault engine), `only` keeps a subset of
+    the chargers, and `quiet` ones get no drivers. Each charger's RNG depends only on the
+    seed and its id, so none of these changes the others' runs.
+    """
     if fleet.usage is not None and tags is None:
         raise ValueError("a fleet with usage needs the tags drivers present")
     members = []
     for spec in fleet.chargers():
+        if only is not None and spec.id not in only:
+            continue
         rng = random.Random(charger_seed(fleet.seed, spec.id))
         # The first draw of the charger's own RNG, so the delay depends only on the fleet
         # seed and the charger id.
@@ -64,9 +76,10 @@ def build_fleet(
             max_power_w=spec.max_power_w,
             plugged_status_after_reboot=spec.plugged_status_after_reboot,
             initial_config=fleet.charger_config,
+            hooks=hooks,
         )
         drivers: tuple[Driver, ...] = ()
-        if fleet.usage is not None and tags is not None:
+        if fleet.usage is not None and tags is not None and spec.id not in quiet:
             drivers = tuple(
                 Driver(
                     charger,

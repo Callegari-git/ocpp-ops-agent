@@ -1,0 +1,8 @@
+# C3 (docs/faults/catalog.md): MeterValueSampleInterval set to 0; visible once a session
+# runs on the charger (the fleet's drivers are on).
+# Ground truth: which fault is on which charger. Never shown to the agent.
+name: c3-no-meter-values
+seed: 103
+fleet: ../fleet.yaml
+faults:
+  - {fault: C3, charger: VTX-AC-012, at: 30}

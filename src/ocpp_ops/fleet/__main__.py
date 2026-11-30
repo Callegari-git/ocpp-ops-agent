@@ -8,9 +8,11 @@ import argparse
 import asyncio
 import logging
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from pathlib import Path
+from typing import Any
 
+from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.clock import utc_now
 from ocpp_ops.csms.authorization import (
     AuthorizationFileError,
@@ -20,12 +22,17 @@ from ocpp_ops.csms.authorization import (
 from ocpp_ops.csms.central_system import CentralSystem
 from ocpp_ops.csms.registry import Registry
 from ocpp_ops.csms.server import start_server
+from ocpp_ops.faults.engine import FaultEngine
+from ocpp_ops.faults.evaluate import evaluate
+from ocpp_ops.faults.ground_truth import ground_truth, write_ground_truth
+from ocpp_ops.faults.scenario import LoadedScenario, ScenarioFileError, load_scenario
 from ocpp_ops.fleet.config import Fleet, FleetFileError, load_fleet
 from ocpp_ops.fleet.launcher import FleetMember, build_fleet, run_fleet
+from ocpp_ops.fleet.reference import sheets_by_charger
 from ocpp_ops.fleet.status_grid import show_status
 from ocpp_ops.fleet.status_rows import ChargerRow, rows_from_chargers, rows_from_registry
 from ocpp_ops.fleet.usage import TagPool
-from ocpp_ops.message_log import MessageLog
+from ocpp_ops.message_log import MessageLog, read_log
 
 logger = logging.getLogger("ocpp_ops.fleet")
 
@@ -48,7 +55,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="authorization list of the embedded CSMS; with usage, also the tags drivers present",
     )
     parser.add_argument("--log-dir", type=Path, default=Path("logs"), help="JSONL log directory")
+    parser.add_argument(
+        "--scenario",
+        type=Path,
+        default=None,
+        help="run a fault scenario (embedded CSMS only); its fleet replaces --fleet",
+    )
+    parser.add_argument(
+        "--duration",
+        type=_positive_seconds,
+        default=None,
+        help="stop cleanly after this many seconds, as Ctrl+C would (default: run until "
+        "Ctrl+C). A job started with `&` from a script ignores Ctrl+C/SIGINT",
+    )
+    parser.add_argument(
+        "--ground-truth-dir",
+        type=Path,
+        default=Path("ground_truth"),
+        help="where a scenario's result file goes (kept apart from the logs)",
+    )
     return parser.parse_args(argv)
+
+
+def _positive_seconds(text: str) -> float:
+    seconds = float(text)
+    if seconds <= 0:
+        raise argparse.ArgumentTypeError("must be more than 0 seconds")
+    return seconds
 
 
 def _log_file(log_dir: Path, name: str) -> Path:
@@ -56,13 +89,26 @@ def _log_file(log_dir: Path, name: str) -> Path:
 
 
 async def run_embedded(
-    fleet: Fleet, port: int, log_dir: Path, authorization: AuthorizationList
+    fleet: Fleet,
+    port: int,
+    log_dir: Path,
+    authorization: AuthorizationList,
+    scenario: LoadedScenario | None = None,
+    ground_truth_dir: Path = Path("ground_truth"),
 ) -> None:
     """Embedded CSMS + fleet. The CSMS-side log records every message.
 
     On Ctrl+C the fleet stops first (each charger closes with 1001 while the server is still
     up), then the server closes, then the log file.
+
+    With a scenario (whose fleet is `fleet`): only its chargers run, the fault engine
+    injects its faults, and on exit the evaluation goes to a ground-truth file.
     """
+    engine = None
+    if scenario is not None:
+        engine = FaultEngine(
+            scenario.scenario.faults, scenario.fleet.seed, now=utc_now, sleep=asyncio.sleep
+        )
     with MessageLog(_log_file(log_dir, "csms")) as log:
         central_system = CentralSystem(
             Registry(now=utc_now),
@@ -75,16 +121,56 @@ async def run_embedded(
         async with server:
             url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
             logger.info("Embedded CSMS listening on %s (log: %s)", url, log.path)
+            specs = scenario.chargers() if scenario is not None else fleet.chargers()
             members = build_fleet(
-                fleet, url, now=utc_now, sleep=asyncio.sleep, tags=_tags(fleet, authorization)
+                fleet,
+                url,
+                now=utc_now,
+                sleep=asyncio.sleep,
+                tags=_tags(fleet, authorization),
+                hooks=engine,
+                only={spec.id for spec in specs},
+                quiet=engine.quiet_chargers if engine is not None else (),
             )
-            specs = fleet.chargers()
-            await _run_with_status(
-                members,
-                lambda: rows_from_registry(
-                    specs, central_system.registry, fleet.heartbeat_interval
-                ),
-            )
+            chargers = {member.charger.id: member.charger for member in members}
+            try:
+                await _run_with_status(
+                    members,
+                    lambda: rows_from_registry(
+                        specs, central_system.registry, fleet.heartbeat_interval
+                    ),
+                    also=(lambda: engine.run(chargers)) if engine is not None else None,
+                )
+            finally:
+                # Also on Ctrl+C (the usual end of a run): the fleet has stopped, the
+                # registry and the log are still there to evaluate.
+                if scenario is not None and engine is not None:
+                    _write_result(scenario, engine, chargers, central_system, log.path,
+                                  ground_truth_dir)  # fmt: skip
+
+
+def _write_result(
+    scenario: LoadedScenario,
+    engine: FaultEngine,
+    chargers: dict[str, VirtualCharger],
+    central_system: CentralSystem,
+    log_path: Path,
+    ground_truth_dir: Path,
+) -> None:
+    now = utc_now()
+    outcomes = evaluate(
+        engine,
+        chargers,
+        central_system.registry,
+        sheets_by_charger(scenario.fleet),
+        read_log(log_path),
+        now,
+    )
+    name = scenario.scenario.name
+    path = ground_truth_dir / f"{name}-{now:%Y%m%dT%H%M%SZ}.json"
+    write_ground_truth(path, ground_truth(name, scenario.fleet.seed, engine.placed, outcomes))
+    # Printed, not logged: with the grid on, INFO logging is off.
+    print(f"Ground truth: {path}", file=sys.stderr)
 
 
 async def run_external(
@@ -118,11 +204,17 @@ def _tags(fleet: Fleet, authorization: AuthorizationList | None) -> TagPool | No
 
 
 async def _run_with_status(
-    members: list[FleetMember], rows: Callable[[], list[ChargerRow]]
+    members: list[FleetMember],
+    rows: Callable[[], list[ChargerRow]],
+    also: Callable[[], Coroutine[Any, Any, None]] | None = None,
 ) -> None:
+    """`also`: one more task to run alongside (the fault engine). A factory, so no coroutine
+    is created unless the TaskGroup is there to await it."""
     async with asyncio.TaskGroup() as tasks:
         tasks.create_task(run_fleet(members, asyncio.sleep))
         tasks.create_task(show_status(rows, utc_now, asyncio.sleep, sys.stdout))
+        if also is not None:
+            tasks.create_task(also())
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -135,10 +227,22 @@ def main(argv: list[str] | None = None) -> None:
     logging.getLogger("ocpp").setLevel(logging.WARNING)
     # websockets logs every connection open/close at INFO: 50 lines per fleet start.
     logging.getLogger("websockets").setLevel(logging.WARNING)
-    try:
-        fleet = load_fleet(args.fleet)
-    except FleetFileError as error:
-        sys.exit(f"Invalid fleet file:\n{error}")
+    scenario = None
+    if args.scenario is not None:
+        if args.csms_url:
+            # The evaluation reads the embedded CSMS's registry and log.
+            sys.exit("--scenario needs the embedded CSMS: it cannot be used with --csms-url")
+        try:
+            scenario = load_scenario(args.scenario)
+        except ScenarioFileError as error:
+            sys.exit(f"Invalid scenario file:\n{error}")
+        fleet = scenario.fleet
+        logger.info("Scenario %s: %d faults", scenario.scenario.name, len(scenario.scenario.faults))
+    else:
+        try:
+            fleet = load_fleet(args.fleet)
+        except FleetFileError as error:
+            sys.exit(f"Invalid fleet file:\n{error}")
     logger.info("Fleet: %d chargers, seed %d", len(fleet.chargers()), fleet.seed)
     authorization = None
     # Needed by the embedded CSMS, and by drivers (usage) in both modes.
@@ -149,16 +253,41 @@ def main(argv: list[str] | None = None) -> None:
                 TagPool.from_authorization(authorization)  # fails early if unusable
         except (AuthorizationFileError, ValueError) as error:
             sys.exit(f"Invalid authorization file:\n{error}")
+    if args.csms_url:
+        run = run_external(fleet, args.csms_url, args.log_dir, authorization)
+    else:
+        assert authorization is not None
+        run = run_embedded(
+            fleet,
+            args.port,
+            args.log_dir,
+            authorization,
+            scenario=scenario,
+            ground_truth_dir=args.ground_truth_dir,
+        )
     try:
-        if args.csms_url:
-            asyncio.run(run_external(fleet, args.csms_url, args.log_dir, authorization))
-        else:
-            assert authorization is not None
-            asyncio.run(run_embedded(fleet, args.port, args.log_dir, authorization))
+        asyncio.run(_for_at_most(run, args.duration))
     except KeyboardInterrupt:
-        # Cleanup already happened inside run_*(); see run_embedded's docstring. Printed,
-        # not logged: with the grid on, INFO logging is off.
-        print("Fleet stopped", file=sys.stderr)
+        pass
+    # Cleanup already happened inside run_*(); see run_embedded's docstring. Printed, not
+    # logged: with the grid on, INFO logging is off.
+    print("Fleet stopped", file=sys.stderr)
+
+
+async def _for_at_most(run: Coroutine[Any, Any, None], duration: float | None) -> None:
+    """Run until cancelled (Ctrl+C), or for `duration` seconds. The end of the duration
+    cancels `run` exactly as Ctrl+C does, so the cleanup (and a scenario's result file) is
+    the same."""
+    if duration is None:
+        await run
+        return
+    deadline = asyncio.timeout(duration)
+    try:
+        async with deadline:
+            await run
+    except TimeoutError:
+        if not deadline.expired():
+            raise  # a TimeoutError from inside the run, not our deadline
 
 
 if __name__ == "__main__":

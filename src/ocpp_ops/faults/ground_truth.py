@@ -1,0 +1,65 @@
+"""The scenario result file: what was injected, where, when, and how it ended.
+
+The only file the engine writes. It goes to its own directory (ground_truth/, git-ignored),
+apart from logs/: like scenario files, it is never shown to the agent.
+"""
+
+import json
+from collections.abc import Sequence
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from ocpp_ops.faults.engine import Placed
+from ocpp_ops.faults.evaluate import Outcome
+
+
+def ground_truth(
+    scenario: str, seed: int, placed: Sequence[Placed], outcomes: Sequence[Outcome] | None = None
+) -> dict[str, Any]:
+    by_fault = {id(o.placed): o for o in outcomes or []}
+    return {
+        "scenario": scenario,
+        "seed": seed,
+        "faults": [_fault(p, by_fault.get(id(p))) for p in placed],
+    }
+
+
+def _fault(placed: Placed, outcome: Outcome | None) -> dict[str, Any]:
+    spec = placed.fault.spec
+    entry = placed.entry
+    document: dict[str, Any] = {
+        "fault": spec.id,
+        "name": spec.name,
+        "charger": entry.charger,
+        "connector": entry.connector,
+        "scheduled_after_s": entry.at,
+        "injected_at": _time(placed.injected_at),
+        "cause": placed.fault.cause,
+        "expected_decision": spec.decision.value,
+        "minimal_fix": spec.minimal_fix,
+        "minimal_invasiveness": spec.minimal_invasiveness.name,
+        "reboot_fixes": spec.reboot_fixes,
+    }
+    if outcome is not None:
+        document["outcome"] = {
+            "result": outcome.result.value,
+            "resolved": outcome.verdict.resolved if outcome.verdict else None,
+            "reason": outcome.verdict.reason if outcome.verdict else None,
+            "invasiveness": outcome.invasiveness.name,
+            "actions": [
+                {"at": _time(a.at), "action": a.description, "invasiveness": a.invasiveness.name}
+                for a in outcome.actions
+            ],
+            "wrong_actions": list(outcome.wrong_actions),
+        }
+    return document
+
+
+def _time(moment: datetime | None) -> str | None:
+    return None if moment is None else moment.isoformat()
+
+
+def write_ground_truth(path: Path, document: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")

@@ -75,6 +75,12 @@ class LogRecord(BaseModel):
     payload: Any
 
 
+def read_log(path: Path) -> list[LogRecord]:
+    """Every line of a JSONL log, in order."""
+    with path.open(encoding="utf-8") as lines:
+        return [LogRecord.model_validate_json(line) for line in lines]
+
+
 class MessageLog:
     """Append-only JSONL file, shared by every connection.
 

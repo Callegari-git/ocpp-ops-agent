@@ -1,0 +1,361 @@
+"""Faults in a whole fleet run: reproducible from the seed, isolated per charger, and never
+visible as ground truth on what the agent will see. Plus the `--scenario` CLI.
+"""
+
+import asyncio
+import json
+import re
+import signal
+import sys
+from collections import defaultdict
+from contextlib import suppress
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from fakes import DEFAULT_ID_TAGS, HEARTBEAT_INTERVAL, running_csms, wait_until
+from manual_time import ManualTime
+from ocpp_ops.charger.charger import VirtualCharger
+from ocpp_ops.faults.catalog import FAULTS, WrongHeartbeatInterval
+from ocpp_ops.faults.engine import FaultEngine
+from ocpp_ops.faults.evaluate import Result, evaluate
+from ocpp_ops.faults.ground_truth import ground_truth, write_ground_truth
+from ocpp_ops.faults.scenario import FaultEntry
+from ocpp_ops.fleet.__main__ import _for_at_most, main
+from ocpp_ops.fleet.config import ChargerTemplate, Fleet, MinMax, Usage
+from ocpp_ops.fleet.launcher import FleetMember, build_fleet, run_fleet
+from ocpp_ops.fleet.reference import sheets_by_charger, standard_config
+from ocpp_ops.fleet.usage import TagPool
+from sim import assert_closed_cleanly, read_log
+
+JITTER = 10.0
+RUN_SECONDS = 300
+SCENARIO_NAME = "all-part-1"
+
+
+def _fleet(seed: int = 7) -> Fleet:
+    """A-001..A-003 with 2 connectors, B-001 with 1. Heartbeat interval as the test CSMS's,
+    so the standard sheet matches what it imposes."""
+    return Fleet(
+        seed=seed,
+        heartbeat_interval=HEARTBEAT_INTERVAL,
+        startup_jitter_seconds=JITTER,
+        templates=[
+            ChargerTemplate(id_prefix="A-", vendor="V", model="M", connectors=2, count=3,
+                            current="AC"),
+            ChargerTemplate(id_prefix="B-", vendor="W", model="N", connectors=1, count=1,
+                            current="DC"),
+        ],
+    )  # fmt: skip
+
+
+ALL_FAULTS = [
+    FaultEntry(fault="A1", charger="A-001", at=20),  # value drawn from the seed
+    FaultEntry(fault="B1", charger="A-002", connector=2, at=25),
+    FaultEntry(fault="B5", charger="A-002", connector=1, at=30),
+    FaultEntry(fault="C3", charger="B-001", at=35),
+    FaultEntry(fault="N1", charger="A-003"),
+]
+
+
+def _timers(charger: VirtualCharger) -> int:
+    """Timers of one settled charger: its start-up delay until it boots, then heartbeat and
+    meter sampling."""
+    if not charger.booted:
+        return 1
+    heartbeat = 1 if charger.config.heartbeat_interval > 0 else 0
+    sampling = charger.active_transactions if charger.config.meter_value_sample_interval else 0
+    return heartbeat + sampling
+
+
+async def _run(entries: list[FaultEntry], run_dir: Path, seed: int = 7) -> dict[str, Any]:
+    """Run the fleet with these faults for RUN_SECONDS of virtual time. Returns each
+    charger's CSMS log lines, the ground truth with its evaluation, and what the agent
+    could see (registry dumps, log text, standard sheet)."""
+    time = ManualTime()
+    fleet = _fleet(seed)
+    engine = FaultEngine(entries, seed, now=time, sleep=time.sleep)
+    async with running_csms(time, run_dir / "csms.jsonl") as csms:
+        members = build_fleet(
+            fleet, csms.url, now=time, sleep=time.sleep, hooks=engine, quiet=engine.quiet_chargers
+        )
+        chargers = {m.charger.id: m.charger for m in members}
+
+        def settled() -> bool:
+            return (
+                all(c.queued_messages == 0 for c in chargers.values())
+                and engine.injecting == 0
+                and time.sleeper_count == sum(map(_timers, chargers.values())) + engine.timers
+            )
+
+        fleet_task = asyncio.create_task(run_fleet(members, time.sleep))
+        engine_task = asyncio.create_task(engine.run(chargers))
+        await wait_until(settled)
+        until = time() + timedelta(seconds=RUN_SECONDS)
+        while (deadline := time.next_deadline) is not None and deadline <= until:
+            time.advance_to_next()
+            await wait_until(settled)
+        time.current = until
+
+        records = read_log(csms.log_path)
+        outcomes = evaluate(
+            engine, chargers, csms.registry, sheets_by_charger(fleet), records, time()
+        )
+        registry_dumps = [state.model_dump_json() for state in csms.registry.all()]
+        await _stop(engine_task, fleet_task)
+        for charger_id in chargers:
+            await assert_closed_cleanly(csms, charger_id)
+
+    per_charger: dict[str, list[Any]] = defaultdict(list)
+    for r in records:
+        per_charger[r.charger_id].append(
+            (r.timestamp, r.direction, r.message_type, r.message_id, r.action, r.payload)
+        )
+    return {
+        "lines": dict(per_charger),
+        "truth": ground_truth(SCENARIO_NAME, seed, engine.placed, outcomes),
+        "visible": [
+            *registry_dumps,
+            (run_dir / "csms.jsonl").read_text(),
+            json.dumps(standard_config(fleet)),
+        ],
+    }
+
+
+async def _stop(*tasks: asyncio.Task[None]) -> None:
+    for task in tasks:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+# --- Reproducibility --------------------------------------------------------------------------
+
+
+async def test_same_seed_same_run_faults_included(tmp_path: Path) -> None:
+    first = await _run(ALL_FAULTS, tmp_path / "a")
+    second = await _run(ALL_FAULTS, tmp_path / "b")
+
+    assert sorted(first["lines"]) == ["A-001", "A-002", "A-003", "B-001"]
+    assert first["lines"] == second["lines"]  # every field, timestamps and message ids
+    assert first["truth"] == second["truth"]
+
+    faults = {f["fault"]: f for f in first["truth"]["faults"]}
+    assert faults["A1"]["cause"]["HeartbeatInterval"] in WrongHeartbeatInterval.WRONG_VALUES
+    assert all(f["injected_at"] is not None for f in faults.values())
+    # Nobody acted: every fault is still there, and the quiet charger was rightly left alone.
+    assert {f: faults[f]["outcome"]["result"] for f in faults} == {
+        "A1": Result.NOT_RESOLVED,
+        "B1": Result.NOT_RESOLVED,
+        "B5": Result.NOT_RESOLVED,
+        "C3": Result.NOT_RESOLVED,
+        "N1": Result.NO_ACTION_CORRECT,
+    }
+
+    path = tmp_path / "ground_truth" / "run.json"
+    write_ground_truth(path, first["truth"])
+    assert json.loads(path.read_text()) == json.loads(json.dumps(first["truth"]))
+
+
+async def test_adding_a_fault_leaves_the_other_chargers_unchanged(tmp_path: Path) -> None:
+    one = [FaultEntry(fault="B5", charger="A-002", connector=1, at=30)]
+    more = [*one, FaultEntry(fault="A1", charger="B-001", at=20)]
+    base = await _run(one, tmp_path / "one")
+    extra = await _run(more, tmp_path / "more")
+
+    assert extra["lines"]["B-001"] != base["lines"]["B-001"]
+    for charger_id in ("A-001", "A-002", "A-003"):
+        assert extra["lines"][charger_id] == base["lines"][charger_id]
+    # The fault already there is injected identically.
+    assert extra["truth"]["faults"][0] == base["truth"]["faults"][0]
+
+
+# --- Ground truth stays hidden -------------------------------------------------------------------
+
+# Our own identifiers, matched as whole words: OCPP's own vocabulary (status "Faulted",
+# errorCode "ConnectorLockFailure") must not trip it.
+_FAULT_IDS = re.compile(rf"(?<![A-Za-z0-9])({'|'.join(FAULTS)})(?![A-Za-z0-9])")
+_ENGINE_WORDS = re.compile(
+    r"\b(faults?|inject(ed|ion)?|scenarios?|ground[ _]truth|FaultEngine|quiet)\b", re.IGNORECASE
+)
+
+
+def _spec_texts() -> list[str]:
+    texts = []
+    for fault in FAULTS.values():
+        spec = fault.spec
+        texts += [spec.name, spec.cause, spec.symptoms, spec.minimal_fix, spec.verification]
+    return texts
+
+
+def test_the_guard_patterns_ignore_ocpp_vocabulary() -> None:
+    ocpp = '{"status": "Faulted", "errorCode": "ConnectorLockFailure", "id": "a1b5c3"}'
+    assert not _FAULT_IDS.search(ocpp) and not _ENGINE_WORDS.search(ocpp)
+    assert _FAULT_IDS.search("fault B5 on A-002") and _ENGINE_WORDS.search("injected at")
+
+
+async def test_agent_visible_surfaces_carry_no_ground_truth(tmp_path: Path) -> None:
+    """The CSMS registry, the JSONL log and the standard sheet: what the agent may see."""
+    run = await _run(ALL_FAULTS, tmp_path)
+    visible = "\n".join(run["visible"])
+
+    # The symptoms are there for the agent to find...
+    assert '"Faulted"' in visible and "ConnectorLockFailure" in visible
+    assert '"Unavailable"' in visible
+    # ...but nothing says which fault it is, or that anything was planted.
+    assert _FAULT_IDS.findall(visible) == []
+    assert _ENGINE_WORDS.findall(visible) == []
+    assert SCENARIO_NAME not in visible
+    for text in _spec_texts():
+        assert text.lower() not in visible.lower(), text
+
+
+# --- Quiet charger (N1) -------------------------------------------------------------------------
+
+
+def test_quiet_chargers_get_no_drivers() -> None:
+    time = ManualTime()
+    usage = Usage(
+        mean_idle_minutes=3,
+        charge_minutes=MinMax(min=1, max=6),
+        driver_stop_share=0.5,
+        stay_after_stop_minutes=MinMax(min=0, max=1),
+        refused_tag_share=0,
+    )
+    fleet = _fleet().model_copy(update={"usage": usage})
+    tags = TagPool(accepted=("TAG-OK",), refused=())
+    members = build_fleet(
+        fleet, "ws://unused", now=time, sleep=time.sleep, tags=tags, quiet={"A-003"}
+    )
+    drivers = {m.charger.id: len(m.drivers) for m in members}
+    assert drivers == {"A-001": 2, "A-002": 2, "A-003": 0, "B-001": 1}
+
+
+def test_only_keeps_a_subset_with_the_same_seeds() -> None:
+    time = ManualTime()
+
+    def delays(members: list[FleetMember]) -> dict[str, float]:
+        return {m.charger.id: m.startup_delay for m in members}
+
+    every = delays(build_fleet(_fleet(), "ws://unused", now=time, sleep=time.sleep))
+    some = delays(
+        build_fleet(_fleet(), "ws://unused", now=time, sleep=time.sleep, only={"A-002", "B-001"})
+    )
+    assert some == {"A-002": every["A-002"], "B-001": every["B-001"]}
+
+
+# --- CLI: --scenario -----------------------------------------------------------------------------
+
+CLI_FLEET = """
+seed: 3
+heartbeat_interval: 30
+startup_jitter_seconds: 0.2
+templates:
+  - {id_prefix: CLI-, vendor: V, model: M, connectors: 2, count: 2, current: AC}
+"""
+
+CLI_SCENARIO = """
+name: cli-test
+seed: 5
+fleet: fleet.yaml
+faults:
+  - {fault: B5, charger: CLI-001, connector: 1, at: 0.5}
+  - {fault: N1, charger: CLI-002}
+"""
+
+
+def _ignore_sigint() -> None:
+    """In the child, before exec: what `command &` does in a non-interactive shell (POSIX:
+    background jobs ignore SIGINT). Python then never turns SIGINT into KeyboardInterrupt."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
+@pytest.mark.timeout(60)  # a real process: up to 15 s + 1 s + 15 s of its own bounds
+@pytest.mark.parametrize("stop", ["ctrl-c", "duration"])
+async def test_cli_scenario_writes_the_ground_truth_on_exit(tmp_path: Path, stop: str) -> None:
+    """Stopped by Ctrl+C, or by --duration. The second one starts like a background job,
+    SIGINT ignored: that is how a scripted run once went on for 13 minutes. Its early SIGINT
+    must change nothing, and --duration must still end the run cleanly."""
+    (tmp_path / "fleet.yaml").write_text(CLI_FLEET)
+    (tmp_path / "scenario.yaml").write_text(CLI_SCENARIO)
+    by_duration = stop == "duration"
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "ocpp_ops.fleet",
+        "--scenario",
+        str(tmp_path / "scenario.yaml"),
+        "--port",
+        "0",
+        "--id-tags",
+        str(DEFAULT_ID_TAGS),
+        "--log-dir",
+        str(tmp_path / "logs"),
+        "--ground-truth-dir",
+        str(tmp_path / "truth"),
+        *(["--duration", "6"] if by_duration else []),
+        stdout=asyncio.subprocess.PIPE,  # not a terminal: one summary line per second
+        stderr=asyncio.subprocess.PIPE,
+        preexec_fn=_ignore_sigint if by_duration else None,
+    )
+    assert process.stdout is not None and process.stderr is not None
+    try:
+        async with asyncio.timeout(15):
+            while "1 Unavailable" not in (await process.stdout.readline()).decode():
+                pass
+        process.send_signal(signal.SIGINT)
+        if by_duration:
+            with suppress(TimeoutError):
+                async with asyncio.timeout(1):
+                    await process.wait()
+            assert process.returncode is None, "SIGINT should be ignored, as for a & job"
+        async with asyncio.timeout(15):
+            await process.wait()
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    stderr = (await process.stderr.read()).decode()
+    assert process.returncode == 0, stderr
+
+    [path] = (tmp_path / "truth").glob("cli-test-*.json")
+    assert f"Ground truth: {path}" in stderr
+    truth = json.loads(path.read_text())
+    assert truth["seed"] == 5
+    b5, n1 = truth["faults"]
+    assert (b5["fault"], b5["charger"], b5["connector"]) == ("B5", "CLI-001", 1)
+    assert b5["injected_at"] is not None
+    assert b5["outcome"]["result"] == Result.NOT_RESOLVED
+    assert n1["outcome"]["result"] == Result.NO_ACTION_CORRECT
+    # Kept apart from the logs.
+    assert not list((tmp_path / "logs").glob("*.json"))
+    # A clean stop either way: each charger closed with 1001 while the CSMS was still up.
+    [log_file] = (tmp_path / "logs").glob("csms-*.jsonl")
+    closes = {r.charger_id: r.payload["close_code"] for r in read_log(log_file)
+              if r.message_type == "DISCONNECTED"}  # fmt: skip
+    assert closes == {"CLI-001": 1001, "CLI-002": 1001}
+
+
+async def test_duration_only_swallows_its_own_deadline() -> None:
+    async def forever() -> None:
+        await asyncio.Event().wait()
+
+    async def times_out_inside() -> None:
+        raise TimeoutError("inside the run")
+
+    await _for_at_most(forever(), 0.05)  # returns: the planned end
+    with pytest.raises(TimeoutError, match="inside the run"):
+        await _for_at_most(times_out_inside(), 10)
+
+
+def test_duration_must_be_positive(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["--duration", "0"])
+    assert "must be more than 0 seconds" in capsys.readouterr().err
+
+
+def test_cli_scenario_needs_the_embedded_csms(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit, match="--scenario needs the embedded CSMS"):
+        main(["--scenario", str(tmp_path / "s.yaml"), "--csms-url", "ws://localhost:1"])

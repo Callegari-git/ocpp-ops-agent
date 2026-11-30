@@ -13,6 +13,8 @@ Read the current week's section before starting any task.
 - `make test`: run pytest
 - `make lint`: ruff check + ruff format --check
 - `make demo`: start the CSMS + fleet defined in `fleet.yaml`, show the live status table
+- `python -m ocpp_ops.fleet --scenario scenarios/<file>.yaml --duration 90`: run a fault scenario (embedded CSMS), stop cleanly after 90 s, write the result to `ground_truth/`
+- Scripted or background runs must use `--duration`, never `&` + `kill -INT`: a background job ignores SIGINT and never stops
 
 ## Stack
 

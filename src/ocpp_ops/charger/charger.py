@@ -34,6 +34,7 @@ from websockets.typing import Subprotocol
 
 from ocpp_ops.cancellation import is_cancelling
 from ocpp_ops.charger.config import ConfigStore
+from ocpp_ops.charger.hooks import ChargerHooks
 from ocpp_ops.charger.meter import EnergyMeter
 from ocpp_ops.charger.protocol import ChargerChargePoint
 from ocpp_ops.charger.state_machine import IN_USE, ConnectorState, check_transition
@@ -114,6 +115,7 @@ class VirtualCharger:
         max_power_w: int = DEFAULT_MAX_POWER_W,
         plugged_status_after_reboot: ChargePointStatus = S.finishing,
         initial_config: Mapping[str, str] | None = None,
+        hooks: ChargerHooks | None = None,
     ) -> None:
         if plugged_status_after_reboot not in PLUGGED_STATUSES_AFTER_REBOOT:
             raise ValueError(f"cannot report {plugged_status_after_reboot} after a reboot")
@@ -129,6 +131,7 @@ class VirtualCharger:
         self._log = log
         self._reboot_delay = reboot_delay
         self._call_timeout = call_timeout
+        self._hooks = hooks  # see charger/hooks.py
         # Connector 0 is the charge point as a whole; 1..N are the physical connectors.
         self._connectors = {i: ConnectorState() for i in range(number_of_connectors + 1)}
         # Availability asked by ChangeAvailability, per connector (0 included). It lives on
@@ -248,6 +251,8 @@ class VirtualCharger:
         check_transition(connector_id, current.status, status, error_code)
         # Stored before any await, so nothing can interleave between check and update.
         self._connectors[connector_id] = ConnectorState(status, error_code, info)
+        if self._hooks is not None:
+            self._hooks.status_changed(self, connector_id)
         charge_point = self._charge_point
         if not self._booted or charge_point is None:
             return
@@ -525,7 +530,7 @@ class VirtualCharger:
         status = self._connectors[connector_id].status
         direct = status == S.finishing and not self._operative[connector_id]
         await self.set_status(connector_id, S.unavailable if direct else S.available)
-        await self._apply_availability()
+        await self.apply_availability()
 
     async def _stop_transaction(
         self, connector_id: int, reason: Reason, info: str | None = None
@@ -713,8 +718,9 @@ class VirtualCharger:
     ) -> AvailabilityStatus:
         """Record a ChangeAvailability request and return the answer (§5.2).
 
-        Only records: the status changes are made by apply_availability_later(), called once
-        the answer has been sent, so the CSMS gets the answer before the StatusNotification.
+        Only records: the status changes are made by apply_availability(), called once the
+        answer has been sent, so the CSMS gets the answer before the StatusNotification.
+        Also the charger's local maintenance path (a technician on site), with no CSMS.
 
         Connector 0 means the charge point and all its connectors (§5.2). Accepted if every
         connector concerned can change now (or already is as asked), Scheduled if one is in
@@ -735,11 +741,12 @@ class VirtualCharger:
     def apply_availability_later(self) -> None:
         """Apply recorded availability changes in a session task (from a protocol handler,
         which must not wait for its own StatusNotifications)."""
-        self._start_session_task(self._apply_availability)
+        self._start_session_task(self.apply_availability)
 
-    async def _apply_availability(self) -> None:
+    async def apply_availability(self) -> None:
         """Bring every connector's status in line with its requested availability, except
-        connectors in use: they change at the end of use (see _end_use).
+        connectors in use: they change at the end of use (see _end_use). Works offline too:
+        the statuses are then reported by the next boot.
 
         Connector 0 changes last, once no connector 1..N still has a change waiting: with a
         session in progress, a Scheduled charge-point-wide change is not done yet.
@@ -760,6 +767,17 @@ class VirtualCharger:
 
     def _waits_for_end_of_use(self, connector_id: int) -> bool:
         return self._needs_change(connector_id) and self._connectors[connector_id].status in IN_USE
+
+    async def clear_fault(self, connector_id: int) -> None:
+        """The error condition behind a Faulted connector is gone: back to Available, or to
+        Unavailable if that is the requested availability (a ChangeAvailability received
+        while Faulted was recorded and waits for this, §4.9 I1 / I8). Does nothing if the
+        connector is not Faulted."""
+        if self._connectors[connector_id].status != S.faulted:
+            return
+        await self.set_status(
+            connector_id, S.available if self._operative[connector_id] else S.unavailable
+        )
 
     def reset_later(self, reset_type: ResetType) -> None:
         """Start an accepted Reset, once its answer has been sent (protocol @after handler).
@@ -807,10 +825,12 @@ class VirtualCharger:
             await self._stop_transaction(connector_id, reason)
         self._authorized_tags.clear()
         await self._sleep(self._reboot_delay)
+        if self._hooks is not None:
+            await self._hooks.after_reboot(self)
         after = self._plugged_status_after_reboot
         for connector_id in self.connector_ids[1:]:
             # Only Preparing and Finishing are left: every transaction was stopped above.
             status = self._connectors[connector_id].status
             if status in IN_USE and status != after:
                 await self.set_status(connector_id, after)
-        await self._apply_availability()
+        await self.apply_availability()

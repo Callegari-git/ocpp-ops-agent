@@ -11,6 +11,7 @@ from ocpp.v16.enums import ChargePointStatus
 from fakes import CsmsHarness, wait_until
 from manual_time import ManualTime
 from ocpp_ops.charger.charger import DEFAULT_MAX_POWER_W, VirtualCharger
+from ocpp_ops.charger.hooks import ChargerHooks
 from ocpp_ops.clock import Sleep
 from ocpp_ops.message_log import LogRecord, MessageLog
 
@@ -27,6 +28,8 @@ def make_charger(
     max_power_w: int = DEFAULT_MAX_POWER_W,
     sleep: Sleep | None = None,
     plugged_status_after_reboot: ChargePointStatus = ChargePointStatus.finishing,
+    hooks: ChargerHooks | None = None,
+    initial_config: dict[str, str] | None = None,
 ) -> VirtualCharger:
     return VirtualCharger(
         charger_id,
@@ -40,6 +43,8 @@ def make_charger(
         call_timeout=2.0,
         max_power_w=max_power_w,
         plugged_status_after_reboot=plugged_status_after_reboot,
+        hooks=hooks,
+        initial_config=initial_config,
     )
 
 

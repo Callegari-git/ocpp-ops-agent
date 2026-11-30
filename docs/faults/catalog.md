@@ -2,6 +2,8 @@
 
 Input for the Week 2 fault engine. Faults are generic OCPP 1.6 operations issues, derived from the spec and general field knowledge. No operator-specific data, procedures or names.
 
+Implemented so far (part 1): A1, B1, B5, C3 and no-fault N1, in `src/ocpp_ops/faults/catalog.py`. `tests/test_fault_specs.py` checks each implemented spec against this file (name, "Reboot fixes it?", decision, cause, symptoms, minimal fix, verification): edit both together.
+
 ## Selection rules
 
 Every fault in this catalog:
