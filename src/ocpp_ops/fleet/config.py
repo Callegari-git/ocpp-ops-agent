@@ -4,8 +4,17 @@ from pathlib import Path
 from typing import Literal, Self
 
 import yaml
-from ocpp.v16.enums import ChargePointStatus
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from ocpp.v16.enums import ChargePointStatus, ConfigurationStatus
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+from ocpp_ops.charger.config import ConfigStore
 
 CurrentType = Literal["AC", "DC"]
 # Per connector, when the template gives no max_power_kw. AC: 3-phase 16 A (3 x 230 V x 16 A
@@ -110,6 +119,38 @@ class Fleet(_Strict):
     templates: list[ChargerTemplate] = Field(min_length=1)
     # None: nobody uses the chargers (tests drive sessions themselves).
     usage: Usage | None = None
+    # The fleet's normal configuration: OCPP keys every charger starts with instead of the
+    # standard value (charger/config.py). Never fault values: faults come from the fault
+    # engine's scenarios, so ground truth never sits in an ordinary config file.
+    charger_config: dict[str, str] = {}
+
+    @field_validator("charger_config", mode="before")
+    @classmethod
+    def _ocpp_strings(cls, value: object) -> object:
+        """YAML reads `10` as an int and `true` as a bool; OCPP 1.6 sends every value as a
+        string. bool is checked first: it is a subclass of int."""
+        if not isinstance(value, dict):
+            return value  # let Pydantic report the wrong type
+        return {key: _ocpp_string(item) for key, item in value.items()}
+
+    @field_validator("charger_config")
+    @classmethod
+    def _acceptable_to_a_charger(cls, config: dict[str, str]) -> dict[str, str]:
+        """Each entry must be one a CSMS could set with ChangeConfiguration: same rules, from
+        a throwaway ConfigStore, so they live in one place."""
+        store = ConfigStore(number_of_connectors=1)
+        for key, value in config.items():
+            if key == "HeartbeatInterval":
+                # The CSMS overwrites it at every boot (BootNotification.conf, §4.2).
+                raise ValueError("HeartbeatInterval is set by the CSMS: use heartbeat_interval")
+            known, _ = store.get([key])
+            status = store.change(key, value)
+            if status == ConfigurationStatus.not_supported:
+                raise ValueError(f"unknown key {key}")
+            if status == ConfigurationStatus.rejected:
+                reason = "read-only" if known[key].readonly else f"invalid value {value!r}"
+                raise ValueError(f"{key}: {reason}")
+        return config
 
     @model_validator(mode="after")
     def _ids_are_unique(self) -> Self:
@@ -139,6 +180,14 @@ class Fleet(_Strict):
             for t in self.templates
             for charger_id in t.charger_ids()
         ]
+
+
+def _ocpp_string(value: object) -> object:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    return value  # strings pass; anything else is reported by Pydantic
 
 
 def load_fleet(path: Path) -> Fleet:

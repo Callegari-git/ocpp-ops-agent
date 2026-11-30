@@ -130,6 +130,45 @@ def test_invalid_power_and_usage(tmp_path: Path, change: tuple[str, str], expect
     assert expected in str(error.value)
 
 
+def test_default_fleet_samples_meter_values_at_demo_speed() -> None:
+    assert load_fleet(DEFAULT_FLEET).charger_config == {"MeterValueSampleInterval": "10"}
+
+
+def test_charger_config_is_optional_and_stored_as_ocpp_strings(tmp_path: Path) -> None:
+    assert load_fleet(_write(tmp_path, VALID)).charger_config == {}
+    text = VALID + (
+        "charger_config:\n"
+        "  MeterValueSampleInterval: 10\n"
+        "  LocalAuthorizeOffline: false\n"
+        "  MeterValuesSampledData: Power.Active.Import\n"
+    )
+    # YAML reads 10 and false as an int and a bool; OCPP 1.6 values are strings.
+    assert load_fleet(_write(tmp_path, text)).charger_config == {
+        "MeterValueSampleInterval": "10",
+        "LocalAuthorizeOffline": "false",
+        "MeterValuesSampledData": "Power.Active.Import",
+    }
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        ("NoSuchKey: 1", "charger_config: Value error, unknown key NoSuchKey"),
+        ("NumberOfConnectors: 4", "NumberOfConnectors: read-only"),
+        ("MeterValueSampleInterval: -1", "MeterValueSampleInterval: invalid value '-1'"),
+        ("MeterValueSampleInterval: abc", "MeterValueSampleInterval: invalid value 'abc'"),
+        ("MeterValuesSampledData: Voltage", "MeterValuesSampledData: invalid value 'Voltage'"),
+        # The CSMS sets it at every boot: one setting for it, `heartbeat_interval`.
+        ("HeartbeatInterval: 30", "HeartbeatInterval is set by the CSMS"),
+    ],
+)
+def test_invalid_charger_config(tmp_path: Path, entry: str, expected: str) -> None:
+    path = _write(tmp_path, VALID + f"charger_config:\n  {entry}\n")
+    with pytest.raises(FleetFileError) as error:
+        load_fleet(path)
+    assert expected in str(error.value)
+
+
 def test_usage_is_optional(tmp_path: Path) -> None:
     assert load_fleet(_write(tmp_path, VALID)).usage is None
     usage = load_fleet(_write(tmp_path, VALID + USAGE)).usage

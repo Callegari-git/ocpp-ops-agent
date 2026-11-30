@@ -4,7 +4,7 @@ import asyncio
 import logging
 import random
 import uuid
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from contextlib import suppress
 from datetime import datetime, timedelta
 from typing import Any
@@ -113,11 +113,13 @@ class VirtualCharger:
         call_timeout: float = 30.0,
         max_power_w: int = DEFAULT_MAX_POWER_W,
         plugged_status_after_reboot: ChargePointStatus = S.finishing,
+        initial_config: Mapping[str, str] | None = None,
     ) -> None:
         if plugged_status_after_reboot not in PLUGGED_STATUSES_AFTER_REBOOT:
             raise ValueError(f"cannot report {plugged_status_after_reboot} after a reboot")
         self.id = charger_id
-        self.config = ConfigStore(number_of_connectors)
+        # `initial_config`: the fleet's normal configuration (fleet.yaml `charger_config`).
+        self.config = ConfigStore(number_of_connectors, initial_config)
         self._endpoint = charger_endpoint(csms_url, charger_id)
         self._now = now
         self._sleep = sleep

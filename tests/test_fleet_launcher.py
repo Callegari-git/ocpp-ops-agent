@@ -32,7 +32,9 @@ def _template(prefix: str, connectors: int, count: int) -> ChargerTemplate:
     )
 
 
-def _fleet(seed: int = 7, extra: bool = False) -> Fleet:
+def _fleet(
+    seed: int = 7, extra: bool = False, charger_config: dict[str, str] | None = None
+) -> Fleet:
     """3 chargers (2 + 1), plus a 4th from another template if `extra`."""
     templates = [
         _template("A-", connectors=2, count=2),
@@ -42,7 +44,11 @@ def _fleet(seed: int = 7, extra: bool = False) -> Fleet:
         templates.insert(0, _template("X-", connectors=3, count=1))
     # The CSMS harness imposes its own heartbeat interval; this one is not used here.
     return Fleet(
-        seed=seed, heartbeat_interval=60, startup_jitter_seconds=JITTER, templates=templates
+        seed=seed,
+        heartbeat_interval=60,
+        startup_jitter_seconds=JITTER,
+        templates=templates,
+        charger_config=charger_config or {},
     )
 
 
@@ -118,6 +124,15 @@ def test_chargers_get_template_identity() -> None:
         ("A-002", [0, 1, 2]),
         ("B-001", [0, 1]),
     ]
+
+
+def test_chargers_start_with_the_fleet_charger_config() -> None:
+    time = ManualTime()
+    plain = build_fleet(_fleet(), "ws://unused", now=time, sleep=time.sleep)
+    assert {m.charger.config.meter_value_sample_interval for m in plain} == {60}
+    fast = _fleet(charger_config={"MeterValueSampleInterval": "10"})
+    members = build_fleet(fast, "ws://unused", now=time, sleep=time.sleep)
+    assert {m.charger.config.meter_value_sample_interval for m in members} == {10}
 
 
 # --- Integration: CSMS + 3 chargers ----------------------------------------------------

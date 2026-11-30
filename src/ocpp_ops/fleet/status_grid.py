@@ -18,6 +18,7 @@ from ocpp_ops.fleet.status_rows import (
     ChargerRow,
     ConnectorView,
     Issue,
+    SessionTotals,
     attention,
     connector_counts,
     sessions_and_power,
@@ -71,12 +72,21 @@ def summary(rows: list[ChargerRow], now: datetime) -> str:
     booted = sum(row.online for row in rows)
     counts = connector_counts(rows)
     statuses = ", ".join(f"{counts[s]} {s.value}" for s in _STATUS_ORDER if counts.get(s))
-    sessions, watts = sessions_and_power(rows)
     return (
         f"{now:%H:%M:%S} UTC  {connected}/{len(rows)} connected, {booted} booted"
-        f"  |  {sessions} session{'' if sessions == 1 else 's'}, {watts / 1000:.1f} kW"
+        f"  |  {_sessions_text(sessions_and_power(rows))}"
         f"  |  connectors: {statuses or 'none online'}"
     )
+
+
+def _sessions_text(totals: SessionTotals) -> str:
+    """e.g. `29 sessions, 1268.0 kW (5 awaiting first reading)`. A session without a power
+    reading yet is not shown as 0 kW: the kW would look far too low right after starts."""
+    sessions = totals.sessions
+    text = f"{sessions} session{'' if sessions == 1 else 's'}, {totals.power_w / 1000:.1f} kW"
+    if totals.awaiting_power:
+        text += f" ({totals.awaiting_power} awaiting first reading)"
+    return text
 
 
 def legend(color: bool) -> str:

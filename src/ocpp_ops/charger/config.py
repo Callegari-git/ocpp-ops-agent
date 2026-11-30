@@ -4,6 +4,7 @@ Pure, no I/O. It lives on the VirtualCharger, not on a connection, so it survive
 and resets, like the non-volatile config of a real charger.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
@@ -60,8 +61,15 @@ def standard_keys(number_of_connectors: int) -> dict[str, ConfigValue]:
 
 
 class ConfigStore:
-    def __init__(self, number_of_connectors: int) -> None:
+    def __init__(self, number_of_connectors: int, initial: Mapping[str, str] | None = None) -> None:
+        """`initial`: values that replace the standard ones from the start (the fleet file's
+        `charger_config`). Each goes through the same rules as a ChangeConfiguration, so a
+        value a CSMS could not set is refused here too."""
         self._keys = standard_keys(number_of_connectors)
+        for key, value in (initial or {}).items():
+            status = self.change(key, value)
+            if status != ConfigurationStatus.accepted:
+                raise ValueError(f"initial config {key}={value!r}: {status.value}")
 
     def get(self, keys: list[str] | None = None) -> tuple[dict[str, ConfigValue], list[str]]:
         """Return (known keys with their values, unknown keys).

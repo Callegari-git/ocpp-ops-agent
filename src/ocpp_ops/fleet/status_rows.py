@@ -39,7 +39,10 @@ class ChargerRow:
     last_heartbeat: datetime | None
     heartbeat_interval: int  # seconds; 0 means heartbeats are off
     active_sessions: int = 0  # transactions in progress
-    power_w: float = 0.0  # being drawn now, all connectors together
+    power_w: float = 0.0  # being drawn now, all connectors together, as far as known
+    # Sessions whose power is not known yet (no reading with a power value): not counted
+    # as 0 W in power_w, since nobody has measured it.
+    sessions_awaiting_power: int = 0
 
     @property
     def online(self) -> bool:
@@ -72,6 +75,7 @@ def rows_from_registry(
         # Our CSMS accepts every BootNotification, so a boot time means Accepted. Week 2
         # (Pending/Rejected faults) will need the boot status itself in the registry.
         booted = state.connected and state.boot_time is not None
+        watts, awaiting = _power_w(state)
         rows.append(
             ChargerRow(
                 spec.id,
@@ -83,20 +87,27 @@ def rows_from_registry(
                 state.last_heartbeat,
                 heartbeat_interval,
                 len(state.active_transactions),
-                _power_w(state),
+                watts,
+                awaiting,
             )
         )
     return rows
 
 
-def _power_w(state: ChargerState) -> float:
-    """From the last MeterValues of each transaction in progress: 0 until its first sample."""
+def _power_w(state: ChargerState) -> tuple[float, int]:
+    """Known power (W) from the last MeterValues of each transaction in progress, and how
+    many have none with a power value yet: no sample so far (the first one comes
+    MeterValueSampleInterval after the start), or samples without Power.Active.Import."""
     total = 0.0
+    awaiting = 0
     for transaction in state.active_transactions.values():
         reading = transaction.last_meter_value
-        if reading is not None:
-            total += power_w(reading) or 0.0
-    return total
+        watts = None if reading is None else power_w(reading)
+        if watts is None:
+            awaiting += 1
+        else:
+            total += watts
+    return total, awaiting
 
 
 def _from_registry(connector: ConnectorState | None) -> ConnectorView:
@@ -125,6 +136,7 @@ def rows_from_chargers(chargers: list[VirtualCharger]) -> list[ChargerRow]:
                 # What the CSMS imposed at boot (or changed since).
                 charger.config.heartbeat_interval,
                 charger.active_transactions,
+                # The charger reads its own meters: its power is always known.
                 charger.power_w,
             )
         )
@@ -134,11 +146,22 @@ def rows_from_chargers(chargers: list[VirtualCharger]) -> list[ChargerRow]:
 # --- Counting ----------------------------------------------------------------------------
 
 
-def sessions_and_power(rows: list[ChargerRow]) -> tuple[int, float]:
-    """Transactions in progress and the power they draw (W), on online chargers only, as
-    in connector_counts()."""
+@dataclass(frozen=True)
+class SessionTotals:
+    sessions: int  # transactions in progress
+    power_w: float  # known power only
+    awaiting_power: int  # sessions whose power is not known yet
+
+
+def sessions_and_power(rows: list[ChargerRow]) -> SessionTotals:
+    """Transactions in progress and the power they draw, on online chargers only, as in
+    connector_counts()."""
     online = [row for row in rows if row.online]
-    return sum(row.active_sessions for row in online), sum(row.power_w for row in online)
+    return SessionTotals(
+        sum(row.active_sessions for row in online),
+        sum(row.power_w for row in online),
+        sum(row.sessions_awaiting_power for row in online),
+    )
 
 
 def connector_counts(rows: list[ChargerRow]) -> dict[ChargePointStatus, int]:

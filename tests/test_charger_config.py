@@ -93,6 +93,27 @@ def test_set_heartbeat_interval_from_boot() -> None:
     assert store.heartbeat_interval == 42
 
 
+def test_initial_values_replace_the_defaults() -> None:
+    assert ConfigStore(2).meter_value_sample_interval == 60  # the charger default
+    store = ConfigStore(2, {"MeterValueSampleInterval": "10", "LocalAuthorizeOffline": "FALSE"})
+    assert store.meter_value_sample_interval == 10
+    # Stored as a ChangeConfiguration would store it.
+    assert store.get(["LocalAuthorizeOffline"])[0]["LocalAuthorizeOffline"].value == "false"
+
+
+@pytest.mark.parametrize(
+    ("initial", "expected"),
+    [
+        ({"NoSuchKey": "1"}, "NoSuchKey='1': NotSupported"),
+        ({"NumberOfConnectors": "4"}, "NumberOfConnectors='4': Rejected"),
+        ({"MeterValueSampleInterval": "abc"}, "MeterValueSampleInterval='abc': Rejected"),
+    ],
+)
+def test_initial_values_follow_the_change_rules(initial: dict[str, str], expected: str) -> None:
+    with pytest.raises(ValueError, match=expected):
+        ConfigStore(2, initial)
+
+
 # --- reconnect_delay -----------------------------------------------------------------
 
 

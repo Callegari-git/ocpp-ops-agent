@@ -63,6 +63,7 @@ def build_fleet(
             log=log,
             max_power_w=spec.max_power_w,
             plugged_status_after_reboot=spec.plugged_status_after_reboot,
+            initial_config=fleet.charger_config,
         )
         drivers: tuple[Driver, ...] = ()
         if fleet.usage is not None and tags is not None:

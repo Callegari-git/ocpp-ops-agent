@@ -14,11 +14,13 @@ from ocpp_ops.fleet.config import ChargerSpec
 from ocpp_ops.fleet.status_rows import (
     ChargerRow,
     ConnectorView,
+    SessionTotals,
     Severity,
     attention,
     connector_counts,
     rows_from_chargers,
     rows_from_registry,
+    sessions_and_power,
 )
 from status_helpers import INTERVAL, NOW, row
 
@@ -67,26 +69,44 @@ def test_rows_from_registry() -> None:
 
 
 def test_rows_from_registry_sessions_and_power() -> None:
-    """Power comes from each transaction's last MeterValues: 0 until its first sample."""
+    """Power comes from each transaction's last MeterValues. A transaction without a power
+    value yet (no sample, or samples without power) is counted apart, not as 0 W."""
     clock = FakeClock()
     registry = Registry(now=clock)
     registry.connect("CP-1")
     registry.record_boot("CP-1", "V", "M")
-    for connector_id in (1, 2):
+    for connector_id in (1, 2, 3):
         registry.start_transaction(
             "CP-1", connector_id, "TAG", AuthorizationStatus.accepted, 0, clock()
         )
-    sampled = [
+    with_power = [
         SampledValue(value="2467", measurand="Power.Active.Import", unit="W", phase="L1"),
         SampledValue(value="7.4", measurand="Power.Active.Import", unit="kW"),
     ]
-    reading = MeterReading(timestamp=clock(), sampled_values=sampled)
-    registry.record_meter_value("CP-1", 1, reading, transaction_id=1)
+    energy_only = [SampledValue(value="1200", measurand="Energy.Active.Import.Register")]
+    # Transaction ids count from 1 in start order, so here they match the connector ids.
+    for connector_id, sampled in ((1, with_power), (3, energy_only)):
+        reading = MeterReading(timestamp=clock(), sampled_values=sampled)
+        registry.record_meter_value("CP-1", connector_id, reading, transaction_id=connector_id)
+    # Connector 2: no MeterValues yet.
 
-    [charger] = rows_from_registry([_spec("CP-1", 2)], registry, INTERVAL)
+    [charger] = rows_from_registry([_spec("CP-1", 3)], registry, INTERVAL)
 
     # The per-phase value is not the total: only the overall 7.4 kW counts.
-    assert (charger.active_sessions, charger.power_w) == (2, 7_400)
+    assert (charger.active_sessions, charger.power_w, charger.sessions_awaiting_power) == (
+        3,
+        7_400,
+        2,
+    )
+
+
+def test_sessions_and_power_counts_online_chargers_only() -> None:
+    rows = [
+        row("A", sessions=3, power_w=22_000, awaiting=1),
+        row("B", sessions=2, power_w=0, awaiting=2),
+        row("C", connected=False, sessions=1, awaiting=1),  # offline: possibly stale
+    ]
+    assert sessions_and_power(rows) == SessionTotals(5, 22_000, 3)
 
 
 def test_rows_from_registry_disconnected_charger_is_not_booted() -> None:

@@ -25,6 +25,7 @@ def row(
     interval: int = INTERVAL,
     sessions: int = 0,
     power_w: float = 0.0,
+    awaiting: int = 0,
 ) -> ChargerRow:
     """`statuses[i]` is connector i's status (connector 0 first). Times are seconds before NOW.
 
@@ -48,6 +49,7 @@ def row(
         heartbeat_interval=interval,
         active_sessions=sessions,
         power_w=power_w,
+        sessions_awaiting_power=awaiting,
     )
 
 

@@ -36,6 +36,13 @@ templates:
     current: AC
     plugged_status_after_reboot: Preparing
 
+# OCPP keys every charger starts with, instead of the charger default (normal configuration
+# only: faults come from the fault engine's scenarios, never from this file).
+# Demo speed: a MeterValues every 10 s, not 60 s, so the CSMS learns each session's power
+# soon after it starts (demo sessions last 1-6 min).
+charger_config:
+  MeterValueSampleInterval: 10
+
 # Simulated drivers, each connector on its own seeded stream (remove this section for an
 # idle fleet). Demo speed: real connectors sit idle for hours and AC sessions last hours;
 # these minutes keep the grid moving. Tags come from the authorization list (--id-tags).

@@ -131,6 +131,17 @@ def test_summary_line() -> None:
     assert summary([row(connected=False)], NOW).endswith("connectors: none online")
 
 
+def test_summary_counts_sessions_without_a_reading_apart() -> None:
+    """A session whose power is not known yet adds no 0 kW: it is counted apart."""
+    rows = [
+        row("A", sessions=20, power_w=1_000_000, awaiting=3),
+        row("B", sessions=9, power_w=268_000, awaiting=2),
+    ]
+    assert "|  29 sessions, 1268.0 kW (5 awaiting first reading)  |" in summary(rows, NOW)
+    just_started = [row("A", sessions=1, awaiting=1)]
+    assert "|  1 session, 0.0 kW (1 awaiting first reading)  |" in summary(just_started, NOW)
+
+
 def test_render_layout_with_attention_list() -> None:
     rows = [
         row("CP-1"),
