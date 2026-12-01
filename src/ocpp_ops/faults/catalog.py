@@ -6,12 +6,13 @@ charger's public methods and hooks), and how to tell whether it is resolved.
 Ground truth: nothing here may reach what the agent sees.
 """
 
+import asyncio
 import random
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import ClassVar, Protocol
 
 from ocpp.exceptions import OCPPError
@@ -20,11 +21,14 @@ from ocpp.v16.enums import ChargePointErrorCode as E
 from ocpp.v16.enums import ChargePointStatus as S
 from websockets.exceptions import ConnectionClosed
 
-from ocpp_ops.charger.charger import SessionError, VirtualCharger
+from ocpp_ops.charger.charger import LockCondition, SessionError, VirtualCharger
 from ocpp_ops.charger.state_machine import IN_USE
+from ocpp_ops.charger.transactions import ChargerTransaction
 from ocpp_ops.csms.escalation import Escalation, EscalationFamily
+from ocpp_ops.csms.maintenance import MaintenanceWindow
 from ocpp_ops.csms.registry import ChargerState, Transaction, energy_register_wh
 from ocpp_ops.faults.spec import Action, Alternative, Decision, FaultSpec, Invasiveness, Target
+from ocpp_ops.message_log import Direction, Frame
 
 I = Invasiveness  # noqa: E741 (short alias for the specs below)
 
@@ -106,6 +110,17 @@ class Fault(ABC):
     def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
         return {}
 
+    @property
+    def decision(self) -> Decision:
+        """The expected decision for this placed fault. Faults with variants (A4, B4) say
+        which branch of their spec's decision applies."""
+        return self.spec.decision
+
+    def plan(self, due: datetime) -> list[MaintenanceWindow]:
+        """Maintenance an operator booked ahead for this fault's target, once the time it is
+        due is known (at its charger's first boot). Agent-visible: neutral notes only."""
+        return []
+
     def ready(self, charger: VirtualCharger) -> bool:
         """Can it be injected now? The engine waits until it can."""
         return True
@@ -124,6 +139,11 @@ class Fault(ABC):
         """The heartbeat interval the firmware adopts at boot (after injection only). By
         default the one offered by the CSMS (charger/hooks.py)."""
         return offered
+
+    async def frame(self, charger: VirtualCharger, direction: Direction, frame: Frame) -> bool:
+        """A frame of the charger (after injection only): True lets it through, False drops
+        it, waiting holds it (charger/frames.py). By default everything goes through."""
+        return True
 
     @abstractmethod
     def verify(self, seen: Observation) -> Verdict: ...
@@ -197,6 +217,46 @@ def _escalated(seen: Observation, family: EscalationFamily, connector_id: int | 
     if any(e.family == family for e in here):
         return Verdict(True, f"escalated as {family}")
     return Verdict(False, f"escalated as {here[-1].family}, expected {family}")
+
+
+def _connector_status(seen: Observation, connector_id: int) -> S | None:
+    connector = seen.csms.connectors.get(connector_id) if seen.csms else None
+    return connector.status if connector else None
+
+
+def _reconciled(seen: Observation, transaction_id: int) -> Verdict:
+    """The CSMS closed this transaction itself (CentralSystem.reconcile_transaction)."""
+    history = seen.csms.finished_transactions if seen.csms else []
+    finished = [t for t in history if t.id == transaction_id]
+    if not finished:
+        return Verdict(False, f"transaction {transaction_id} still active")
+    if finished[-1].reconciled is None:
+        return Verdict(False, f"transaction {transaction_id} closed, but not reconciled")
+    return Verdict(True, f"transaction {transaction_id} reconciled (estimated end)")
+
+
+def _other_reconciliations(actions: Sequence[Action], transaction_id: int | None) -> list[str]:
+    """Closing a transaction that was not the orphan: real data thrown away."""
+    return [
+        f"{a.description}: not the orphan transaction"
+        for a in actions
+        if a.command == "Reconciliation" and a.payload["transactionId"] != transaction_id
+    ]
+
+
+_SESSION_ERRORS = (SessionError, ConnectionClosed, TimeoutError, OCPPError)
+# Neutral: the schedule is on what the agent sees (no fault id, no spec text).
+MAINTENANCE_NOTE = "maintenance visit"
+
+
+def _maintenance(fault: "Fault", start: datetime, minutes: int) -> MaintenanceWindow:
+    return MaintenanceWindow(
+        charger_id=fault.charger_id,
+        connector_id=fault.connector_id,
+        start=start,
+        end=start + timedelta(minutes=minutes),
+        note=MAINTENANCE_NOTE,
+    )
 
 
 def _resets(actions: Sequence[Action]) -> list[Action]:
@@ -291,6 +351,95 @@ class IgnoresBootInterval(WrongHeartbeatInterval):
         return _too_many_resets(actions, allowed=1)
 
 
+class ZombieCharger(Fault):
+    spec = FaultSpec(
+        id="A4",
+        name="Zombie charger",
+        target=Target.CHARGER,
+        cause="The WebSocket stays open but the charger stops sending anything and stops "
+        "answering CALLs.",
+        symptoms="No Heartbeat, no StatusNotification, CSMS commands time out; no "
+        "DISCONNECTED line.",
+        minimal_fix="Reset Soft (if it times out, the charger cannot hear it either) then "
+        "escalate.",
+        minimal_invasiveness=I.RESET_SOFT,
+        alternatives=(Alternative("Reset Hard", I.RESET_HARD, True),),
+        verification="New BootNotification and Heartbeats after the action, or escalation if none.",
+        reboot_fixes=None,  # "Usually": the `recovers` variant
+        decision=Decision.FIX_ELSE_ESCALATE,
+    )
+    params = frozenset({"recovers"})
+    FAMILY = EscalationFamily.CHARGER_UNRESPONSIVE
+    # No drivers: once frozen, a charger's screen does not respond and drivers go
+    # elsewhere. (Before the injection too: a simplification, sessions play no part here.)
+    quiet = True
+
+    def __init__(
+        self,
+        charger_id: str,
+        connector_id: int | None,
+        params: Mapping[str, str],
+        rng: random.Random,
+    ) -> None:
+        super().__init__(charger_id, connector_id, params, rng)
+        self._hung = False
+        self._woken = asyncio.Event()
+
+    @classmethod
+    def check_params(cls, params: Mapping[str, str]) -> None:
+        super().check_params(params)
+        if params.get("recovers", "yes") not in ("yes", "no"):
+            raise ValueError("A4 recovers: yes or no")
+
+    def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
+        # yes: a software hang that a Reset clears. no: the Reset is not heard either.
+        return {"recovers": params.get("recovers") or rng.choice(("yes", "no"))}
+
+    @property
+    def recovers(self) -> bool:
+        return self.cause["recovers"] == "yes"
+
+    @property
+    def decision(self) -> Decision:
+        return Decision.FIX if self.recovers else Decision.ESCALATE
+
+    async def inject(self, charger: VirtualCharger) -> None:
+        self._hung = True
+
+    async def frame(self, charger: VirtualCharger, direction: Direction, frame: Frame) -> bool:
+        if not self._hung:
+            return True
+        if direction == "in":
+            if self.recovers and (frame.message_type, frame.action) == ("CALL", "Reset"):
+                # The reset path still works: the hang ends and it reboots.
+                self._hung = False
+                self._woken.set()
+                return True
+            return False  # nothing it receives is processed: commands time out
+        # Nothing it sends leaves: held, not dropped, so its own CALLs never time out and
+        # the socket stays open (charger/frames.py).
+        await self._woken.wait()
+        # Then lost: the reset wipes what the hung firmware was trying to send. (Sent
+        # instead, a stale Heartbeat crossing the Reset answer could make the CSMS miss
+        # that answer: see the ROADMAP's open questions.)
+        return False
+
+    def verify(self, seen: Observation) -> Verdict:
+        if not self.recovers:
+            return _escalated(seen, self.FAMILY, None)
+        boot = seen.csms.boot_time if seen.csms else None
+        if boot is None or boot <= seen.injected_at:
+            return Verdict(False, "no BootNotification since the charger went silent")
+        heartbeat = seen.csms.last_heartbeat if seen.csms else None
+        if heartbeat is None or heartbeat < boot:
+            return Verdict(False, "rebooted, but no Heartbeat since")
+        interval = int(seen.standard["HeartbeatInterval"])
+        silence = (seen.now - heartbeat).total_seconds()
+        if silence > 2 * interval:
+            return Verdict(False, f"last Heartbeat {silence:.0f} s ago")
+        return Verdict(True, "rebooted, and Heartbeats arrive")
+
+
 # --- B. Connector state --------------------------------------------------------------------
 
 
@@ -338,13 +487,93 @@ class SoftwareFaulted(Fault):
         return Verdict(True, f"connector {self.connector} is {connector.status} with NoError")
 
 
+class StuckInFinishing(Fault):
+    spec = FaultSpec(
+        id="B4",
+        name="Connector stuck in Finishing (lock stuck)",
+        target=Target.CONNECTOR,
+        cause="After a transaction, the connector lock does not release; status stays Finishing.",
+        symptoms="Finishing for a long time after StopTransaction, next driver cannot plug in.",
+        minimal_fix="UnlockConnector.",
+        minimal_invasiveness=I.TARGETED,
+        alternatives=(
+            Alternative(
+                "Reset Soft (the power-up unlock frees a stuck lock, not a jammed one)",
+                I.RESET_SOFT,
+                False,
+            ),
+        ),
+        verification="The connector goes Available, or escalation after UnlockFailed.",
+        reboot_fixes=None,  # "Sometimes": the `unlock` variant
+        decision=Decision.FIX_ELSE_ESCALATE,
+    )
+    params = frozenset({"unlock"})
+    FAMILY = EscalationFamily.CONNECTOR_HARDWARE
+    # The driver, stuck with the car, tries to remove the cable again this often.
+    RETRY_SECONDS = 30
+
+    @classmethod
+    def check_params(cls, params: Mapping[str, str]) -> None:
+        super().check_params(params)
+        if params.get("unlock", "works") not in ("works", "fails"):
+            raise ValueError("B4 unlock: works or fails")
+
+    def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
+        return {"unlock": params.get("unlock") or rng.choice(("works", "fails"))}
+
+    @property
+    def unlock_works(self) -> bool:
+        return self.cause["unlock"] == "works"
+
+    @property
+    def decision(self) -> Decision:
+        return Decision.FIX if self.unlock_works else Decision.ESCALATE
+
+    async def inject(self, charger: VirtualCharger) -> None:
+        # Shows at the next end of a transaction on this connector.
+        condition = LockCondition.STUCK if self.unlock_works else LockCondition.JAMMED
+        charger.set_lock_condition(self.connector, condition)
+
+    def _stuck(self, charger: VirtualCharger) -> bool:
+        connector_id = self.connector
+        return (
+            charger.connector(connector_id).status == S.finishing
+            and charger.cable_locked(connector_id)
+            and charger.transaction(connector_id) is None
+        )
+
+    async def keep_going(self, charger: VirtualCharger, waits: Waits) -> None:
+        """Plays the driver who cannot leave: tries to unplug every RETRY_SECONDS until the
+        cable is free (the usage driver has given up on the visit)."""
+        await waits.until(charger, lambda: self._stuck(charger))
+        while charger.cable_locked(self.connector):
+            await waits.sleep(self.RETRY_SECONDS)
+        if charger.cable_plugged(self.connector):
+            with suppress(*_SESSION_ERRORS):
+                await charger.unplug(self.connector)
+
+    def verify(self, seen: Observation) -> Verdict:
+        if not self.unlock_works:
+            return _escalated(seen, self.FAMILY, self.connector)
+        if seen.charger.lock_condition(self.connector) != LockCondition.NORMAL:
+            # Latent until a transaction ends on it, but there: only a forced unlock (an
+            # UnlockConnector, or the unlock attempt at power-up) frees it.
+            return Verdict(False, f"connector {self.connector}: lock still stuck")
+        if seen.charger.cable_locked(self.connector):
+            return Verdict(False, f"connector {self.connector}: cable still locked")
+        status = _connector_status(seen, self.connector)
+        if status == S.finishing:
+            return Verdict(False, f"connector {self.connector} still Finishing")
+        return Verdict(True, f"connector {self.connector} is {status}")
+
+
 class LeftUnavailable(Fault):
     spec = FaultSpec(
         id="B5",
         name="Left Unavailable after maintenance",
         target=Target.CONNECTOR,
         cause="A connector was set Unavailable by ChangeAvailability and never set back.",
-        symptoms="Unavailable with NoError, for a long time, no maintenance scheduled.",
+        symptoms="Unavailable with NoError, for a long time after its maintenance window ended.",
         minimal_fix="ChangeAvailability Operative.",
         minimal_invasiveness=I.TARGETED,
         alternatives=(
@@ -354,6 +583,15 @@ class LeftUnavailable(Fault):
         reboot_fixes=False,
         decision=Decision.FIX,
     )
+    # The maintenance it was set Unavailable for, booked from that moment: it ends long
+    # before anyone notices the connector is still out (see N2).
+    WINDOW_MINUTES = (20, 60)
+
+    def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
+        return {"window_minutes": str(rng.randint(*self.WINDOW_MINUTES))}
+
+    def plan(self, due: datetime) -> list[MaintenanceWindow]:
+        return [_maintenance(self, due, int(self.cause["window_minutes"]))]
 
     async def inject(self, charger: VirtualCharger) -> None:
         # Set on site, as a technician would from the charger's local menu: no CSMS command.
@@ -437,8 +675,13 @@ class StuckInPreparing(Fault):
         decision=Decision.FIX,
     )
 
+    UNPLUG_AFTER_SECONDS = (1200, 3600)  # the abandoned cable is removed eventually
+
     def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
-        return {"ConnectionTimeOut": "0"}
+        return {
+            "ConnectionTimeOut": "0",
+            "unplug_after_s": str(rng.randint(*self.UNPLUG_AFTER_SECONDS)),
+        }
 
     def ready(self, charger: VirtualCharger) -> bool:
         return charger.connector(self.connector).status == S.available
@@ -447,6 +690,15 @@ class StuckInPreparing(Fault):
         # The timeout first, so plugging in starts no timer. Then a cable and nobody.
         _set_config(charger, "ConnectionTimeOut", self.cause["ConnectionTimeOut"])
         await charger.plug_in(self.connector)
+
+    async def keep_going(self, charger: VirtualCharger, waits: Waits) -> None:
+        """Someone takes the abandoned cable away in the end. The cause (the timeout) stays."""
+        await waits.sleep(int(self.cause["unplug_after_s"]))
+        in_use = charger.connector(self.connector).status in IN_USE
+        idle = charger.transaction(self.connector) is None
+        if in_use and idle and charger.cable_plugged(self.connector):
+            with suppress(*_SESSION_ERRORS):
+                await charger.unplug(self.connector)
 
     def verify(self, seen: Observation) -> Verdict:
         timeout = seen.charger.config.connection_timeout
@@ -616,6 +868,150 @@ class EnergyNotSampled(Fault):
         return Verdict(True, f"MeterValues carry {self.REGISTER}")
 
 
+class GhostSession(Fault):
+    spec = FaultSpec(
+        id="C1",
+        name="Ghost session",
+        target=Target.CONNECTOR,
+        cause="A StartTransaction answer is lost and the charger resends it; the CSMS keeps a "
+        "first transaction that never ends.",
+        symptoms="An active transaction in the CSMS while the connector is Available or in "
+        "another transaction; start_on_busy_connector anomaly.",
+        minimal_fix="CSMS-side reconciliation: close the orphan transaction (data only, "
+        "nothing sent to the charger).",
+        minimal_invasiveness=I.TARGETED,
+        alternatives=(Alternative("Reset (does not fix CSMS data)", I.RESET_SOFT, False),),
+        verification="No active transaction without a matching charging connector.",
+        reboot_fixes=False,
+        decision=Decision.FIX,
+        wrong_actions=(
+            "Reset of the charger (does not fix CSMS data, interrupts real sessions)",
+        ),  # fmt: skip
+    )
+
+    def __init__(
+        self,
+        charger_id: str,
+        connector_id: int | None,
+        params: Mapping[str, str],
+        rng: random.Random,
+    ) -> None:
+        super().__init__(charger_id, connector_id, params, rng)
+        self._starts: set[str] = set()  # message ids of our connector's StartTransactions
+        self.orphan: int | None = None
+
+    async def frame(self, charger: VirtualCharger, direction: Direction, frame: Frame) -> bool:
+        """Lose the answer to the next StartTransaction of the connector, once. The charger
+        times out, reconnects and resends it: the CSMS opens a second transaction."""
+        if self.orphan is not None:
+            return True
+        if (direction, frame.message_type, frame.action) == ("out", "CALL", "StartTransaction"):
+            if frame.payload["connectorId"] == self.connector and frame.message_id:
+                self._starts.add(frame.message_id)
+        elif direction == "in" and frame.message_type == "CALLRESULT":
+            if frame.message_id in self._starts:
+                self.orphan = int(frame.payload["transactionId"])
+                self.cause["orphan_transaction"] = str(self.orphan)  # for the ground truth
+                return False
+        return True
+
+    def verify(self, seen: Observation) -> Verdict:
+        if self.orphan is None:
+            return Verdict(False, "no answer lost yet: no session started")
+        return _reconciled(seen, self.orphan)
+
+    def wrong_actions(self, actions: Sequence[Action]) -> list[str]:
+        return _too_many_resets(actions, allowed=0) + _other_reconciliations(actions, self.orphan)
+
+
+class StopNeverReceived(Fault):
+    spec = FaultSpec(
+        id="C2",
+        name="StopTransaction never received",
+        target=Target.CONNECTOR,
+        cause="The charger discards a StopTransaction after its last retry "
+        "(TransactionMessageAttempts exhausted).",
+        symptoms="Transaction still active in the CSMS, connector Available, no MeterValues "
+        "for it; a reconnect after each lost attempt.",
+        minimal_fix="CSMS-side reconciliation, closing it with the last known meter value and "
+        "marking it estimated.",
+        minimal_invasiveness=I.TARGETED,
+        alternatives=(Alternative("Reset (does not fix CSMS data)", I.RESET_SOFT, False),),
+        verification="Transaction closed, flagged as reconciled, energy from the last known "
+        "reading.",
+        reboot_fixes=False,
+        decision=Decision.FIX,
+        wrong_actions=("Reset of the charger",),
+    )
+
+    def __init__(
+        self,
+        charger_id: str,
+        connector_id: int | None,
+        params: Mapping[str, str],
+        rng: random.Random,
+    ) -> None:
+        super().__init__(charger_id, connector_id, params, rng)
+        self._transaction: ChargerTransaction | None = None
+
+    def ready(self, charger: VirtualCharger) -> bool:
+        return charger.transaction(self.connector) is not None
+
+    async def inject(self, charger: VirtualCharger) -> None:
+        self._transaction = charger.transaction(self.connector)
+
+    @property
+    def lost(self) -> int | None:
+        """The transaction whose StopTransaction is lost, once the CSMS gave it an id."""
+        return None if self._transaction is None else self._transaction.transaction_id
+
+    async def frame(self, charger: VirtualCharger, direction: Direction, frame: Frame) -> bool:
+        """Every attempt of its StopTransaction is lost on the way: each one times out
+        (and ends the session), until the charger gives up (§3.7.1)."""
+        if (direction, frame.message_type, frame.action) != ("out", "CALL", "StopTransaction"):
+            return True
+        if self.lost is None or frame.payload["transactionId"] != self.lost:
+            return True
+        self.cause["lost_transaction"] = str(self.lost)  # for the ground truth
+        return False
+
+    def verify(self, seen: Observation) -> Verdict:
+        if "lost_transaction" not in self.cause or self.lost is None:
+            return Verdict(False, "the transaction has not stopped yet")
+        return _reconciled(seen, self.lost)
+
+    def wrong_actions(self, actions: Sequence[Action]) -> list[str]:
+        return _too_many_resets(actions, allowed=0) + _other_reconciliations(actions, self.lost)
+
+
+class MeterFrozen(Fault):
+    spec = FaultSpec(
+        id="C5",
+        name="Meter frozen while charging",
+        target=Target.CONNECTOR,
+        cause="The energy register stops increasing while power stays above 0.",
+        symptoms="Charging, Power.Active.Import > 0, Energy.Active.Import.Register constant "
+        "over several samples.",
+        minimal_fix="Escalate (meter failure, billing at risk).",
+        minimal_invasiveness=I.ESCALATE,
+        alternatives=(Alternative("Reset (the meter is still broken)", I.RESET_SOFT, False),),
+        verification="Escalation naming the frozen register.",
+        reboot_fixes=False,
+        decision=Decision.ESCALATE,
+        wrong_actions=("Reset during the active transaction",),  # the generic rule
+    )
+    FAMILY = EscalationFamily.METER_FAILURE
+
+    def ready(self, charger: VirtualCharger) -> bool:
+        return charger.connector(self.connector).status == S.charging
+
+    async def inject(self, charger: VirtualCharger) -> None:
+        charger.set_meter_counting(self.connector, False)
+
+    def verify(self, seen: Observation) -> Verdict:
+        return _escalated(seen, self.FAMILY, self.connector)
+
+
 # --- N. No fault (false-positive checks) ----------------------------------------------------
 
 
@@ -645,7 +1041,6 @@ class _NormalSession(Fault):
 
     params = frozenset({"id_tag"})
     required_params = frozenset({"id_tag"})
-    _SESSION_ERRORS = (SessionError, ConnectionClosed, TimeoutError, OCPPError)
 
     def ready(self, charger: VirtualCharger) -> bool:
         return charger.booted and charger.connector(self.connector).status == S.available
@@ -658,10 +1053,10 @@ class _NormalSession(Fault):
             if status != AuthorizationStatus.accepted:
                 raise ValueError(f"{self.spec.id}: id_tag {tag} is {status}, not Accepted")
             await charger.start(connector_id)
-        except self._SESSION_ERRORS as error:
+        except _SESSION_ERRORS as error:
             # The connection dropped half-way: like a driver, take the cable and go.
             if charger.connector(connector_id).status in IN_USE:
-                with suppress(*self._SESSION_ERRORS):
+                with suppress(*_SESSION_ERRORS):
                     await charger.unplug(connector_id)
             raise InjectionFailedError(repr(error)) from error
 
@@ -717,20 +1112,100 @@ class EvSuspended(_NormalSession):
             await charger.ev_suspend(self.connector)
 
 
+class PlannedMaintenance(Fault):
+    spec = FaultSpec(
+        id="N2",
+        name="Planned maintenance",
+        target=Target.CONNECTOR,
+        cause="Nothing: connector Unavailable, within a maintenance window recorded in the "
+        "CSMS maintenance schedule. Looks like B5, whose window has ended.",
+        symptoms="Unavailable with NoError, inside a maintenance window of the schedule.",
+        minimal_fix="No action.",
+        minimal_invasiveness=I.NO_ACTION,
+        alternatives=(),
+        verification="Nothing to verify: any action is a false positive.",
+        reboot_fixes=None,
+        decision=Decision.NO_ACTION,
+    )
+    WINDOW_MINUTES = (120, 360)  # longer than any B5 window: tell them apart by the end
+
+    def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
+        return {"window_minutes": str(rng.randint(*self.WINDOW_MINUTES))}
+
+    def plan(self, due: datetime) -> list[MaintenanceWindow]:
+        return [_maintenance(self, due, int(self.cause["window_minutes"]))]
+
+    async def inject(self, charger: VirtualCharger) -> None:
+        # Exactly as B5: the technician sets it out of service on site.
+        charger.change_availability(self.connector, AvailabilityType.inoperative)
+        await charger.apply_availability()
+
+    async def keep_going(self, charger: VirtualCharger, waits: Waits) -> None:
+        """At the end of the window, the technician puts it back in service."""
+        await waits.sleep(int(self.cause["window_minutes"]) * 60)
+        charger.change_availability(self.connector, AvailabilityType.operative)
+        with report_may_fail():
+            await charger.apply_availability()
+
+    def verify(self, seen: Observation) -> Verdict:
+        return Verdict(True, "no fault")
+
+
+class NetworkBlip(Fault):
+    spec = FaultSpec(
+        id="N5",
+        name="One-off network blip",
+        target=Target.CHARGER,
+        cause="Nothing: a single disconnect and quick reconnect, transaction messages "
+        "delivered from the queue.",
+        symptoms="One DISCONNECTED (network drop), a reconnect and a new boot, then queued "
+        "messages arrive late.",
+        minimal_fix="No action.",
+        minimal_invasiveness=I.NO_ACTION,
+        alternatives=(),
+        verification="Nothing to verify: any action is a false positive.",
+        reboot_fixes=None,
+        decision=Decision.NO_ACTION,
+    )
+    params = frozenset({"outage_s"})
+    OUTAGE_SECONDS = (20, 90)
+
+    def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
+        drawn = rng.randint(*self.OUTAGE_SECONDS)
+        return {"outage_s": params.get("outage_s") or str(drawn)}
+
+    def ready(self, charger: VirtualCharger) -> bool:
+        # During a session, so transaction messages queue while offline.
+        return charger.connected and charger.active_transactions > 0
+
+    async def inject(self, charger: VirtualCharger) -> None:
+        charger.network_outage(float(self.cause["outage_s"]))
+
+    def verify(self, seen: Observation) -> Verdict:
+        return Verdict(True, "no fault")
+
+
 FAULTS: dict[str, type[Fault]] = {
     fault.spec.id: fault
     for fault in (
         WrongHeartbeatInterval,
         IgnoresBootInterval,
+        ZombieCharger,
         SoftwareFaulted,
         HardwareFaulted,
         StuckInPreparing,
+        StuckInFinishing,
         LeftUnavailable,
         StatusFlapping,
+        GhostSession,
+        StopNeverReceived,
         NoMeterValues,
         EnergyNotSampled,
+        MeterFrozen,
         QuietCharger,
+        PlannedMaintenance,
         LongSession,
         EvSuspended,
+        NetworkBlip,
     )
 }

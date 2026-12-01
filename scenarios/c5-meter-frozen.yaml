@@ -1,0 +1,9 @@
+# C5 (docs/faults/catalog.md): the energy register stops while the power stays above 0.
+# Broken hardware: it stays frozen in later sessions and after reboots. Expected: escalate.
+# Ground truth: which fault is on which charger. Never shown to the agent.
+name: c5-meter-frozen
+seed: 117
+fleet: ../fleet.yaml
+faults:
+  # `at`: seconds after the charger's first accepted boot (then: once it is charging).
+  - {fault: C5, charger: AMP-DC-010, connector: 1, at: 30}

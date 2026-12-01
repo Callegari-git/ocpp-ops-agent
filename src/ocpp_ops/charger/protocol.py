@@ -87,6 +87,14 @@ class ChargerChargePoint(ChargePoint):
         status = self._charger.change_availability(connector_id, AvailabilityType(type))
         return call_result.ChangeAvailability(status=status)
 
+    @on(Action.unlock_connector)
+    def on_unlock_connector(self, connector_id: int) -> call_result.UnlockConnector:
+        return call_result.UnlockConnector(status=self._charger.unlock_connector(connector_id))
+
+    @after(Action.unlock_connector)
+    def after_unlock_connector(self, connector_id: int) -> None:
+        self._charger.unlock_later(connector_id)
+
     @after(Action.change_availability)
     def after_change_availability(self, connector_id: int, type: str) -> None:
         # §5.2: the StatusNotification reports the change once it has happened, so after

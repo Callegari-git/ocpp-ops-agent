@@ -115,6 +115,15 @@ class FinishedTransaction(Transaction):
     # From the charger's timestamps, not from when the messages reached us: a StopTransaction
     # queued while the charger was offline still gives the real duration.
     duration_s: float
+    # Closed by the CSMS, not by a StopTransaction (see reconcile_transaction): why, when
+    # (our clock), and whether meter_stop / stopped_at are estimates.
+    reconciled: str | None = None
+    reconciled_at: datetime | None = None
+    estimated: bool = False
+
+
+class UnknownTransactionError(ValueError):
+    """No active transaction with this id on this charger."""
 
 
 AnomalyKind = Literal["unknown_transaction", "start_on_busy_connector"]
@@ -331,6 +340,38 @@ class Registry:
         )
         charger.finished_transactions.append(finished)
         del charger.finished_transactions[:-MAX_FINISHED_TRANSACTIONS]
+
+    def reconcile_transaction(
+        self, charger_id: str, transaction_id: int, reason: str
+    ) -> FinishedTransaction:
+        """Close an active transaction the charger will never close, with what we last knew:
+        the last energy register reading (meter_start if none) and its time (the start if
+        none). Both are estimates: the real end is unknown."""
+        charger = self._chargers.get(charger_id)
+        transaction = charger.active_transactions.get(transaction_id) if charger else None
+        if charger is None or transaction is None:
+            raise UnknownTransactionError(
+                f"{charger_id} has no active transaction {transaction_id}"
+            )
+        reading = transaction.last_meter_value
+        register = energy_register_wh(reading) if reading is not None else None
+        meter_stop = transaction.meter_start if register is None else int(register)
+        stopped_at = transaction.started_at if reading is None else reading.timestamp
+        del charger.active_transactions[transaction_id]
+        finished = FinishedTransaction(
+            **transaction.model_dump(exclude={"energy_wh"}),
+            energy_wh=meter_stop - transaction.meter_start,
+            meter_stop=meter_stop,
+            stopped_at=stopped_at,
+            stop_reason=Reason.other,
+            duration_s=(stopped_at - transaction.started_at).total_seconds(),
+            reconciled=reason,
+            reconciled_at=self._now(),
+            estimated=True,
+        )
+        charger.finished_transactions.append(finished)
+        del charger.finished_transactions[:-MAX_FINISHED_TRANSACTIONS]
+        return finished
 
     def record_configuration(
         self, charger_id: str, keys: list[ConfigurationKey], unknown_keys: list[str]

@@ -20,7 +20,8 @@ from ocpp_ops.clock import Sleep
 from ocpp_ops.csms.authorization import AuthorizationList
 from ocpp_ops.fleet.config import MinMax, Usage
 
-# Seconds between plugging in and presenting the tag.
+# Seconds between the first and the second half of an arrival: plugging in and presenting
+# the tag, in either order.
 AUTHORIZE_DELAY_SECONDS = MinMax(min=5, max=30)
 # What can interrupt a visit: the connector changed under the driver (a reset, an
 # availability change), or the connection failed during a call. The driver then leaves.
@@ -55,6 +56,8 @@ class Visit:
     charge_s: float
     driver_stops: bool  # stop (Local), then unplug; otherwise just unplug (EVDisconnected)
     stay_after_stop_s: float
+    # Tag first, then the cable after authorize_delay_s; otherwise the other way round.
+    tag_first: bool
 
 
 def usage_seed(fleet_seed: int, charger_id: str, connector_id: int) -> int:
@@ -83,6 +86,8 @@ def plan_visit(usage: Usage, tags: TagPool, rng: random.Random) -> Visit:
         charge_s=_uniform(rng, usage.charge_minutes) * 60,
         driver_stops=rng.random() < usage.driver_stop_share,
         stay_after_stop_s=_uniform(rng, usage.stay_after_stop_minutes) * 60,
+        # Drawn even when the share is 0, so the share never changes the other draws.
+        tag_first=rng.random() < usage.tag_first_share,
     )
 
 
@@ -112,11 +117,18 @@ class Driver:
     async def _visit(self, visit: Visit, sleep: Sleep) -> None:
         charger, connector_id = self.charger, self.connector_id
         try:
-            await charger.plug_in(connector_id)
-            await sleep(visit.authorize_delay_s)
-            status = await charger.authorize(connector_id, visit.id_tag)
-            if status != AuthorizationStatus.accepted:
-                return  # refused: the charger has already ended the use
+            if visit.tag_first:
+                status = await charger.authorize(connector_id, visit.id_tag)
+                if status != AuthorizationStatus.accepted:
+                    return  # refused: nothing was started
+                await sleep(visit.authorize_delay_s)
+                await charger.plug_in(connector_id)
+            else:
+                await charger.plug_in(connector_id)
+                await sleep(visit.authorize_delay_s)
+                status = await charger.authorize(connector_id, visit.id_tag)
+                if status != AuthorizationStatus.accepted:
+                    return  # refused: the charger has already ended the use
             await charger.start(connector_id)
             await sleep(visit.charge_s)
             if visit.driver_stops:
@@ -128,8 +140,10 @@ class Driver:
 
     async def _leave(self) -> None:
         """The visit was interrupted: the driver takes the cable and goes, if it's in."""
-        if self._status() not in IN_USE:
-            return  # e.g. a firmware that reports Available after a reboot, cable or not
+        if self._status() not in IN_USE or not self.charger.cable_plugged(self.connector_id):
+            # No cable to take: a firmware that reports Available after a reboot (it forgot
+            # the cable), or a tag presented and no cable yet (ConnectionTimeOut ends it).
+            return
         try:
             await self.charger.unplug(self.connector_id)
         except _VISIT_ERRORS:

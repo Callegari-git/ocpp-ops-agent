@@ -1,9 +1,9 @@
 """Was each fault resolved, by which actions, and how invasive were they?
 
 Actions are what the CSMS recorded in its JSONL log (the audit trail): the state-changing
-commands it sent, and escalations. The agent's tools and the rule-based baseline both go
-through the CSMS, so both are counted the same way. Reads (GetConfiguration) are not
-actions.
+commands it sent, escalations and reconciliations. The agent's tools and the rule-based
+baseline both go through the CSMS, so both are counted the same way. Reads
+(GetConfiguration) are not actions.
 """
 
 from collections.abc import Mapping
@@ -15,13 +15,14 @@ from ocpp.v16.enums import Reason, ResetType
 
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.escalation import ESCALATED, escalations_in_log
+from ocpp_ops.csms.reconciliation import RECONCILED
 from ocpp_ops.csms.registry import Registry
 from ocpp_ops.faults.catalog import Observation, Verdict
 from ocpp_ops.faults.engine import FaultEngine, Placed
 from ocpp_ops.faults.spec import Action, Decision, Invasiveness
 from ocpp_ops.message_log import LogRecord
 
-_TARGETED_COMMANDS = {"ChangeConfiguration", "ChangeAvailability"}
+_TARGETED_COMMANDS = {"ChangeConfiguration", "ChangeAvailability", "UnlockConnector"}
 _RESET_LEVELS = {ResetType.soft: Invasiveness.RESET_SOFT, ResetType.hard: Invasiveness.RESET_HARD}
 _RESET_STOP_REASONS = {Reason.soft_reset, Reason.hard_reset}
 
@@ -47,14 +48,17 @@ class Outcome:
 
 
 def actions_in_log(records: list[LogRecord], charger_id: str, since: datetime) -> list[Action]:
-    """State-changing commands the CSMS sent to this charger, and its escalations, since
-    `since`."""
+    """State-changing commands the CSMS sent to this charger, its escalations and its
+    reconciliations, since `since`."""
     actions = []
     for r in records:
         if r.charger_id != charger_id or r.timestamp < since:
             continue
         if r.message_type == ESCALATED:
             actions.append(_action(r, "Escalation", Invasiveness.ESCALATE))
+        elif r.message_type == RECONCILED:
+            # Data only, but it changes the records a bill is made from: targeted.
+            actions.append(_action(r, "Reconciliation", Invasiveness.TARGETED))
         elif (r.direction, r.message_type) != ("out", "CALL") or r.action is None:
             continue
         elif r.action in _TARGETED_COMMANDS:
@@ -76,6 +80,10 @@ def _describe(command: str, payload: Mapping[str, object]) -> str:
         return f"ChangeAvailability connector {payload['connectorId']} {payload['type']}"
     if command == "Reset":
         return f"Reset {payload['type']}"
+    if command == "UnlockConnector":
+        return f"UnlockConnector connector {payload['connectorId']}"
+    if command == "Reconciliation":
+        return f"Reconciliation of transaction {payload['transactionId']}"
     where = "" if payload["connectorId"] is None else f" connector {payload['connectorId']}"
     return f"Escalation{where}: {payload['family']}"
 

@@ -1,0 +1,11 @@
+# A4 (docs/faults/catalog.md): the socket stays open, the charger sends nothing and answers
+# nothing; CSMS commands time out. Variant `recovers` (yes/no) drawn from the fault's own
+# seeded RNG: a Soft Reset brings it back, or is not heard either (escalate). No drivers on
+# this charger (a frozen charger's screen does not respond either).
+# Ground truth: which fault is on which charger. Never shown to the agent.
+name: a4-zombie-charger
+seed: 113
+fleet: ../fleet.yaml
+faults:
+  # `at`: seconds after the charger's first accepted boot.
+  - {fault: A4, charger: VTX-AC-003, at: 60}

@@ -1,4 +1,6 @@
 # B5 (docs/faults/catalog.md): a connector set Unavailable on site and never set back.
+# Its maintenance window (20-60 min, drawn) is booked in the CSMS schedule and ends while
+# the connector stays out of service: compare its end with now to tell it from N2.
 # Ground truth: which fault is on which charger. Never shown to the agent.
 name: b5-left-unavailable
 seed: 105

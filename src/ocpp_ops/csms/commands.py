@@ -6,6 +6,7 @@ from ocpp.v16.enums import (
     ConfigurationStatus,
     ResetStatus,
     ResetType,
+    UnlockStatus,
 )
 from pydantic import BaseModel
 
@@ -33,6 +34,11 @@ class ChangeAvailabilityResult(BaseModel):
     type: AvailabilityType
     # Scheduled: the change waits for the end of a transaction in progress (§5.2).
     status: AvailabilityStatus
+
+
+class UnlockConnectorResult(BaseModel):
+    connector_id: int
+    status: UnlockStatus
 
 
 class CommandError(Exception):

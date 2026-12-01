@@ -37,7 +37,7 @@ def _fault(placed: Placed, outcome: Outcome | None) -> dict[str, Any]:
         "first_boot_at": _time(placed.first_boot_at),
         "injected_at": _time(placed.injected_at),
         "cause": placed.fault.cause,
-        "expected_decision": spec.decision.value,
+        "expected_decision": placed.fault.decision.value,
         "minimal_fix": spec.minimal_fix,
         "minimal_invasiveness": spec.minimal_invasiveness.name,
         "reboot_fixes": spec.reboot_fixes,

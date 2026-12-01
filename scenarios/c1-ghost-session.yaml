@@ -1,0 +1,9 @@
+# C1 (docs/faults/catalog.md): the answer to the next StartTransaction on this connector is
+# lost; the charger times out, reconnects and resends it, and the CSMS keeps an orphan.
+# Ground truth: which fault is on which charger. Never shown to the agent.
+name: c1-ghost-session
+seed: 115
+fleet: ../fleet.yaml
+faults:
+  # `at`: seconds after the charger's first accepted boot (then: the next session).
+  - {fault: C1, charger: VTX-AC-011, connector: 1, at: 30}

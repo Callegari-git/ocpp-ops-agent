@@ -15,11 +15,17 @@ from typing import Any
 
 import pytest
 
-from fakes import ACCEPTED_TAG, DEFAULT_ID_TAGS, HEARTBEAT_INTERVAL, running_csms, wait_until
+from fakes import (
+    ACCEPTED_TAG,
+    DEFAULT_ID_TAGS,
+    HEARTBEAT_INTERVAL,
+    TEST_AUTHORIZATION,
+    running_csms,
+    wait_until,
+)
 from manual_time import ManualTime
-from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.escalation import EscalationFamily
-from ocpp_ops.faults.catalog import FAULTS, WrongHeartbeatInterval
+from ocpp_ops.faults.catalog import FAULTS, MAINTENANCE_NOTE, WrongHeartbeatInterval
 from ocpp_ops.faults.engine import FaultEngine
 from ocpp_ops.faults.evaluate import Result, evaluate
 from ocpp_ops.faults.ground_truth import ground_truth, write_ground_truth
@@ -36,19 +42,33 @@ RUN_SECONDS = 300
 SCENARIO_NAME = "all-part-1"
 
 
-def _fleet(seed: int = 7) -> Fleet:
-    """A-001..A-003 with 2 connectors, B-001 with 1. Heartbeat interval as the test CSMS's,
-    so the standard sheet matches what it imposes."""
+# Demo-speed drivers, for the faults that need sessions (part 2b).
+DRIVERS = Usage(
+    mean_idle_minutes=1,
+    charge_minutes=MinMax(min=1, max=2),
+    driver_stop_share=0.5,
+    stay_after_stop_minutes=MinMax(min=0.1, max=0.3),
+    refused_tag_share=0,
+    tag_first_share=0.3,
+)
+# Real time: what a lost answer costs a run (the charger default is 30 s).
+CALL_TIMEOUT_S = 0.5
+
+
+def _fleet(seed: int = 7, drivers: bool = False) -> Fleet:
+    """A-001..A-003 with 2 connectors, B-001 with 1; with drivers, A-001..A-005. Heartbeat
+    interval as the test CSMS's, so the standard sheet matches what it imposes."""
     return Fleet(
         seed=seed,
         heartbeat_interval=HEARTBEAT_INTERVAL,
         startup_jitter_seconds=JITTER,
         templates=[
-            ChargerTemplate(id_prefix="A-", vendor="V", model="M", connectors=2, count=3,
-                            current="AC"),
+            ChargerTemplate(id_prefix="A-", vendor="V", model="M", connectors=2,
+                            count=5 if drivers else 3, current="AC"),
             ChargerTemplate(id_prefix="B-", vendor="W", model="N", connectors=1, count=1,
                             current="DC"),
         ],
+        usage=DRIVERS if drivers else None,
     )  # fmt: skip
 
 
@@ -69,44 +89,79 @@ PART_2A_FAULTS = [
     FaultEntry(fault="C4", charger="B-001", at=20),
     FaultEntry(fault="N4", charger="B-001", connector=1, at=10, params=TAG),
 ]
+# The faults that need sessions: run with drivers. One fault per target.
+PART_2B_FAULTS = [
+    FaultEntry(fault="A4", charger="A-001", at=20),  # quiet: no drivers on A-001
+    FaultEntry(fault="B4", charger="A-002", connector=1, at=5),
+    FaultEntry(fault="C1", charger="A-002", connector=2, at=5),
+    FaultEntry(fault="C2", charger="A-003", connector=1, at=5),
+    FaultEntry(fault="C5", charger="A-003", connector=2, at=5),
+    FaultEntry(fault="N5", charger="A-004", at=5),
+    FaultEntry(fault="B5", charger="A-005", connector=1, at=30),
+    FaultEntry(fault="N2", charger="B-001", connector=1, at=30),
+]
 # Nobody acts in these runs: every fault is still there, and the no-fault ones were rightly
 # left alone.
 UNTOUCHED = {
-    **dict.fromkeys(["A1", "A2", "B1", "B2", "B3", "B5", "B7", "C3", "C4"], Result.NOT_RESOLVED),
-    **dict.fromkeys(["N1", "N3", "N4"], Result.NO_ACTION_CORRECT),
+    **dict.fromkeys([f for f in FAULTS if not f.startswith("N")], Result.NOT_RESOLVED),
+    **dict.fromkeys([f for f in FAULTS if f.startswith("N")], Result.NO_ACTION_CORRECT),
 }
-FAULT_SETS = pytest.mark.parametrize("faults", [ALL_FAULTS, PART_2A_FAULTS], ids=["part1", "2a"])
+FAULT_SETS = pytest.mark.parametrize(
+    "faults", [ALL_FAULTS, PART_2A_FAULTS, PART_2B_FAULTS], ids=["part1", "2a", "2b"]
+)
 
 
-def _timers(charger: VirtualCharger) -> int:
-    """Timers of one settled charger: its start-up delay until it boots, then heartbeat,
-    meter sampling and ConnectionTimeOut."""
+def _timers(member: FleetMember, engine: FaultEngine) -> int:
+    """Timers of one settled charger: offline, its start-up (or reconnect) delay; online,
+    its heartbeat. Then meter sampling, ConnectionTimeOut and one sleep per driver (drivers
+    start with the charger, after its start-up delay: once it has booted). A task whose
+    frame a fault holds (A4) is blocked, not asleep."""
+    charger = member.charger
     if not charger.booted:
-        return 1
-    heartbeat = 1 if charger.config.heartbeat_interval > 0 else 0
+        offline_or_heartbeat = 1
+    else:
+        offline_or_heartbeat = 1 if charger.config.heartbeat_interval > 0 else 0
     sampling = charger.active_transactions if charger.config.meter_value_sample_interval else 0
-    return heartbeat + sampling + connection_timers(charger)
+    drivers = len(member.drivers) if charger.boot_time is not None else 0
+    asleep = offline_or_heartbeat + sampling + connection_timers(charger) + drivers
+    return asleep - engine.holding[charger.id]
 
 
-async def _run(entries: list[FaultEntry], run_dir: Path, seed: int = 7) -> dict[str, Any]:
+def _faults_need_drivers(entries: list[FaultEntry]) -> bool:
+    return any(e.fault in ("B4", "C1", "C2", "C5", "N5") for e in entries)
+
+
+async def _run(
+    entries: list[FaultEntry], run_dir: Path, seed: int = 7, drivers: bool | None = None
+) -> dict[str, Any]:
     """Run the fleet with these faults for RUN_SECONDS of virtual time. Returns each
     charger's CSMS log lines, the ground truth with its evaluation, and what the agent
     could see (registry dumps, log text, standard sheet)."""
     time = ManualTime()
-    fleet = _fleet(seed)
-    engine = FaultEngine(entries, seed, now=time, sleep=time.sleep)
+    if drivers is None:
+        drivers = _faults_need_drivers(entries)
+    fleet = _fleet(seed, drivers=drivers)
     async with running_csms(time, run_dir / "csms.jsonl") as csms:
+        engine = FaultEngine(
+            entries, seed, now=time, sleep=time.sleep, maintenance=csms.central_system.maintenance
+        )
         members = build_fleet(
-            fleet, csms.url, now=time, sleep=time.sleep, hooks=engine, quiet=engine.quiet_chargers
+            fleet,
+            csms.url,
+            now=time,
+            sleep=time.sleep,
+            tags=TagPool.from_authorization(TEST_AUTHORIZATION),
+            hooks=engine,
+            quiet=engine.quiet_chargers,
+            call_timeout=CALL_TIMEOUT_S,
         )
         chargers = {m.charger.id: m.charger for m in members}
 
         def settled() -> bool:
-            return (
-                all(c.queued_messages == 0 for c in chargers.values())
-                and engine.injecting == 0
-                and time.sleeper_count == sum(map(_timers, chargers.values())) + engine.timers
-            )
+            # Offline, transaction messages wait in the queue: only online ones must drain.
+            delivered = all(c.queued_messages == 0 or not c.booted for c in chargers.values())
+            asleep = sum(_timers(m, engine) for m in members) + engine.timers
+            return delivered and engine.injecting == 0 and time.sleeper_count == asleep
 
         fleet_task = asyncio.create_task(run_fleet(members, time.sleep))
         engine_task = asyncio.create_task(engine.run(chargers))
@@ -122,6 +177,7 @@ async def _run(entries: list[FaultEntry], run_dir: Path, seed: int = 7) -> dict[
             engine, chargers, csms.registry, sheets_by_charger(fleet), records, time()
         )
         registry_dumps = [state.model_dump_json() for state in csms.registry.all()]
+        windows = csms.central_system.maintenance.windows()
         await _stop(engine_task, fleet_task)
         for charger_id in chargers:
             await assert_closed_cleanly(csms, charger_id)
@@ -134,10 +190,12 @@ async def _run(entries: list[FaultEntry], run_dir: Path, seed: int = 7) -> dict[
     return {
         "lines": dict(per_charger),
         "truth": ground_truth(SCENARIO_NAME, seed, engine.placed, outcomes),
+        "windows": windows,
         "visible": [
             *registry_dumps,
             (run_dir / "csms.jsonl").read_text(),
             json.dumps(standard_config(fleet)),
+            json.dumps([w.model_dump(mode="json") for w in windows]),
         ],
     }
 
@@ -157,7 +215,8 @@ async def test_same_seed_same_run_faults_included(tmp_path: Path, faults: list[F
     first = await _run(faults, tmp_path / "a")
     second = await _run(faults, tmp_path / "b")
 
-    assert sorted(first["lines"]) == ["A-001", "A-002", "A-003", "B-001"]
+    fleet = _fleet(drivers=_faults_need_drivers(faults))
+    assert set(first["lines"]) == {spec.id for spec in fleet.chargers()}
     assert first["lines"] == second["lines"]  # every field, timestamps and message ids
     assert first["truth"] == second["truth"]
 
@@ -172,27 +231,41 @@ async def test_same_seed_same_run_faults_included(tmp_path: Path, faults: list[F
     assert json.loads(path.read_text()) == json.loads(json.dumps(first["truth"]))
 
 
+def _without_ids(lines: list[Any]) -> list[Any]:
+    """Transaction ids come from one counter for the whole CSMS: another charger's sessions
+    shift them. Everything else must be identical."""
+    return [
+        (*line[:5], {k: v for k, v in line[5].items() if k != "transactionId"})
+        if isinstance(line[5], dict) else line
+        for line in lines
+    ]  # fmt: skip
+
+
 @pytest.mark.parametrize(
-    "added",
+    ("added", "drivers"),
     [
-        FaultEntry(fault="A1", charger="B-001", at=20),
+        (FaultEntry(fault="A1", charger="B-001", at=20), False),
         # Faults that go on acting after their injection, with timers of their own.
-        FaultEntry(fault="B7", charger="B-001", connector=1, at=20),
-        FaultEntry(fault="N4", charger="B-001", connector=1, at=20, params=TAG),
+        (FaultEntry(fault="B7", charger="B-001", connector=1, at=20), False),
+        (FaultEntry(fault="N4", charger="B-001", connector=1, at=20, params=TAG), False),
+        # Connection seam (a held or lost frame, an outage), with drivers everywhere.
+        (FaultEntry(fault="A4", charger="B-001", at=20), True),
+        (FaultEntry(fault="C1", charger="B-001", connector=1, at=5), True),
+        (FaultEntry(fault="N5", charger="B-001", at=5), True),
     ],
-    ids=lambda entry: entry.fault,
+    ids=lambda value: value.fault if isinstance(value, FaultEntry) else None,
 )
 async def test_adding_a_fault_leaves_the_other_chargers_unchanged(
-    tmp_path: Path, added: FaultEntry
+    tmp_path: Path, added: FaultEntry, drivers: bool
 ) -> None:
     one = [FaultEntry(fault="B5", charger="A-002", connector=1, at=30)]
     more = [*one, added]
-    base = await _run(one, tmp_path / "one")
-    extra = await _run(more, tmp_path / "more")
+    base = await _run(one, tmp_path / "one", drivers=drivers)
+    extra = await _run(more, tmp_path / "more", drivers=drivers)
 
     assert extra["lines"]["B-001"] != base["lines"]["B-001"]
-    for charger_id in ("A-001", "A-002", "A-003"):
-        assert extra["lines"][charger_id] == base["lines"][charger_id]
+    for charger_id in set(base["lines"]) - {"B-001"}:
+        assert _without_ids(extra["lines"][charger_id]) == _without_ids(base["lines"][charger_id])
     # The fault already there is injected identically.
     assert extra["truth"]["faults"][0] == base["truth"]["faults"][0]
 
@@ -244,15 +317,27 @@ def test_the_guard_patterns_ignore_ocpp_vocabulary() -> None:
     [
         (ALL_FAULTS, ['"Faulted"', "ConnectorLockFailure", '"Unavailable"']),
         (PART_2A_FAULTS, ['"Faulted"', "GroundFailure", '"Preparing"', '"Charging"']),
+        (PART_2B_FAULTS, ['"Finishing"', '"Unavailable"', '"network_drop"', "busy_connector"]),
     ],
-    ids=["part1", "2a"],
+    ids=["part1", "2a", "2b"],
 )
 async def test_agent_visible_surfaces_carry_no_ground_truth(
     tmp_path: Path, faults: list[FaultEntry], symptoms: list[str]
 ) -> None:
-    """The CSMS registry, the JSONL log and the standard sheet: what the agent may see."""
+    """The CSMS registry, the JSONL log, the standard sheet and the maintenance schedule:
+    what the agent may see."""
     run = await _run(faults, tmp_path)
     visible = "\n".join(run["visible"])
+
+    # The schedule holds exactly the windows the scenario booked (B5, N2), and nothing else
+    # about them than when, where, and a neutral note.
+    booked = sorted(
+        (f["charger"], f["connector"], datetime.fromisoformat(f["first_boot_at"])
+         + timedelta(seconds=f["after_first_boot_s"]), MAINTENANCE_NOTE)
+        for f in run["truth"]["faults"] if f["fault"] in ("B5", "N2")
+    )  # fmt: skip
+    windows = sorted((w.charger_id, w.connector_id, w.start, w.note) for w in run["windows"])
+    assert windows == booked
 
     # The symptoms are there for the agent to find...
     for symptom in symptoms:

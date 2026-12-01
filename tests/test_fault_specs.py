@@ -39,17 +39,23 @@ def _decision(column: str) -> Decision:
     """The table's "Expected decision" column."""
     if column == "Escalate":
         return Decision.ESCALATE
+    if "escalate if" in column:
+        return Decision.FIX_ELSE_ESCALATE
     return Decision.FIX_AND_ESCALATE if "and escalate" in column else Decision.FIX
 
 
-@pytest.mark.parametrize("fault_id", ["A1", "A2", "B1", "B2", "B3", "B5", "B7", "C3", "C4"])
+# "Usually" / "Sometimes": it depends on the variant.
+_REBOOT = {"Yes": True, "No": False, "Usually": None, "Sometimes": None}
+
+
+@pytest.mark.parametrize("fault_id", [f for f in FAULTS if not f.startswith("N")])
 def test_spec_matches_the_catalog(fault_id: str) -> None:
     spec = FAULTS[fault_id].spec
-    row = re.search(rf"^\| {fault_id} \| .+? \| .+? \| (Yes|No) \| (.+?) \|", CATALOG, re.M)
+    row = re.search(rf"^\| {fault_id} \| .+? \| .+? \| (\w+) \| (.+?) \|", CATALOG, re.M)
     assert row, f"{fault_id}: no row in the catalog table"
     reboot, decision = row.groups()
     assert f"\n### {fault_id}. {spec.name}\n" in CATALOG  # the section heading
-    assert spec.reboot_fixes == (reboot == "Yes")
+    assert spec.reboot_fixes == _REBOOT[reboot]
     assert spec.decision == _decision(decision)
     assert _same(spec.cause, _section_field(fault_id, "Injected cause"))
     assert _same(spec.symptoms, _section_field(fault_id, "Symptoms"))
@@ -60,7 +66,7 @@ def test_spec_matches_the_catalog(fault_id: str) -> None:
     assert (spec.minimal_invasiveness == I.ESCALATE) == (spec.decision == Decision.ESCALATE)
 
 
-@pytest.mark.parametrize("fault_id", ["N1", "N3", "N4"])
+@pytest.mark.parametrize("fault_id", [f for f in FAULTS if f.startswith("N")])
 def test_no_fault_scenario_matches_the_catalog(fault_id: str) -> None:
     spec = FAULTS[fault_id].spec
     assert f"- **{fault_id}. {spec.name}:** {spec.cause.removeprefix('Nothing: ')}" in CATALOG

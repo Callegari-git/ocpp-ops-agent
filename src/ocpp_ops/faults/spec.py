@@ -28,6 +28,9 @@ class Decision(StrEnum):
     ESCALATE = "escalate"
     # Fix what can be fixed remotely, and escalate the cause (e.g. a firmware bug).
     FIX_AND_ESCALATE = "fix and escalate"
+    # Try the fix; escalate if it does not work. Which one is right depends on the variant
+    # (Fault.decision gives it for a placed fault).
+    FIX_ELSE_ESCALATE = "fix, else escalate"
     NO_ACTION = "no action"
 
 
@@ -58,7 +61,8 @@ class FaultSpec:
     minimal_invasiveness: Invasiveness
     alternatives: tuple[Alternative, ...]
     verification: str
-    # The catalog's "Reboot fixes it?" column; None for no-fault scenarios (nothing to fix).
+    # The catalog's "Reboot fixes it?" column. None: nothing to fix (no-fault scenarios), or
+    # it depends on the variant ("Usually", "Sometimes").
     reboot_fixes: bool | None
     decision: Decision
     # Besides the one that applies to every fault: a Reset that interrupts a transaction.

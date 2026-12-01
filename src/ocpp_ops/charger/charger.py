@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Callable, Collection, Coroutine, Mapping
 from contextlib import suppress
 from datetime import datetime, timedelta
+from enum import StrEnum
 from typing import Any
 from urllib.parse import quote
 
@@ -26,6 +27,7 @@ from ocpp.v16.enums import (
     RegistrationStatus,
     ResetType,
     UnitOfMeasure,
+    UnlockStatus,
 )
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
@@ -34,6 +36,7 @@ from websockets.typing import Subprotocol
 
 from ocpp_ops.cancellation import is_cancelling
 from ocpp_ops.charger.config import ConfigStore
+from ocpp_ops.charger.frames import FrameSeam
 from ocpp_ops.charger.hooks import ChargerHooks
 from ocpp_ops.charger.meter import EnergyMeter
 from ocpp_ops.charger.protocol import ChargerChargePoint
@@ -65,6 +68,15 @@ PLUGGED_STATUSES_AFTER_REBOOT = frozenset({S.finishing, S.preparing, S.available
 # Statuses a connector can have during one of our transactions. SuspendedEVSE is never
 # entered by the simulator yet.
 _TRANSACTION_STATUSES = frozenset({S.charging, S.suspended_ev})
+
+
+class LockCondition(StrEnum):
+    """The connector's cable lock: it locks when a transaction starts and normally releases
+    when it stops (UnlockConnectorOnEVSideDisconnect, §9.1)."""
+
+    NORMAL = "normal"
+    STUCK = "stuck"  # does not release by itself; a forced unlock frees it (and fixes it)
+    JAMMED = "jammed"  # nothing releases it remotely
 
 
 def charger_endpoint(csms_url: str, charger_id: str) -> str:
@@ -151,6 +163,14 @@ class VirtualCharger:
         # Connectors with a cable plugged in, as the firmware knows it. A driver can present
         # a tag first and plug in after, or the other way round (§4.9 A2).
         self._plugged: set[int] = set()
+        # Connectors whose cable is locked in, and how each lock behaves (hardware state:
+        # kept across reboots; only a fault engine or a test changes it).
+        self._locked: set[int] = set()
+        self._lock_condition = dict.fromkeys(
+            range(1, number_of_connectors + 1), LockCondition.NORMAL
+        )
+        # Until then, the network is down: connecting fails (see network_outage()).
+        self._network_back_at: datetime | None = None
         self._transactions: dict[int, ChargerTransaction] = {}  # by connector
         self._queue = TransactionQueue()
         # Set while run() runs: tasks that outlive a connection (meter sampling,
@@ -205,6 +225,12 @@ class VirtualCharger:
     def cable_plugged(self, connector_id: int) -> bool:
         return connector_id in self._plugged
 
+    def cable_locked(self, connector_id: int) -> bool:
+        return connector_id in self._locked
+
+    def lock_condition(self, connector_id: int) -> LockCondition:
+        return self._lock_condition[connector_id]
+
     def meter_wh(self, connector_id: int) -> int:
         """The connector's Energy.Active.Import.Register now, in Wh."""
         return self._meters[connector_id].register_wh()
@@ -231,6 +257,25 @@ class VirtualCharger:
     def queued_messages(self) -> int:
         """Transaction-related messages not yet delivered to the CSMS."""
         return len(self._queue)
+
+    # --- Hardware and network conditions (seams for the fault engine and tests) ---
+
+    def set_meter_counting(self, connector_id: int, counting: bool) -> None:
+        """False: the energy register stops increasing, though the power is still measured
+        (a broken meter). Kept across sessions and reboots, like the meter itself."""
+        self._meters[connector_id].set_counting(counting)
+
+    def set_lock_condition(self, connector_id: int, condition: LockCondition) -> None:
+        if connector_id not in self._lock_condition:
+            raise ValueError(f"{self.id} has no connector {connector_id}")
+        self._lock_condition[connector_id] = condition
+
+    def network_outage(self, seconds: float) -> None:
+        """The network goes down for `seconds`: the connection drops without a close frame
+        (a cut cable, a lost mobile link), and connecting fails until it is back."""
+        self._network_back_at = self._now() + timedelta(seconds=seconds)
+        if self._websocket is not None:
+            self._websocket.transport.abort()
 
     # --- The single path for status changes ---
 
@@ -310,6 +355,9 @@ class VirtualCharger:
 
     async def _connect_and_serve(self) -> bool:
         """Run one connection until it ends. Returns False if we could not connect at all."""
+        if self._network_back_at is not None and self._now() < self._network_back_at:
+            logger.info("%s: network down, cannot connect", self.id)
+            return False
         try:
             # proxy=None: otherwise websockets picks up the system's proxy settings.
             async with connect(self._endpoint, subprotocols=[OCPP16], proxy=None) as websocket:
@@ -336,6 +384,10 @@ class VirtualCharger:
             )
             connection = logging_connection
             logging_connection.record_event("CONNECTED", {})
+        seam = None
+        if self._hooks is not None:
+            seam = FrameSeam(connection, self, self._hooks)
+            connection = seam
         charge_point = ChargerChargePoint(
             self, connection, self._new_message_id, self._call_timeout
         )
@@ -353,6 +405,8 @@ class VirtualCharger:
             self._heartbeat_task = None
             self._sender_task = None
             self._queue.interrupt()  # a status waiting for the queue gives up (see set_status)
+            if seam is not None:
+                seam.close()
             if logging_connection is not None:
                 logging_connection.record_event("DISCONNECTED", close_info)
 
@@ -515,6 +569,7 @@ class VirtualCharger:
         transaction = ChargerTransaction(connector_id, id_tag, meter.register_wh(), self._now())
         self._transactions[connector_id] = transaction
         meter.set_power(self._max_power_w)
+        self._locked.add(connector_id)
         self._restart_sampling(connector_id)
         request = call.StartTransaction(
             connector_id=connector_id,
@@ -562,6 +617,9 @@ class VirtualCharger:
             await self._stop_transaction(
                 connector_id, Reason.ev_disconnected, info="EV side disconnected"
             )
+        if connector_id in self._locked:
+            # The lock did not release: the cable stays in, the connector stays Finishing.
+            raise SessionError(f"{self.id}: connector {connector_id}: the cable is locked")
         await self._end_use(connector_id)
 
     async def _end_use(self, connector_id: int) -> None:
@@ -573,6 +631,7 @@ class VirtualCharger:
         direct path to Unavailable (B8 is empty): Available first, then Unavailable.
         """
         self._plugged.discard(connector_id)
+        self._locked.discard(connector_id)
         self._authorized_tags.pop(connector_id, None)
         status = self._connectors[connector_id].status
         direct = status == S.finishing and not self._operative[connector_id]
@@ -590,6 +649,8 @@ class VirtualCharger:
         self._restart_sampling(connector_id)  # no transaction any more: just stops it
         meter = self._meters[connector_id]
         meter.set_power(0)
+        if self._lock_condition[connector_id] == LockCondition.NORMAL:
+            self._locked.discard(connector_id)  # before the status: Finishing, unlocked
         request = call.StopTransaction(
             meter_stop=meter.register_wh(),
             timestamp=self._now().isoformat(),
@@ -884,6 +945,40 @@ class VirtualCharger:
             connector_id, S.available if self._operative[connector_id] else S.unavailable
         )
 
+    def unlock_connector(self, connector_id: int) -> UnlockStatus:
+        """UnlockConnector (§5.18): a forced unlock, e.g. asked by a help desk for a driver
+        who cannot remove the cable. Returns the answer.
+
+        A transaction on the connector is stopped first (reason UnlockCommand), but in a
+        session task after the answer (unlock_later): **a deviation** from §5.18, which
+        wants the transaction finished before the answer. ocpp reads one message at a time
+        and waits for a handler before reading the next, so a handler that waited for its
+        own StatusNotification / StopTransaction answers would block forever.
+        """
+        if connector_id not in self._meters:
+            return UnlockStatus.not_supported  # no lock there (connector 0, or unknown)
+        if self._lock_condition[connector_id] == LockCondition.JAMMED:
+            return UnlockStatus.unlock_failed
+        if connector_id not in self._transactions:
+            self._force_unlock(connector_id)
+        return UnlockStatus.unlocked
+
+    def unlock_later(self, connector_id: int) -> None:
+        """After the UnlockConnector answer: stop a transaction in progress, then unlock."""
+        if connector_id in self._transactions:
+            self._start_session_task(lambda: self._stop_and_unlock(connector_id))
+
+    async def _stop_and_unlock(self, connector_id: int) -> None:
+        if connector_id in self._transactions:  # it may have ended since the answer
+            await self._stop_transaction(connector_id, Reason.unlock_command)
+        if self._lock_condition[connector_id] != LockCondition.JAMMED:
+            self._force_unlock(connector_id)
+
+    def _force_unlock(self, connector_id: int) -> None:
+        """A forced unlock frees a stuck lock, and the mechanism works normally again."""
+        self._locked.discard(connector_id)
+        self._lock_condition[connector_id] = LockCondition.NORMAL
+
     def reset_later(self, reset_type: ResetType) -> None:
         """Start an accepted Reset, once its answer has been sent (protocol @after handler).
 
@@ -933,6 +1028,11 @@ class VirtualCharger:
         await self._sleep(self._reboot_delay)
         if self._hooks is not None:
             await self._hooks.after_reboot(self)
+        for connector_id in list(self._locked):
+            # At power-up the firmware tries to unlock connectors with no transaction (they
+            # were all stopped above): a stuck lock is freed, a jammed one is not.
+            if self._lock_condition[connector_id] != LockCondition.JAMMED:
+                self._force_unlock(connector_id)
         after = self._plugged_status_after_reboot
         for connector_id in self.connector_ids[1:]:
             # Only Preparing and Finishing are left: every transaction was stopped above.

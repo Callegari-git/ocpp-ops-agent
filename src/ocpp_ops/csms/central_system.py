@@ -11,6 +11,7 @@ from ocpp.v16.enums import (
     ConfigurationStatus,
     ResetStatus,
     ResetType,
+    UnlockStatus,
 )
 from websockets.exceptions import ConnectionClosed
 
@@ -25,10 +26,13 @@ from ocpp_ops.csms.commands import (
     CommandTimeoutError,
     GetConfigurationResult,
     ResetResult,
+    UnlockConnectorResult,
 )
 from ocpp_ops.csms.escalation import Escalation, EscalationFamily, escalation_record
 from ocpp_ops.csms.handlers import CsmsChargePoint
-from ocpp_ops.csms.registry import ConfigurationKey, Registry
+from ocpp_ops.csms.maintenance import MaintenanceSchedule
+from ocpp_ops.csms.reconciliation import reconciliation_record
+from ocpp_ops.csms.registry import ConfigurationKey, FinishedTransaction, Registry
 from ocpp_ops.message_log import Connection, LoggingConnection, MessageLog, describe_close
 
 
@@ -60,6 +64,8 @@ class CentralSystem:
         self._call_timeout = call_timeout
         # The live session for each charger id: where commands are sent.
         self._charge_points: dict[str, CsmsChargePoint] = {}
+        # Planned maintenance, readable by operators (and the week-3 agent).
+        self.maintenance = MaintenanceSchedule()
 
     async def handle_connection(self, connection: Connection, charger_id: str) -> None:
         """Serve one charger from connect to disconnect."""
@@ -134,6 +140,26 @@ class CentralSystem:
         return ChangeAvailabilityResult(
             connector_id=connector_id, type=type, status=AvailabilityStatus(response.status)
         )
+
+    async def unlock_connector(self, charger_id: str, connector_id: int) -> UnlockConnectorResult:
+        """Ask the charger to unlock a connector's cable (§5.18). A transaction on it is
+        stopped by the charger (reason UnlockCommand)."""
+        response = await self._call(charger_id, call.UnlockConnector(connector_id=connector_id))
+        return UnlockConnectorResult(
+            connector_id=connector_id, status=UnlockStatus(response.status)
+        )
+
+    def reconcile_transaction(
+        self, charger_id: str, transaction_id: int, reason: str
+    ) -> FinishedTransaction:
+        """Close an orphan transaction in our records, with an estimated end (last known
+        meter reading). Data only: nothing is sent to the charger. Recorded in the JSONL
+        log. Raises UnknownTransactionError if it is not active."""
+        if not reason.strip():
+            raise ValueError("a reconciliation needs a reason")
+        finished = self.registry.reconcile_transaction(charger_id, transaction_id, reason)
+        self._log.write(reconciliation_record(charger_id, finished))
+        return finished
 
     def escalate(
         self,

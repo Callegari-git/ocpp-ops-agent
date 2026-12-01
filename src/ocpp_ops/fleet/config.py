@@ -107,6 +107,8 @@ class Usage(_Strict):
     stay_after_stop_minutes: MinMax
     # Arrivals presenting a Blocked or Expired tag (from the authorization list).
     refused_tag_share: float = Field(ge=0, le=1)
+    # Drivers who present their tag before plugging in (§4.9 A2 allows both orders).
+    tag_first_share: float = Field(default=0, ge=0, le=1)
 
 
 class Fleet(_Strict):

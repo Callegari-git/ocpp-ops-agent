@@ -104,11 +104,6 @@ async def run_embedded(
     With a scenario (whose fleet is `fleet`): only its chargers run, the fault engine
     injects its faults, and on exit the evaluation goes to a ground-truth file.
     """
-    engine = None
-    if scenario is not None:
-        engine = FaultEngine(
-            scenario.scenario.faults, scenario.fleet.seed, now=utc_now, sleep=asyncio.sleep
-        )
     with MessageLog(_log_file(log_dir, "csms")) as log:
         central_system = CentralSystem(
             Registry(now=utc_now),
@@ -117,6 +112,15 @@ async def run_embedded(
             now=utc_now,
             authorization=authorization,
         )
+        engine = None
+        if scenario is not None:
+            engine = FaultEngine(
+                scenario.scenario.faults,
+                scenario.fleet.seed,
+                now=utc_now,
+                sleep=asyncio.sleep,
+                maintenance=central_system.maintenance,
+            )
         server = await start_server(central_system, "127.0.0.1", port)
         async with server:
             url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"

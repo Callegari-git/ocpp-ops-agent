@@ -1,0 +1,10 @@
+# C2 (docs/faults/catalog.md): every attempt of the StopTransaction of the next session on
+# this connector is lost (each one times out and ends the connection), until the charger
+# gives up. The CSMS keeps the transaction active.
+# Ground truth: which fault is on which charger. Never shown to the agent.
+name: c2-stop-never-received
+seed: 116
+fleet: ../fleet.yaml
+faults:
+  # `at`: seconds after the charger's first accepted boot (then: once a session runs).
+  - {fault: C2, charger: NWT-AC-007, connector: 2, at: 30}

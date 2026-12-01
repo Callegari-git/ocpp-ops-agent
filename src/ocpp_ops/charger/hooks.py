@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:  # only for type hints; avoids a circular import at runtime
     from ocpp_ops.charger.charger import VirtualCharger
+    from ocpp_ops.message_log import Direction, Frame
 
 
 class ChargerHooks(Protocol):
@@ -25,6 +26,11 @@ class ChargerHooks(Protocol):
     def booted(self, charger: VirtualCharger) -> None:
         """The boot sequence is done: BootNotification accepted, every status reported.
         Synchronous: it must not change anything itself, only take note."""
+
+    async def frame(self, charger: VirtualCharger, direction: Direction, frame: Frame) -> bool:
+        """A frame about to leave ("out") or just received ("in"), see charger/frames.py.
+        True lets it through, False drops it. Waiting delays it; never returning holds it
+        until the session ends."""
 
     async def after_reboot(self, charger: VirtualCharger) -> None:
         """The charger has restarted (after a Reset), still offline: what the firmware

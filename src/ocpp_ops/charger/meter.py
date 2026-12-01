@@ -27,6 +27,8 @@ class EnergyMeter:
         self._energy_uj = 0
         self._power_w = 0
         self._since = now()  # energy is integrated up to this time
+        # False: a broken meter. The power is still measured, but the register stops.
+        self._counting = True
 
     @property
     def power_w(self) -> int:
@@ -40,6 +42,10 @@ class EnergyMeter:
         self._integrate()
         self._power_w = watts
 
+    def set_counting(self, counting: bool) -> None:
+        self._integrate()
+        self._counting = counting
+
     def register_wh(self) -> int:
         """Energy.Active.Import.Register now, in whole Wh."""
         self._integrate()
@@ -48,5 +54,6 @@ class EnergyMeter:
     def _integrate(self) -> None:
         now = self._now()
         elapsed_us = (now - self._since) // _ONE_MICROSECOND  # exact integer division
-        self._energy_uj += self._power_w * elapsed_us
+        if self._counting:
+            self._energy_uj += self._power_w * elapsed_us
         self._since = now

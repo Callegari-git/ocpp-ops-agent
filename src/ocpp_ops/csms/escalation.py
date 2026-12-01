@@ -22,6 +22,8 @@ class EscalationFamily(StrEnum):
     CONNECTOR_HARDWARE = "connector hardware failure"
     INTERMITTENT_CONNECTOR = "intermittent connector failure"
     FIRMWARE_CONFIGURATION = "firmware does not keep configuration"
+    CHARGER_UNRESPONSIVE = "charger unresponsive"
+    METER_FAILURE = "meter failure"
     OTHER = "other"
 
 

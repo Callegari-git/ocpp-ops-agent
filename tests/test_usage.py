@@ -2,6 +2,7 @@
 virtual time (ManualTime)."""
 
 import asyncio
+import dataclasses
 import random
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -81,6 +82,18 @@ def test_visits_stay_within_the_profile() -> None:
 def test_refused_tag_share(share: float, expected: set[str]) -> None:
     usage = USAGE.model_copy(update={"refused_tag_share": share})
     assert {visit.id_tag for visit in _visits(4, count=50, usage=usage)} == expected
+
+
+@pytest.mark.parametrize(
+    ("share", "expected"), [(0.0, {False}), (1.0, {True}), (0.5, {False, True})]
+)
+def test_tag_first_share(share: float, expected: set[bool]) -> None:
+    usage = USAGE.model_copy(update={"tag_first_share": share})
+    visits = _visits(5, count=50, usage=usage)
+    assert {visit.tag_first for visit in visits} == expected
+    # Always drawn, so the share changes nothing else about the visits.
+    others = [dataclasses.replace(visit, tag_first=False) for visit in visits]
+    assert others == [dataclasses.replace(v, tag_first=False) for v in _visits(5, count=50)]
 
 
 def test_refused_share_without_refused_tags_uses_accepted_ones() -> None:
@@ -289,3 +302,29 @@ async def test_driver_leaves_cleanly_after_a_reset_mid_session(
     [finished] = state.finished_transactions
     assert finished.stop_reason.value == "HardReset"
     assert finished.id_tag_status == AuthorizationStatus.accepted
+
+
+async def test_tag_first_driver(time: ManualTime, sim_csms: CsmsHarness) -> None:
+    """Tag first (Available -> Preparing on the Authorize), then the cable, then charging."""
+    usage = USAGE.model_copy(update={"tag_first_share": 1.0, "refused_tag_share": 0.0})
+    charger = make_charger(sim_csms.url, time)
+    driver = Driver(charger, 1, usage, TAGS, random.Random(0))
+    async with running(charger, csms=sim_csms):
+        task = asyncio.create_task(driver.run(time.sleep))
+        try:
+            await wait_until(lambda: charger.booted and _quiet(time, [charger], 1))
+            while charger.transaction(1) is None:
+                time.advance_to_next()
+                await wait_until(lambda: _quiet(time, [charger], 1))
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    steps = [
+        r.action if r.action != "StatusNotification" else r.payload["status"]
+        for r in read_log(sim_csms.log_path)
+        if r.direction == "in" and r.message_type == "CALL"
+        and r.payload.get("connectorId", 1) == 1 and r.action != "Heartbeat"
+    ]  # fmt: skip
+    assert steps[-4:] == ["Authorize", "Preparing", "Charging", "StartTransaction"]

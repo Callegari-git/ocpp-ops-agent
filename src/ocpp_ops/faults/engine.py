@@ -12,14 +12,16 @@ import random
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from ocpp.exceptions import OCPPError
 
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.clock import Clock, Sleep
+from ocpp_ops.csms.maintenance import MaintenanceSchedule
 from ocpp_ops.faults.catalog import FAULTS, Fault, InjectionFailedError
 from ocpp_ops.faults.scenario import FaultEntry
+from ocpp_ops.message_log import Direction, Frame
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +50,16 @@ class FaultEngine:
     """Implements ChargerHooks for every charger it is given to, and the Waits a fault that
     goes on after its injection uses (faults/catalog.py)."""
 
-    def __init__(self, entries: Sequence[FaultEntry], seed: int, now: Clock, sleep: Sleep) -> None:
+    def __init__(
+        self,
+        entries: Sequence[FaultEntry],
+        seed: int,
+        now: Clock,
+        sleep: Sleep,
+        maintenance: MaintenanceSchedule | None = None,
+    ) -> None:
+        """`maintenance`: the CSMS's schedule, where faults book planned maintenance (N2,
+        B5). Required only by those."""
         self.placed = [
             Placed(
                 entry,
@@ -63,6 +74,7 @@ class FaultEngine:
         ]
         self._now = now
         self._sleep = sleep
+        self._maintenance = maintenance
         # When each charger's first BootNotification was accepted: `at` counts from there.
         self.first_boot: dict[str, datetime] = {}
         # Events of faults waiting for a charger to be ready, set at each status change and
@@ -72,6 +84,9 @@ class FaultEngine:
         # time, or between two steps) and none is in the middle of an injection.
         self.timers = 0
         self.injecting = 0
+        # Frames a fault is holding right now, per charger (charger/frames.py): the task
+        # that sent one is blocked, not asleep.
+        self.holding: dict[str, int] = defaultdict(int)
 
     @property
     def quiet_chargers(self) -> frozenset[str]:
@@ -91,6 +106,17 @@ class FaultEngine:
     def booted(self, charger: VirtualCharger) -> None:
         self.first_boot.setdefault(charger.id, self._now())
         self._wake(charger.id)
+
+    async def frame(self, charger: VirtualCharger, direction: Direction, frame: Frame) -> bool:
+        for fault in self._injected_on(charger.id):
+            self.holding[charger.id] += 1
+            try:
+                allowed = await fault.frame(charger, direction, frame)
+            finally:
+                self.holding[charger.id] -= 1
+            if not allowed:
+                return False
+        return True
 
     async def after_reboot(self, charger: VirtualCharger) -> None:
         for fault in self._injected_on(charger.id):
@@ -135,6 +161,14 @@ class FaultEngine:
             for placed in self.placed:
                 tasks.create_task(self._inject(placed, chargers[placed.entry.charger]))
 
+    def _book(self, fault: Fault, due: datetime) -> None:
+        windows = fault.plan(due)
+        if windows and self._maintenance is None:
+            raise ValueError(f"{fault.spec.id} books maintenance: the engine needs the schedule")
+        for window in windows:
+            assert self._maintenance is not None
+            self._maintenance.book(window)
+
     async def _inject(self, placed: Placed, charger: VirtualCharger) -> None:
         """`at` seconds after the charger's first accepted boot, never before it: before its
         first boot a charger is not in service yet, and a fault on it means nothing (a boot
@@ -142,6 +176,7 @@ class FaultEngine:
         fault = placed.fault
         await self.until(charger, lambda: charger.id in self.first_boot)
         placed.first_boot_at = self.first_boot[charger.id]
+        self._book(fault, placed.first_boot_at + timedelta(seconds=placed.entry.at))
         since_boot = (self._now() - placed.first_boot_at).total_seconds()
         if placed.entry.at > since_boot:
             await self.sleep(placed.entry.at - since_boot)

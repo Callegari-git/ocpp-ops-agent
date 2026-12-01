@@ -1,0 +1,10 @@
+# B4 (docs/faults/catalog.md): the connector lock stops releasing; it shows at the next end
+# of a session (Finishing, the driver cannot take the cable). Variant `unlock` (works/fails)
+# drawn from the fault's own seeded RNG: UnlockConnector frees it, or answers UnlockFailed.
+# Ground truth: which fault is on which charger. Never shown to the agent.
+name: b4-stuck-in-finishing
+seed: 114
+fleet: ../fleet.yaml
+faults:
+  # `at`: seconds after the charger's first accepted boot.
+  - {fault: B4, charger: AMP-DC-005, connector: 1, at: 30}

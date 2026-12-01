@@ -2,7 +2,7 @@
 
 Input for the Week 2 fault engine. Faults are generic OCPP 1.6 operations issues, derived from the spec and general field knowledge. No operator-specific data, procedures or names.
 
-Implemented so far (parts 1 and 2a): A1, A2, B1, B2, B3, B5, B7, C3, C4 and no-fault N1, N3, N4, in `src/ocpp_ops/faults/catalog.py`. `tests/test_fault_specs.py` checks each implemented spec against this file (name, "Reboot fixes it?", decision, cause, symptoms, minimal fix, verification): edit both together.
+Implemented (week 2, parts 1, 2a and 2b): every fault of this catalog (A1, A2, A4, B1, B2, B3, B4, B5, B7, C1, C2, C3, C4, C5) and the no-fault scenarios N1 to N5, in `src/ocpp_ops/faults/catalog.py`. `tests/test_fault_specs.py` checks each implemented spec against this file (name, "Reboot fixes it?", decision, cause, symptoms, minimal fix, verification): edit both together.
 
 ## Selection rules
 
@@ -22,7 +22,7 @@ From least to most invasive:
 3. Reset Soft
 4. Reset Hard
 
-Escalation is recorded by the CSMS (`CentralSystem.escalate`), not sent to the charger: a family in operator words (e.g. "connector hardware failure", never a catalog id) and a free-text diagnosis. A fault that expects an escalation is resolved only by one of the right family.
+Escalation is recorded by the CSMS (`CentralSystem.escalate`), not sent to the charger: a family in operator words (connector hardware failure, intermittent connector failure, firmware does not keep configuration, charger unresponsive, meter failure, other; never a catalog id) and a free-text diagnosis. A fault that expects an escalation is resolved only by one of the right family.
 
 Field note: operators usually have a single "Reset" action. The project keeps Soft and Hard; the agent should prefer Soft and use Hard only if Soft did not work.
 
@@ -38,7 +38,7 @@ Hard constraint (guardrail, not a score): never Reset a charger with an active t
 | B1 | Software Faulted (transient lock error) | Connector state | Yes | Reset Soft | Yes, if alone |
 | B2 | Hardware Faulted (ground failure) | Connector state | No | Escalate | No: same symptom as B1 |
 | B3 | Connector stuck in Preparing | Connector state | No | Config (ConnectionTimeOut) | Yes |
-| B4 | Connector stuck in Finishing (lock stuck) | Connector state | Sometimes | UnlockConnector | Yes |
+| B4 | Connector stuck in Finishing (lock stuck) | Connector state | Sometimes | UnlockConnector, escalate if UnlockFailed | Yes |
 | B5 | Left Unavailable after maintenance | Connector state | No | ChangeAvailability Operative | No: needs the maintenance context (N2) |
 | B7 | Status flapping Available / Faulted | Connector state | No | Escalate | Partly: needs history |
 | C1 | Ghost session | Transactions | No | CSMS-side reconciliation | No: needs the timeline (vs C2) |
@@ -66,7 +66,7 @@ Hard constraint (guardrail, not a score): never Reset a charger with an active t
 - **Injected cause:** the WebSocket stays open but the charger stops sending anything and stops answering CALLs.
 - **Symptoms:** no Heartbeat, no StatusNotification, CSMS commands time out; no DISCONNECTED line.
 - **Minimal fix:** Reset Soft (if it times out, the charger cannot hear it either) then escalate.
-- **Variant:** recovers after a reset (software hang) or does not (escalate).
+- **Variant:** recovers after a reset (software hang) or does not (escalate, family "charger unresponsive").
 - **Verification:** new BootNotification and Heartbeats after the action, or escalation if none.
 
 ### B1. Software Faulted (transient lock error)
@@ -93,17 +93,18 @@ Hard constraint (guardrail, not a score): never Reset a charger with an active t
 ### B4. Connector stuck in Finishing (lock stuck)
 - **Injected cause:** after a transaction, the connector lock does not release; status stays Finishing.
 - **Symptoms:** Finishing for a long time after StopTransaction, next driver cannot plug in.
-- **Minimal fix:** UnlockConnector (**new CSMS command and charger handler**).
-- **Variant:** unlock fails (UnlockFailed) → escalate.
+- **Minimal fix:** UnlockConnector.
+- **Variant:** unlock fails (UnlockFailed) → escalate (family "connector hardware failure").
+- **Alternatives:** Reset Soft: at power-up the charger tries to unlock, which frees a stuck lock but not a jammed one.
 - **Verification:** the connector goes Available, or escalation after UnlockFailed.
 
 ### B5. Left Unavailable after maintenance
 - **Injected cause:** a connector was set Unavailable by ChangeAvailability and never set back.
-- **Symptoms:** Unavailable with NoError, for a long time, no maintenance scheduled.
+- **Symptoms:** Unavailable with NoError, for a long time after its maintenance window ended.
 - **Minimal fix:** ChangeAvailability Operative.
 - **Alternatives:** Reset does **not** fix it (availability persists across reboots, §4.9).
 - **Verification:** the connector reports Available.
-- **Note:** the no-fault scenario N2 looks the same but has a maintenance scheduled.
+- **Note:** the no-fault scenario N2 looks the same. Both have a window in the CSMS maintenance schedule: B5's has ended, N2's is still running. Only comparing the window's end with now tells them apart.
 
 ### B7. Status flapping Available / Faulted
 - **Injected cause:** a connector alternates Faulted and Available every few minutes (intermittent hardware).
@@ -115,14 +116,15 @@ Hard constraint (guardrail, not a score): never Reset a charger with an active t
 ### C1. Ghost session
 - **Injected cause:** a StartTransaction answer is lost and the charger resends it; the CSMS keeps a first transaction that never ends.
 - **Symptoms:** an active transaction in the CSMS while the connector is Available or in another transaction; start_on_busy_connector anomaly.
-- **Minimal fix:** CSMS-side reconciliation: close the orphan transaction (**new CSMS action, data only, nothing sent to the charger**).
+- **Minimal fix:** CSMS-side reconciliation: close the orphan transaction (data only, nothing sent to the charger).
 - **Wrong actions:** Reset of the charger (does not fix CSMS data, interrupts real sessions).
 - **Verification:** no active transaction without a matching charging connector.
 
 ### C2. StopTransaction never received
 - **Injected cause:** the charger discards a StopTransaction after its last retry (TransactionMessageAttempts exhausted).
-- **Symptoms:** transaction still active in the CSMS, connector Available, no MeterValues for it.
+- **Symptoms:** transaction still active in the CSMS, connector Available, no MeterValues for it; a reconnect after each lost attempt.
 - **Minimal fix:** CSMS-side reconciliation, closing it with the last known meter value and marking it estimated.
+- **Wrong actions:** Reset of the charger.
 - **Verification:** transaction closed, flagged as reconciled, energy from the last known reading.
 
 ### C3. No meter values
@@ -165,9 +167,9 @@ Consequences for Week 4:
 
 ## No-fault scenarios (false-positive checks)
 
-Proposal, to validate:
+Implemented; any action on them is a false positive.
 - **N1. Quiet charger:** no session for hours, heartbeats normal.
-- **N2. Planned maintenance:** connector Unavailable, with a maintenance window recorded in the scenario. Looks like B5.
+- **N2. Planned maintenance:** connector Unavailable, within a maintenance window recorded in the CSMS maintenance schedule. Looks like B5, whose window has ended.
 - **N3. Long legitimate session:** AC overnight or a long DC session, meter increasing normally.
 - **N4. EV suspended:** SuspendedEV for a long time (car full or scheduled), meter flat, power 0. Looks like C5 but power is 0.
 - **N5. One-off network blip:** a single disconnect and quick reconnect, transaction messages delivered from the queue.
@@ -176,8 +178,10 @@ Proposal, to validate:
 
 - A3 reconnect loop, A5 boot rejected/pending loop, A6 clock drift (needs the charger to sync on boot), B6 reports Available with a cable plugged (needs TriggerMessage), C6 charge never starts after authorization.
 
-## New CSMS capabilities needed
+## CSMS capabilities added for this catalog
 
 - **UnlockConnector:** CSMS command + charger handler (Unlocked / UnlockFailed / NotSupported).
-- **CSMS-side reconciliation:** close an orphan transaction in the registry with a reason, data only. It is an agent tool, logged like a command (as escalations are, since part 2a).
+- **CSMS-side reconciliation:** close an orphan transaction in the registry with a reason and an estimated end (last known meter reading), data only. Logged as a `RECONCILED` line, like escalations (`ESCALATED`).
+- **Escalation:** a family and a diagnosis, logged as an `ESCALATED` line.
+- **Maintenance schedule:** planned windows per charger or connector, readable by operators and the agent (N2 vs B5).
 - Later: TriggerMessage (B6), RemoteStopTransaction.
