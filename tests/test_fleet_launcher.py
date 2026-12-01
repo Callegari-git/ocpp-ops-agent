@@ -8,16 +8,29 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
+from ocpp.messages import Call
 from ocpp.v16.enums import ChargePointStatus as S
 
-from fakes import HEARTBEAT_INTERVAL, CsmsHarness, running_csms, wait_until
+from fakes import (
+    HEARTBEAT_INTERVAL,
+    WAIT_TIMEOUT_SECONDS,
+    CsmsHarness,
+    hold_validation,
+    running_csms,
+    wait_until,
+)
 from manual_time import ManualTime
 from ocpp_ops.fleet.config import ChargerTemplate, Fleet
 from ocpp_ops.fleet.launcher import FleetMember, build_fleet, charger_seed, run_fleet
 from ocpp_ops.message_log import LogRecord, MessageLog
-from sim import assert_closed_cleanly
+from sim import asleep, assert_closed_cleanly
 
 JITTER = 10.0
+# Real seconds the CSMS is kept from handling one Heartbeat (see the test that uses it).
+# Generous on purpose: a harness that moves time too early does so at its next poll
+# (10 ms), so even a machine 100 times slower shows the bug before the gate opens.
+HELD_SECONDS = 2.0
 
 
 def _template(prefix: str, connectors: int, count: int) -> ChargerTemplate:
@@ -61,7 +74,7 @@ async def _running(
     task = asyncio.create_task(run_fleet(members, time.sleep))
     try:
         # Every charger is parked in its start-up sleep before the test advances time.
-        await wait_until(lambda: time.sleeper_count == len(members))
+        await wait_until(lambda: asleep(time, len(members), *(m.charger for m in members)))
         yield
     except BaseException:
         await _stop(task)
@@ -78,15 +91,23 @@ async def _stop(task: asyncio.Task[None]) -> None:
         await task
 
 
-async def _run_until(time: ManualTime, members: list[FleetMember], until: datetime) -> None:
+async def _run_until(
+    time: ManualTime,
+    members: list[FleetMember],
+    until: datetime,
+    settle_within: float = WAIT_TIMEOUT_SECONDS,
+) -> None:
     """Advance virtual time one sleeper at a time up to `until`.
 
-    After each step, wait until every charger is asleep again (one sleep each: start-up delay
-    or next heartbeat). Only one charger is ever active, so the run is deterministic.
+    After each step, wait (at most `settle_within` real seconds) until every charger is
+    asleep again (one sleep each: start-up delay or next heartbeat) with no CALL waiting
+    for its answer: an answer timer is a sleep too, see sim.asleep(). Only one charger is
+    ever active, so the run is deterministic.
     """
+    chargers = [member.charger for member in members]
     while (deadline := time.next_deadline) is not None and deadline <= until:
         time.advance_to_next()
-        await wait_until(lambda: time.sleeper_count == len(members))
+        await wait_until(lambda: asleep(time, len(members), *chargers), within=settle_within)
 
 
 def _read_log(path: Path) -> list[LogRecord]:
@@ -168,6 +189,54 @@ async def test_three_chargers_boot_and_heartbeat(time: ManualTime, sim_csms: Csm
         if r.action == "BootNotification" and r.message_type == "CALLRESULT"
     ]
     assert [r.payload["status"] for r in boots] == ["Accepted"] * 3
+
+
+async def test_time_does_not_move_while_a_heartbeat_is_on_its_way(
+    time: ManualTime, sim_csms: CsmsHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A charger waiting for the answer to its Heartbeat has its answer timer asleep (answer
+    timeouts run on the injected clock, timed_calls.py). That timer must not pass for the
+    heartbeat's own sleep: time would move to another charger's deadline while the CSMS has
+    not handled the Heartbeat yet, and the CSMS would stamp it with the wrong time.
+
+    Seen on a slow CI runner (Python 3.12). Here the CSMS is kept from handling A-001's
+    second Heartbeat until virtual time moves, or for HELD_SECONDS of real time.
+    """
+    start = time()
+    members = build_fleet(_fleet(), sim_csms.url, now=time, sleep=time.sleep)
+    a001 = next(m for m in members if m.charger.id == "A-001")
+    due = start + timedelta(seconds=a001.startup_delay + 2 * HEARTBEAT_INTERVAL)
+    sent: set[str] = set()  # the message id of A-001's second Heartbeat, once it is sent
+    moved_while_held: list[bool] = []
+
+    def reaches_the_csms(message: Call) -> bool:
+        if message.action != "Heartbeat":
+            return False
+        if message.unique_id in sent:
+            return True  # second validation of that CALL: the CSMS, on receipt
+        if time() == due:
+            sent.add(message.unique_id)  # first validation: the charger, before sending
+        return False
+
+    async def until_time_moves() -> None:
+        with suppress(TimeoutError):
+            await wait_until(lambda: time() != due, within=HELD_SECONDS)
+        moved_while_held.append(time() != due)
+
+    hold_validation(monkeypatch, reaches_the_csms, until_time_moves)
+
+    async with _running(members, time, sim_csms):
+        end = start + timedelta(seconds=JITTER + 2 * HEARTBEAT_INTERVAL)
+        # A-001 is not the last to heartbeat: another charger's deadline comes after `due`.
+        assert due < max(start + timedelta(seconds=m.startup_delay) for m in members) + (
+            timedelta(seconds=2 * HEARTBEAT_INTERVAL)
+        )
+        await _run_until(time, members, end, settle_within=HELD_SECONDS + 8.0)
+
+        state = sim_csms.registry.get("A-001")
+        assert state is not None
+        assert state.last_heartbeat == due  # the CI symptom: stamped with a later deadline
+        assert moved_while_held == [False]  # held once, and time stood still meanwhile
 
 
 # --- Reproducibility --------------------------------------------------------------------

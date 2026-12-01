@@ -29,7 +29,7 @@ from session_helpers import (
     settle,
     start_session,
 )
-from sim import REBOOT_DELAY, make_charger, read_log, running
+from sim import REBOOT_DELAY, asleep, make_charger, read_log, running
 
 CALL_TIMEOUT = 2.0  # sim.make_charger's call timeout, on virtual time
 
@@ -84,7 +84,7 @@ async def _reset(csms: CsmsHarness, charger: VirtualCharger, reset_type: ResetTy
 
 async def _reboot(time: ManualTime, csms: CsmsHarness, charger: VirtualCharger) -> None:
     """From the reset to the next boot, its statuses and the queued messages delivered."""
-    await wait_until(lambda: not charger.connected and time.sleeper_count == 1)
+    await wait_until(lambda: not charger.connected and asleep(time, 1, charger))
     assert time.advance_to_next() == REBOOT_DELAY
     await wait_until(lambda: charger.booted)
     await settle(time, charger, IDLE)
@@ -238,7 +238,7 @@ async def test_soft_reset_does_not_wait_through_a_stop_retry(
 
         await _reset(sim_csms, charger, ResetType.soft)
         # Offline, with the stop still queued; its retry backoff was cut short by the reboot.
-        await wait_until(lambda: not charger.connected and time.sleeper_count == 1)
+        await wait_until(lambda: not charger.connected and asleep(time, 1, charger))
         assert charger.queued_messages == 1
         assert time.advance_to_next() == REBOOT_DELAY
         await wait_until(lambda: charger.booted)
@@ -285,12 +285,13 @@ async def test_soft_reset_still_reboots_when_the_stop_gets_no_answer(
                 lambda: (
                     stop_checks == 2
                     and charger.pending_call is not None
-                    and time.sleeper_count == 2
+                    # On purpose: the answer timer is one of the two, and the next to fire.
+                    and asleep(time, 2, answer_timer_expected=True)
                 )
             )
             # The charger's call timeout (on virtual time) ends the session.
             assert time.advance_to_next() == CALL_TIMEOUT
-            await wait_until(lambda: not charger.connected and time.sleeper_count == 1)
+            await wait_until(lambda: not charger.connected and asleep(time, 1, charger))
             assert time.advance_to_next() == REBOOT_DELAY
             await wait_until(lambda: charger.booted)
             rebooted.set()

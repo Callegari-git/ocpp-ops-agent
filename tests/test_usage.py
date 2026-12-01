@@ -32,11 +32,11 @@ from ocpp_ops.fleet.status_rows import rows_from_chargers
 from ocpp_ops.fleet.usage import Driver, TagPool, plan_visit, usage_seed
 from sim import (
     REBOOT_DELAY,
+    asleep,
     assert_closed_cleanly,
     connection_timers,
     link_at_rest,
     make_charger,
-    no_call_in_flight,
     read_log,
     running,
 )
@@ -179,10 +179,8 @@ def _quiet(time: ManualTime, chargers: list[VirtualCharger], drivers: int) -> bo
     expected = drivers + sum(
         c.booted + c.active_transactions + connection_timers(c) for c in chargers
     )
-    delivered = all(
-        c.queued_messages == 0 and link_at_rest(c) and no_call_in_flight(c) for c in chargers
-    )
-    return delivered and time.sleeper_count == expected
+    delivered = all(c.queued_messages == 0 and link_at_rest(c) for c in chargers)
+    return delivered and asleep(time, expected, *chargers)
 
 
 @asynccontextmanager
@@ -195,7 +193,8 @@ async def _running_fleet(
     drivers = sum(len(m.drivers) for m in members)
     task = asyncio.create_task(run_fleet(members, time.sleep))
     try:
-        await wait_until(lambda: time.sleeper_count == len(members))  # start-up delays (0 s)
+        # Start-up delays (0 s).
+        await wait_until(lambda: asleep(time, len(members), *chargers))
         for _ in members:
             time.advance_to_next()
         booted = lambda: all(c.booted for c in chargers)  # noqa: E731
@@ -288,7 +287,7 @@ async def test_driver_leaves_cleanly_after_a_reset_mid_session(
 
             result = await sim_csms.central_system.reset("CP_1", ResetType.hard)
             assert result.status.value == "Accepted"
-            await wait_until(lambda: not charger.connected and time.sleeper_count == 2)
+            await wait_until(lambda: not charger.connected and asleep(time, 2, charger))
             assert time.advance_to_next() == REBOOT_DELAY
             await wait_until(lambda: charger.booted and _quiet(time, [charger], 1))
             assert charger.connector(1).status == S.finishing

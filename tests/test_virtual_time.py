@@ -20,7 +20,7 @@ from ocpp_ops.csms.commands import ChargerNotConnectedError, CommandTimeoutError
 from ocpp_ops.message_log import Direction, Frame
 from ocpp_ops.timed_calls import TimedCallsChargePoint
 from session_helpers import IDLE, boot, settle
-from sim import make_charger, running
+from sim import asleep, make_charger, running
 
 TIMEOUT = 0.2  # seconds of virtual time; the test waits several times that in real time
 
@@ -67,7 +67,8 @@ async def test_a_charger_call_times_out_on_virtual_time(
         await asyncio.sleep(5 * TIMEOUT)  # real time only
         assert charger.connected  # not timed out: virtual time has not moved
 
-        await wait_until(lambda: time.sleeper_count == 1)  # the answer timeout, alone
+        # The answer timeout, alone (the heartbeat loop is inside its call): on purpose.
+        await wait_until(lambda: asleep(time, 1, answer_timer_expected=True))
         assert time.advance_to_next() == TIMEOUT
         # A timeout ends the session (§4.2 has no rule; ours: reconnect and boot again).
         await wait_until(lambda: not charger.connected)
@@ -84,7 +85,8 @@ async def test_a_csms_command_times_out_on_virtual_time(
         await asyncio.sleep(4 * CALL_TIMEOUT)  # real time only
         assert not command.done()
 
-        await wait_until(lambda: time.sleeper_count == 1)
+        # The command's answer timeout (the CSMS's own timer), counted on purpose.
+        await wait_until(lambda: asleep(time, 1, answer_timer_expected=True))
         assert time.advance_to_next() == CALL_TIMEOUT
         with pytest.raises(CommandTimeoutError):
             await command
@@ -156,7 +158,7 @@ async def test_a_call_still_waiting_when_the_session_ends_fails_at_once(
         with pytest.raises(ConnectionClosed):
             driver.result()
         assert time() == moment  # no virtual time needed
-        await wait_until(lambda: not charger.connected and time.sleeper_count == 1)
+        await wait_until(lambda: not charger.connected and asleep(time, 1, charger))
         assert TIMEOUT not in time.requested[-1:]  # what sleeps is the reconnect delay
 
 
@@ -167,7 +169,8 @@ async def test_a_command_still_waiting_when_the_charger_leaves_fails_at_once(
         await cp.boot()
         cp.mode = "silent"
         command = asyncio.create_task(sim_csms.central_system.get_configuration("CP_1"))
-        await wait_until(lambda: time.sleeper_count == 1)  # its answer timeout
+        # Its answer timeout (the CSMS's own timer), counted on purpose.
+        await wait_until(lambda: asleep(time, 1, answer_timer_expected=True))
     moment = time()  # the fake charger has closed its connection
 
     await wait_until(command.done)  # fails fast if it waits on (frozen) virtual time

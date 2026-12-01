@@ -40,6 +40,7 @@ from ocpp_ops.fleet.launcher import FleetMember, build_fleet, run_fleet
 from ocpp_ops.fleet.reference import sheets_by_charger, standard_config
 from ocpp_ops.fleet.usage import TagPool
 from sim import (
+    asleep,
     assert_closed_cleanly,
     blocked_by_lost_call,
     call_at_rest,
@@ -204,8 +205,11 @@ async def _run(
                 and call_at_rest(c, engine.dropped[c.id], engine.holding[c.id])
                 for c in chargers.values()
             )
-            asleep = sum(_timers(m, engine) for m in members) + engine.timers
-            return delivered and at_rest and engine.injecting == 0 and time.sleeper_count == asleep
+            expected = sum(_timers(m, engine) for m in members) + engine.timers
+            # call_at_rest() above is the in-flight rule here: the answer timer of a call a
+            # fault dropped is among the expected sleeps.
+            counted = asleep(time, expected, answer_timer_expected=True)
+            return delivered and at_rest and engine.injecting == 0 and counted
 
         def diagnosis() -> str:
             """Every sub-condition of settled(), per charger: why it is false."""

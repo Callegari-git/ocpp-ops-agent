@@ -34,6 +34,30 @@ def no_call_in_flight(charger: VirtualCharger) -> bool:
     return charger.pending_call is None
 
 
+def asleep(
+    time: ManualTime, count: int, *chargers: VirtualCharger, answer_timer_expected: bool = False
+) -> bool:
+    """Exactly `count` sleeps are pending, and none of them is the answer timer of a CALL
+    that one of `chargers` has in flight. Every fixed-count wait goes through here: a guard
+    test (test_sim_waits.py) refuses a bare `sleeper_count ==` anywhere else in tests/.
+
+    Why: answer timeouts run on the injected clock (timed_calls.py). A task that leaves its
+    sleep to make a call (the heartbeat, a driver, the transaction sender) is replaced in
+    the count by its answer timer. The count alone then matches while the answer is still
+    on its way, and a test that moves time at that moment moves it too early.
+
+    answer_timer_expected=True: one of the `count` sleeps is an answer timer on purpose (a
+    lost answer, a CSMS command to a silent charger, or a fault harness with its own rule
+    for calls a fault dropped): no in-flight check here. Otherwise the chargers must be
+    named, so the check is never skipped by accident.
+    """
+    if not answer_timer_expected:
+        assert chargers, "asleep(): name the chargers, or say an answer timer is expected"
+        if not all(no_call_in_flight(charger) for charger in chargers):
+            return False
+    return time.sleeper_count == count
+
+
 def link_at_rest(charger: VirtualCharger) -> bool:
     """Waiting (asleep) or online: not connecting, booting or tearing a session down."""
     return charger.link_state in (LinkState.WAITING, LinkState.ONLINE)

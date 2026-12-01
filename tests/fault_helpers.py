@@ -27,6 +27,7 @@ from ocpp_ops.fleet.reference import standard_sheet
 from session_helpers import boot, charger_state
 from sim import (
     REBOOT_DELAY,
+    asleep,
     blocked_by_lost_call,
     call_at_rest,
     connection_timers,
@@ -68,9 +69,11 @@ async def settle_all(time: ManualTime, charger: VirtualCharger, engine: FaultEng
                 or lost_call_timers(charger, engine.dropped[charger.id])
             )
             and link_at_rest(charger)
+            # The in-flight rule of fault runs: a call may wait for an answer a fault
+            # dropped (its timer is in expected_timers), never for one on its way.
             and call_at_rest(charger, engine.dropped[charger.id], engine.holding[charger.id])
             and engine.injecting == 0
-            and time.sleeper_count == expected_timers(charger, engine)
+            and asleep(time, expected_timers(charger, engine), answer_timer_expected=True)
         )
     )
 
@@ -134,7 +137,7 @@ async def reset_via_csms(
     """Reset through the CSMS, then the reboot, the boot and its statuses."""
     result = await csms.central_system.reset("CP_1", reset_type)
     assert result.status.value == "Accepted"
-    await wait_until(lambda: not charger.connected and time.sleeper_count == 1 + engine.timers)
+    await wait_until(lambda: not charger.connected and asleep(time, 1 + engine.timers, charger))
     assert time.advance_to_next() == REBOOT_DELAY
     await wait_until(lambda: charger.booted)
     await settle_all(time, charger, engine)
@@ -183,7 +186,8 @@ async def command_times_out(time: ManualTime, command: Coroutine[Any, Any, Any])
     and the command fails with CommandTimeoutError."""
     sleepers = time.sleeper_count
     task = asyncio.create_task(command)
-    await wait_until(lambda: time.sleeper_count == sleepers + 1)
+    # One more sleep: the command's answer timer (the CSMS's own), counted on purpose.
+    await wait_until(lambda: asleep(time, sleepers + 1, answer_timer_expected=True))
     assert time.advance_to_next() == CALL_TIMEOUT
     with pytest.raises(CommandTimeoutError):
         await task

@@ -34,7 +34,7 @@ from ocpp_ops.charger.state_machine import InvalidTransitionError
 from ocpp_ops.csms.registry import ChargerState, ConfigurationKey
 from ocpp_ops.csms.server import charger_id_from_path
 from ocpp_ops.message_log import LogRecord, MessageLog
-from sim import REBOOT_DELAY, assert_closed_cleanly, make_charger, no_call_in_flight, running
+from sim import REBOOT_DELAY, asleep, assert_closed_cleanly, make_charger, running
 
 CHARGER_CALL_TIMEOUT = 2.0  # sim.make_charger
 CONNECTORS = 2
@@ -60,9 +60,7 @@ async def _wait_heartbeat_at(csms: CsmsHarness, expected: datetime) -> None:
 
 async def _wait_idle(time: ManualTime, charger: VirtualCharger, *, booted: bool) -> None:
     """Wait until the charger is (not) booted and asleep on exactly one timer."""
-    await wait_until(
-        lambda: charger.booted == booted and no_call_in_flight(charger) and time.sleeper_count == 1
-    )
+    await wait_until(lambda: charger.booted == booted and asleep(time, 1, charger))
 
 
 def _read_log(path: Path) -> list[LogRecord]:
@@ -190,7 +188,7 @@ async def test_heartbeat_interval_zero_stops_heartbeats(
         await sim_csms.central_system.get_configuration("CP_1", ["HeartbeatInterval"])
 
         assert result.status == ConfigurationStatus.accepted
-        assert time.sleeper_count == 0  # no heartbeat timer at all, and no busy loop
+        assert asleep(time, 0, charger)  # no heartbeat timer at all, and no busy loop
         assert _state(sim_csms).last_heartbeat is None
 
 
@@ -241,6 +239,10 @@ async def _reset_and_reboot(time: ManualTime, csms: CsmsHarness, charger: Virtua
     await _wait_idle(time, charger, booted=False)  # rebooting
     assert time.advance_to_next() == REBOOT_DELAY
     await wait_until(lambda: _is_booted(csms, booted_at=time()))
+    # The CSMS knew the connectors before the reset, so it looks booted as soon as it has
+    # the BootNotification. The charger is only done once it has the answers (it adopts
+    # the boot interval from the first) and sleeps until its next heartbeat.
+    await _wait_idle(time, charger, booted=True)
 
 
 async def test_reset_disconnects_reconnects_and_boots_again(
@@ -483,6 +485,10 @@ async def _scenario(seed: int, run_dir: Path) -> tuple[list[tuple[Any, ...]], li
             async with running_csms(time, run_dir / "second.jsonl", port=port) as second:
                 time.advance_to_next()
                 await wait_until(lambda: _is_booted(second))
+                # The CSMS has the last StatusNotification; wait for the charger to have
+                # its answer and to sleep until its next heartbeat. Stopping before that
+                # or after it gave two different lists of sleeps for the same seed.
+                await _wait_idle(time, charger, booted=True)
         finally:
             if task is not None:
                 task.cancel()
@@ -671,16 +677,12 @@ async def test_sample_interval_change_while_the_session_is_ending(
     task = asyncio.create_task(charger.run())
     await wait_until(lambda: _is_booted(sim_csms))
     await _charging_on_connector_1(time, charger)
-    await wait_until(
-        lambda: (
-            charger.queued_messages == 0 and no_call_in_flight(charger) and time.sleeper_count == 2
-        )
-    )
+    await wait_until(lambda: charger.queued_messages == 0 and asleep(time, 2, charger))
     assert time.advance_to_next() == HEARTBEAT_INTERVAL  # before the first sample (60 s)
 
     assert await _stop_and_collect_warnings(task) == []
     assert statuses == [ConfigurationStatus.accepted]
-    assert time.sleeper_count == 0  # the restarted sampling task was cancelled too
+    assert asleep(time, 0, charger)  # the restarted sampling task was cancelled too
     await assert_closed_cleanly(sim_csms, "CP_1")
 
 

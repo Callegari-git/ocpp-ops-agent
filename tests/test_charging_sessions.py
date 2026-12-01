@@ -43,7 +43,7 @@ from session_helpers import (
     settle,
     start_session,
 )
-from sim import drop_connection, make_charger, read_log, running
+from sim import asleep, drop_connection, make_charger, read_log, running
 
 CALL_TIMEOUT = 2.0  # sim.make_charger's call timeout, on virtual time
 
@@ -416,7 +416,7 @@ async def _restart_listening(stack: AsyncExitStack, csms: CsmsHarness) -> None:
 
 async def _offline_settle(time: ManualTime, charger: VirtualCharger, sleepers: int) -> None:
     """Offline: the reconnect backoff timer plus `sleepers - 1` others."""
-    await wait_until(lambda: not charger.connected and time.sleeper_count == sleepers)
+    await wait_until(lambda: not charger.connected and asleep(time, sleepers, charger))
 
 
 async def test_messages_queued_offline_are_delivered_in_order_after_reconnect(
@@ -521,10 +521,12 @@ async def test_start_while_offline_gets_its_id_after_reconnect(
         assert transaction.transaction_id is None  # no answer yet
 
         await _restart_listening(restarted, sim_csms)
-        # Wake timers (sampling or backoff) until the backoff one has reconnected.
+        # Wake timers (sampling or backoff) until the backoff one has reconnected. While
+        # the BootNotification waits for its answer, its answer timer makes up the count:
+        # asleep() does not take it for the backoff (time would move and time the boot out).
         while not charger.booted:
             time.advance_to_next()
-            await wait_until(lambda: charger.booted or time.sleeper_count == CHARGING)
+            await wait_until(lambda: charger.booted or asleep(time, CHARGING, charger))
         await settle(time, charger, CHARGING)
 
         assert transaction.transaction_id == 1
@@ -561,7 +563,7 @@ async def _quiet_charger(time: ManualTime, csms: CsmsHarness, charger: VirtualCh
     """Boot, then no heartbeats and no sampling: only retry timers are left to watch."""
     await boot(time, csms, charger)
     await csms.central_system.change_configuration("CP_1", "HeartbeatInterval", "0")
-    await wait_until(lambda: time.sleeper_count == 0)
+    await wait_until(lambda: asleep(time, 0, charger))
 
 
 async def test_failed_start_is_retried_with_growing_waits(
@@ -577,10 +579,11 @@ async def test_failed_start_is_retried_with_growing_waits(
         await charger.authorize(1, ACCEPTED_TAG)
         transaction = await charger.start(1)
 
-        # RetryInterval (60 s) x transmissions so far: 60 s, then 120 s.
-        await wait_until(lambda: time.sleeper_count == 1)
+        # RetryInterval (60 s) x transmissions so far: 60 s, then 120 s. One sleep, and not
+        # the answer timer of the attempt still in flight: the retry backoff.
+        await wait_until(lambda: asleep(time, 1, charger))
         assert time.advance_to_next() == 60
-        await wait_until(lambda: time.sleeper_count == 1)
+        await wait_until(lambda: asleep(time, 1, charger))
         assert time.advance_to_next() == 120
         await settle(time, charger, 0)
 
@@ -610,7 +613,7 @@ async def test_start_given_up_after_attempts_then_minus_one(
         await charger.plug_in(1)
         await charger.authorize(1, ACCEPTED_TAG)
         transaction = await charger.start(1)
-        await wait_until(lambda: time.sleeper_count == 1)
+        await wait_until(lambda: asleep(time, 1, charger))  # the retry backoff
         assert time.advance_to_next() == 60
         await settle(time, charger, 0)  # second failure: discarded, no more waiting
 
@@ -688,7 +691,7 @@ async def test_status_behind_another_connectors_retry_does_not_wait(
         await start_session(time, charger, connector_id=1, sleepers=0)
         await start_session(time, charger, connector_id=2, sleepers=0)
         await charger.stop(2)
-        await wait_until(lambda: time.sleeper_count == 1)  # its StopTransaction backs off
+        await wait_until(lambda: asleep(time, 1, charger))  # its StopTransaction backs off
         await charger.stop(1)
         stopped_at = time()
 
@@ -896,8 +899,9 @@ async def test_only_a_timeout_counts_as_a_failed_attempt(
         await charger.plug_in(1)
         assert await charger.authorize(1, ACCEPTED_TAG) == AuthorizationStatus.accepted
         transaction = await charger.start(1)
-        # Sent, its answer lost: heartbeat, sampling and the answer timeout asleep.
-        await wait_until(lambda: hooks.lost and time.sleeper_count == 3)
+        # Sent, its answer lost: heartbeat, sampling and the answer timeout asleep (the
+        # timer is counted on purpose: it is the one the "timeout" case fires next).
+        await wait_until(lambda: hooks.lost and asleep(time, 3, answer_timer_expected=True))
 
         if ending == "timeout":
             assert time.advance_to_next() == CALL_TIMEOUT  # a counted failure: given up
@@ -906,10 +910,12 @@ async def test_only_a_timeout_counts_as_a_failed_attempt(
         await wait_until(lambda: not charger.connected)
         assert charger.queued_messages == (0 if ending == "timeout" else 1)
 
-        while not charger.booted:  # offline: sampling and the reconnect delay asleep
-            await wait_until(lambda: time.sleeper_count == 2)
+        # Offline: sampling and the reconnect delay asleep. Wake them until the reconnect
+        # has booted; a BootNotification waiting for its answer is not "asleep".
+        await wait_until(lambda: asleep(time, 2, charger))
+        while not charger.booted:
             time.advance_to_next()
-            await wait_until(lambda: charger.booted or not charger.connected)
+            await wait_until(lambda: charger.booted or asleep(time, 2, charger))
         await settle(time, charger, CHARGING)
 
     starts = calls(read_log(sim_csms.log_path), "StartTransaction")
@@ -993,4 +999,4 @@ async def test_stop_mid_transaction_is_clean(time: ManualTime, sim_csms: CsmsHar
     async with running(charger, csms=sim_csms):
         await boot(time, sim_csms, charger)
         await start_session(time, charger)
-    assert time.sleeper_count == 0  # every timer cancelled: nothing left running
+    assert asleep(time, 0, charger)  # every timer cancelled: nothing left running

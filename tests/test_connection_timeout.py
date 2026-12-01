@@ -15,9 +15,9 @@ from ocpp_ops.charger.charger import SessionError, VirtualCharger
 from session_helpers import CHARGING, IDLE, boot, calls, charger_state, settle
 from sim import (
     REBOOT_DELAY,
+    asleep,
     connection_timers,
     make_charger,
-    no_call_in_flight,
     read_log,
     running,
 )
@@ -31,11 +31,7 @@ def _sleepers(charger: VirtualCharger) -> int:
 
 async def _settle(time: ManualTime, charger: VirtualCharger) -> None:
     await wait_until(
-        lambda: (
-            charger.queued_messages == 0
-            and no_call_in_flight(charger)
-            and time.sleeper_count == _sleepers(charger)
-        )
+        lambda: charger.queued_messages == 0 and asleep(time, _sleepers(charger), charger)
     )
 
 
@@ -153,7 +149,7 @@ async def test_reboot_forgets_a_tag_without_a_cable(
         await settle(time, charger, IDLE)
 
         await sim_csms.central_system.reset("CP_1", ResetType.soft)
-        await wait_until(lambda: not charger.connected and time.sleeper_count == 1)
+        await wait_until(lambda: not charger.connected and asleep(time, 1, charger))
         assert time.advance_to_next() == REBOOT_DELAY
         await wait_until(lambda: charger.booted)
         await settle(time, charger, IDLE)
