@@ -64,7 +64,14 @@ logs/         # JSONL message logs (git-ignored)
 
 ## Working with me
 
-- Before coding a non-trivial task, give a short plan and wait for my OK.
+- Before coding a task that involves a design decision, give a short plan and wait for my OK. A clear task: code it, then report.
 - Explain non-obvious code you write, briefly.
 - If a request conflicts with the roadmap or the rules above, say so instead of silently doing it.
 - **At the end of each session:** tick completed boxes in `ROADMAP.md`, add any new decision to its "Decisions log" with the reason, and note open questions.
+
+## Speed rules (2026-12-01)
+
+- While working: run only the test files you touch (`pytest tests/test_x.py`). The full suite once, at the end. Lint at the end.
+- No stress loops, no repeated runs, no mutation checks, no real scenario runs unless the prompt asks for them.
+- A flaky test outside `src/` behavior: re-run CI, add one line to "Open questions", move on.
+- Decisions log: one or two sentences per decision.
