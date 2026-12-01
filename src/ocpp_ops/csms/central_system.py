@@ -105,6 +105,8 @@ class CentralSystem:
             # Runs on every exit path, so a dead charger is never shown as connected.
             if self._charge_points.get(charger_id) is charge_point:
                 del self._charge_points[charger_id]
+            # Its receive loop is over: a command still waiting fails now (not connected).
+            charge_point.close_calls()
             self.registry.disconnect(charger_id, token)
             logging_connection.record_event("DISCONNECTED", close_info)
 

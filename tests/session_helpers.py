@@ -16,7 +16,7 @@ from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.registry import ChargerState, Transaction
 from ocpp_ops.message_log import LogRecord
-from sim import link_at_rest
+from sim import link_at_rest, no_call_in_flight
 
 POWER_W = 7_200  # 2 Wh per second: easy exact numbers
 SAMPLE_INTERVAL = 60  # MeterValueSampleInterval default
@@ -45,6 +45,7 @@ async def settle(time: ManualTime, charger: VirtualCharger, sleepers: int) -> No
         lambda: (
             charger.queued_messages == 0
             and link_at_rest(charger)
+            and no_call_in_flight(charger)
             and time.sleeper_count == sleepers
         )
     )

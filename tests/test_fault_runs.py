@@ -3,6 +3,7 @@ visible as ground truth on what the agent will see. Plus the `--scenario` CLI.
 """
 
 import asyncio
+import io
 import json
 import re
 import signal
@@ -145,7 +146,11 @@ def _faults_need_drivers(entries: list[FaultEntry]) -> bool:
 
 
 async def _run(
-    entries: list[FaultEntry], run_dir: Path, seed: int = 7, drivers: bool | None = None
+    entries: list[FaultEntry],
+    run_dir: Path,
+    seed: int = 7,
+    drivers: bool | None = None,
+    settle_within: float = fakes.WAIT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """Run the fleet with these faults for RUN_SECONDS of virtual time. Returns each
     charger's CSMS log lines, the ground truth with its evaluation, and what the agent
@@ -188,21 +193,62 @@ async def _run(
             asleep = sum(_timers(m, engine) for m in members) + engine.timers
             return delivered and at_rest and engine.injecting == 0 and time.sleeper_count == asleep
 
+        def diagnosis() -> str:
+            """Every sub-condition of settled(), per charger: why it is false."""
+            expected = sum(_timers(m, engine) for m in members) + engine.timers
+            lines = [
+                f"virtual {time().time()}: sleepers {time.sleeper_count}, expected {expected} "
+                f"(engine timers {engine.timers}, injecting {engine.injecting})"
+            ]
+            for member in members:
+                c, dropped = member.charger, engine.dropped[member.charger.id]
+                lost = c.pending_call in dropped if c.pending_call else None
+                lines.append(
+                    f"  {c.id}: link={c.link_state.value} booted={c.booted} "
+                    f"queued={c.queued_messages} pending={c.pending_call} lost={lost} "
+                    f"csms_agrees={csms_agrees(c, csms.registry)} "
+                    f"heartbeat_in_call={c.heartbeat_in_call} "
+                    f"busy={[d.busy for d in member.drivers]} holding={engine.holding[c.id]} "
+                    f"timers={_timers(member, engine)} "
+                    f"statuses={[c.connector(i).status.value for i in c.connector_ids[1:]]}"
+                )
+            return "\n".join(lines)
+
+        async def settle() -> None:
+            try:
+                await wait_until(settled, settle_within)
+            except TimeoutError:
+                first = diagnosis()
+                await asyncio.sleep(0.5)  # real time, no polling: does it settle then?
+                raise AssertionError(
+                    f"the fleet never settled:\n{first}\n"
+                    f"after 0.5 s more without polling, settled={settled()}:\n{diagnosis()}"
+                ) from None
+
         fleet_task = asyncio.create_task(run_fleet(members, time.sleep))
         engine_task = asyncio.create_task(engine.run(chargers))
-        await wait_until(settled)
-        until = time() + timedelta(seconds=RUN_SECONDS)
-        while (deadline := time.next_deadline) is not None and deadline <= until:
-            time.advance_to_next()
-            await wait_until(settled)
-        time.current = until
+        try:
+            await settle()
+            until = time() + timedelta(seconds=RUN_SECONDS)
+            while (deadline := time.next_deadline) is not None and deadline <= until:
+                time.advance_to_next()
+                await settle()
+            time.current = until
 
-        records = read_log(csms.log_path)
-        outcomes = evaluate(
-            engine, chargers, csms.registry, sheets_by_charger(fleet), records, time()
-        )
-        registry_dumps = [state.model_dump_json() for state in csms.registry.all()]
-        windows = csms.central_system.maintenance.windows()
+            records = read_log(csms.log_path)
+            outcomes = evaluate(
+                engine, chargers, csms.registry, sheets_by_charger(fleet), records, time()
+            )
+            registry_dumps = [state.model_dump_json() for state in csms.registry.all()]
+            windows = csms.central_system.maintenance.windows()
+        except BaseException as error:
+            # Stop the fleet whatever happened; if that fails too, it is a note on the
+            # original error, which stays the one reported.
+            try:
+                await _stop(engine_task, fleet_task)
+            except AssertionError as stop_failure:
+                error.add_note(f"Stopping the fleet failed too:\n{stop_failure}")
+            raise
         await _stop(engine_task, fleet_task)
         for charger_id in chargers:
             await assert_closed_cleanly(csms, charger_id)
@@ -225,11 +271,27 @@ async def _run(
     }
 
 
+STOP_SECONDS = 5.0  # a stop takes milliseconds; as fakes.running_csms
+
+
 async def _stop(*tasks: asyncio.Task[None]) -> None:
+    """Cancel the tasks and wait for them, at most STOP_SECONDS. A task still running then
+    swallowed its cancellation (a bug): fail with the stack of every task left."""
     for task in tasks:
         task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
+    _, pending = await asyncio.wait(tasks, timeout=STOP_SECONDS)
+    if pending:
+        stacks = io.StringIO()
+        for task in asyncio.all_tasks():
+            if task is not asyncio.current_task():
+                task.print_stack(file=stacks)
+        raise AssertionError(
+            f"{len(pending)} task(s) still running {STOP_SECONDS} s after their "
+            f"cancellation:\n{stacks.getvalue()}"
+        )
+    for task in tasks:
+        if not task.cancelled() and task.exception() is not None:
+            raise task.exception()  # type: ignore[misc]
 
 
 # --- Reproducibility --------------------------------------------------------------------------
@@ -322,7 +384,10 @@ async def test_the_run_does_not_depend_on_when_the_harness_looks(
     c2 = [FaultEntry(fault="C2", charger="A-003", connector=1, at=5)]
     usual = await _run(c2, tmp_path / "usual", drivers=True)
     monkeypatch.setattr(fakes, "POLL_SECONDS", 0)
-    every_iteration = await _run(c2, tmp_path / "every", drivers=True)
+    # sleep(0) polling: it must observe every loop iteration, or it could miss a state that
+    # lasts one or two (what this test is for). It also keeps the loop busy, so a slow
+    # runner gets more time per step; that budget is not the settled() rule.
+    every_iteration = await _run(c2, tmp_path / "every", drivers=True, settle_within=10)
 
     assert usual["truth"]["faults"][0]["cause"].get("lost_transaction")  # it happened
     assert every_iteration["lines"] == usual["lines"]

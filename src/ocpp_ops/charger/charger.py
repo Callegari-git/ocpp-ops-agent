@@ -440,6 +440,7 @@ class VirtualCharger:
             self._heartbeat_task = None
             self._sender_task = None
             self._queue.interrupt()  # a status waiting for the queue gives up (see set_status)
+            charge_point.close_calls()  # its receive loop is over: no answer can arrive
             if seam is not None:
                 seam.close()
             if logging_connection is not None:
@@ -456,8 +457,8 @@ class VirtualCharger:
         try:
             async with asyncio.TaskGroup() as tasks:
                 self._session_tasks = tasks
-                tasks.create_task(self._ends_session_on_failure(charge_point.start()))
-                tasks.create_task(self._ends_session_on_failure(self._boot(charge_point)))
+                tasks.create_task(self._ends_session_on_failure(charge_point.start))
+                tasks.create_task(self._ends_session_on_failure(lambda: self._boot(charge_point)))
         except* ConnectionClosed as closed:
             close_info = describe_close(closed.exceptions[0])
         except* (TimeoutError, OCPPError) as failed:
@@ -511,14 +512,17 @@ class VirtualCharger:
         """
         if self._session_tasks is None or is_cancelling():
             return None
-        return self._session_tasks.create_task(self._ends_session_on_failure(make()))
+        return self._session_tasks.create_task(self._ends_session_on_failure(make))
 
-    async def _ends_session_on_failure(self, work: Coroutine[Any, Any, None]) -> None:
+    async def _ends_session_on_failure(self, make: Callable[[], Coroutine[Any, Any, Any]]) -> None:
         """Run a session task. If it fails, the session ends (its TaskGroup cancels the
         rest): mark it at once, in the same step as the failure, before anything else can
-        look at the charger. A task cancelled on its own (a heartbeat restart) does not."""
+        look at the charger. A task cancelled on its own (a heartbeat restart) does not.
+
+        Takes a factory, called here: a task cancelled before its first step never starts
+        this coroutine, so no inner coroutine may exist yet (it would never be awaited)."""
         try:
-            await work
+            await make()
         except Exception:
             self._link = LinkState.CLOSING
             raise
@@ -811,6 +815,11 @@ class VirtualCharger:
                 self._queue.mark_attempted(message)
                 self._give_up_after_failure(message)
                 raise
+            # Anything else ends the session without counting an attempt: a cancellation (the
+            # session's TaskGroup stopping this task) or ConnectionClosed (its send failed).
+            # The CSMS may never have had it: it stays first in the queue, resent after the
+            # next boot (§3.7). close_calls() never reaches this task: it runs once the
+            # session's tasks have all been cancelled.
             self._queue.mark_attempted(message)
             self._queue.drop_first()
             self._on_delivered(message, response)

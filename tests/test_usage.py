@@ -36,6 +36,7 @@ from sim import (
     connection_timers,
     link_at_rest,
     make_charger,
+    no_call_in_flight,
     read_log,
     running,
 )
@@ -178,7 +179,9 @@ def _quiet(time: ManualTime, chargers: list[VirtualCharger], drivers: int) -> bo
     expected = drivers + sum(
         c.booted + c.active_transactions + connection_timers(c) for c in chargers
     )
-    delivered = all(c.queued_messages == 0 and link_at_rest(c) for c in chargers)
+    delivered = all(
+        c.queued_messages == 0 and link_at_rest(c) and no_call_in_flight(c) for c in chargers
+    )
     return delivered and time.sleeper_count == expected
 
 

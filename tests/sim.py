@@ -27,6 +27,13 @@ def connection_timers(charger: VirtualCharger) -> int:
     return sum(charger.connector(i).status == preparing for i in charger.connector_ids[1:])
 
 
+def no_call_in_flight(charger: VirtualCharger) -> bool:
+    """No CALL of the charger waits for its answer. Its answer timer would otherwise stand
+    in, in a sleeper count, for the task that left its own sleep to make the call (the
+    heartbeat, a driver): the count matches while the answer is still on its way."""
+    return charger.pending_call is None
+
+
 def link_at_rest(charger: VirtualCharger) -> bool:
     """Waiting (asleep) or online: not connecting, booting or tearing a session down."""
     return charger.link_state in (LinkState.WAITING, LinkState.ONLINE)

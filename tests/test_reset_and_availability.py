@@ -277,8 +277,17 @@ async def test_soft_reset_still_reboots_when_the_stop_gets_no_answer(
             await start_session(time, charger)
 
             await _reset(sim_csms, charger, ResetType.soft)
-            # The StopTransaction waits for its answer: heartbeat + answer timeout asleep.
-            await wait_until(lambda: charger.pending_call is not None and time.sleeper_count == 2)
+            # The StopTransaction waits for its answer (heartbeat + answer timeout asleep),
+            # and the CSMS has it, held: only then may the timeout fire. Under virtual time it
+            # could otherwise fire before the frame even reaches the CSMS, and the checks
+            # above would count in another order.
+            await wait_until(
+                lambda: (
+                    stop_checks == 2
+                    and charger.pending_call is not None
+                    and time.sleeper_count == 2
+                )
+            )
             # The charger's call timeout (on virtual time) ends the session.
             assert time.advance_to_next() == CALL_TIMEOUT
             await wait_until(lambda: not charger.connected and time.sleeper_count == 1)

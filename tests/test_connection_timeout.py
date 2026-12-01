@@ -13,7 +13,14 @@ from fakes import ACCEPTED_TAG, CsmsHarness, wait_until
 from manual_time import ManualTime
 from ocpp_ops.charger.charger import SessionError, VirtualCharger
 from session_helpers import CHARGING, IDLE, boot, calls, charger_state, settle
-from sim import REBOOT_DELAY, connection_timers, make_charger, read_log, running
+from sim import (
+    REBOOT_DELAY,
+    connection_timers,
+    make_charger,
+    no_call_in_flight,
+    read_log,
+    running,
+)
 
 TIMEOUT = 60  # ConnectionTimeOut default
 
@@ -24,7 +31,11 @@ def _sleepers(charger: VirtualCharger) -> int:
 
 async def _settle(time: ManualTime, charger: VirtualCharger) -> None:
     await wait_until(
-        lambda: charger.queued_messages == 0 and time.sleeper_count == _sleepers(charger)
+        lambda: (
+            charger.queued_messages == 0
+            and no_call_in_flight(charger)
+            and time.sleeper_count == _sleepers(charger)
+        )
     )
 
 

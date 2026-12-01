@@ -6,14 +6,19 @@ virtual time moves by exactly the timeout, and the call fails.
 """
 
 import asyncio
+import gc
+from typing import Any
 
 import pytest
+from ocpp.v16 import call
+from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 
-from fakes import CALL_TIMEOUT, CsmsHarness, fake_charger, wait_until
+from fakes import ACCEPTED_TAG, CALL_TIMEOUT, CsmsHarness, fake_charger, wait_until
 from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger
-from ocpp_ops.csms.commands import CommandTimeoutError
+from ocpp_ops.csms.commands import ChargerNotConnectedError, CommandTimeoutError
 from ocpp_ops.message_log import Direction, Frame
+from ocpp_ops.timed_calls import TimedCallsChargePoint
 from session_helpers import IDLE, boot, settle
 from sim import make_charger, running
 
@@ -21,9 +26,10 @@ TIMEOUT = 0.2  # seconds of virtual time; the test waits several times that in r
 
 
 class _LoseHeartbeatAnswers:
-    """Hooks that drop the CSMS's answers to the charger's Heartbeats."""
+    """Hooks that drop the CSMS's answers to the charger's CALLs of one action."""
 
-    def __init__(self) -> None:
+    def __init__(self, action: str = "Heartbeat") -> None:
+        self._action = action
         self._heartbeats: set[str] = set()
         self.lost = 0
 
@@ -37,7 +43,7 @@ class _LoseHeartbeatAnswers:
         pass
 
     async def frame(self, charger: VirtualCharger, direction: Direction, frame: Frame) -> bool:
-        if (direction, frame.message_type, frame.action) == ("out", "CALL", "Heartbeat"):
+        if (direction, frame.message_type, frame.action) == ("out", "CALL", self._action):
             self._heartbeats.add(str(frame.message_id))
         elif direction == "in" and frame.message_id in self._heartbeats:
             self.lost += 1
@@ -94,3 +100,102 @@ async def test_an_answered_call_leaves_no_timer_behind(
         time.advance_to_next()  # a Heartbeat, answered
         await settle(time, charger, IDLE)
         assert time.advance_to_next() == 42  # the next Heartbeat, not a stale timeout
+
+
+async def test_a_call_failing_while_its_caller_is_cancelled_leaves_no_lost_exception() -> None:
+    """The ocpp call (a task of its own) fails just as its caller is cancelled: the caller
+    never reads its result, and asyncio would log "Task exception was never retrieved"."""
+
+    class Failing(TimedCallsChargePoint):
+        async def call(self, *args: Any, **kwargs: Any) -> Any:
+            raise ConnectionClosedOK(None, None)  # e.g. the send hits a closed connection
+
+    loop = asyncio.get_running_loop()
+    reported: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _, context: reported.append(context))
+    try:
+        charge_point = Failing("CP_1", connection=None, sleep=asyncio.sleep, answer_timeout=1)
+        caller = asyncio.create_task(charge_point.timed_call(call.Heartbeat()))
+        await asyncio.sleep(0)  # the caller has started the call task, which is now due
+        caller.cancel()  # both wake in the same iteration: the call fails, the caller ends
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        del caller, charge_point
+        await _collect_garbage()
+    finally:
+        loop.set_exception_handler(None)
+
+    assert [c["message"] for c in reported] == []
+
+
+async def _collect_garbage() -> None:
+    """Let the loop drop its last references to finished tasks (it holds them until its
+    next steps), collecting after each: what was leaked is reported by then."""
+    for _ in range(3):
+        await asyncio.sleep(0)
+        gc.collect()
+
+
+async def test_a_call_still_waiting_when_the_session_ends_fails_at_once(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    """A driver's call (not a session task: nothing cancels it with the session) waits for
+    an answer that the closed session can never deliver: it fails now, not after its
+    timeout. Otherwise its answer timer would outlive the session, unseen."""
+    hooks = _LoseHeartbeatAnswers("Authorize")
+    charger = make_charger(sim_csms.url, time, hooks=hooks, call_timeout=TIMEOUT)
+    async with running(charger, csms=sim_csms):
+        await boot(time, sim_csms, charger)
+        driver = asyncio.create_task(charger.authorize(1, ACCEPTED_TAG))
+        await wait_until(lambda: hooks.lost == 1 and charger.pending_call is not None)
+        moment = time()
+
+        charger.network_outage(30)
+
+        await wait_until(driver.done)  # fails fast if it waits on (frozen) virtual time
+        with pytest.raises(ConnectionClosed):
+            driver.result()
+        assert time() == moment  # no virtual time needed
+        await wait_until(lambda: not charger.connected and time.sleeper_count == 1)
+        assert TIMEOUT not in time.requested[-1:]  # what sleeps is the reconnect delay
+
+
+async def test_a_command_still_waiting_when_the_charger_leaves_fails_at_once(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    async with fake_charger(sim_csms.url) as cp:
+        await cp.boot()
+        cp.mode = "silent"
+        command = asyncio.create_task(sim_csms.central_system.get_configuration("CP_1"))
+        await wait_until(lambda: time.sleeper_count == 1)  # its answer timeout
+    moment = time()  # the fake charger has closed its connection
+
+    await wait_until(command.done)  # fails fast if it waits on (frozen) virtual time
+    with pytest.raises(ChargerNotConnectedError):
+        command.result()
+    assert time() == moment
+
+
+async def test_a_caller_cancelled_while_the_call_unwinds_stays_cancelled() -> None:
+    """timed_call cancels the ocpp call and waits for it; if the caller is cancelled during
+    that wait, its own cancellation must go on (not be taken for the call's)."""
+    unwinding = asyncio.Event()
+
+    class SlowToCancel(TimedCallsChargePoint):
+        async def call(self, *args: Any, **kwargs: Any) -> Any:
+            try:
+                await asyncio.Event().wait()  # never sent, never answered
+            except asyncio.CancelledError:
+                unwinding.set()
+                await asyncio.sleep(0)  # its cancellation takes a step
+                raise
+
+    charge_point = SlowToCancel("CP_1", connection=None, sleep=asyncio.sleep, answer_timeout=60)
+    caller = asyncio.create_task(charge_point.timed_call(call.Heartbeat()))
+    await asyncio.sleep(0)
+    charge_point.close_calls()  # the session ends: the caller cancels the call, waits for it
+    await unwinding.wait()
+    caller.cancel()  # ...and is cancelled itself right then
+
+    with pytest.raises(asyncio.CancelledError):
+        await caller

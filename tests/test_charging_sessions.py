@@ -26,8 +26,9 @@ from fakes import (
 )
 from manual_time import ManualTime
 from ocpp_ops.charger.charger import SessionError, VirtualCharger
+from ocpp_ops.charger.transactions import UNKNOWN_TRANSACTION_ID
 from ocpp_ops.csms.server import start_server
-from ocpp_ops.message_log import LogRecord, MessageLog
+from ocpp_ops.message_log import Direction, Frame, LogRecord, MessageLog
 from session_helpers import (
     CHARGING,
     IDLE,
@@ -43,6 +44,8 @@ from session_helpers import (
     start_session,
 )
 from sim import drop_connection, make_charger, read_log, running
+
+CALL_TIMEOUT = 2.0  # sim.make_charger's call timeout, on virtual time
 
 
 def _sample(record: LogRecord) -> dict[str, str]:
@@ -845,6 +848,78 @@ async def test_set_status_from_the_sender_task_is_refused(
 
     assert errors == ["set_status() must not be called from the transaction sender"]
     assert charger.connector(2).status == S.available  # nothing changed
+
+
+class _LoseOneStartAnswer:
+    """Hooks that drop the CSMS's answer to the charger's first StartTransaction."""
+
+    def __init__(self) -> None:
+        self._start: str | None = None
+        self.lost = False
+
+    def status_changed(self, charger: VirtualCharger, connector_id: int) -> None:
+        pass
+
+    def boot_interval(self, charger: VirtualCharger, offered: int | None) -> int | None:
+        return offered
+
+    def booted(self, charger: VirtualCharger) -> None:
+        pass
+
+    async def frame(self, charger: VirtualCharger, direction: Direction, frame: Frame) -> bool:
+        if (direction, frame.message_type, frame.action) == ("out", "CALL", "StartTransaction"):
+            self._start = self._start or frame.message_id
+        elif direction == "in" and not self.lost and frame.message_id == self._start:
+            self.lost = True
+            return False
+        return True
+
+    async def after_reboot(self, charger: VirtualCharger) -> None:
+        pass
+
+
+@pytest.mark.parametrize("ending", ["timeout", "session ends"])
+async def test_only_a_timeout_counts_as_a_failed_attempt(
+    time: ManualTime, sim_csms: CsmsHarness, ending: str
+) -> None:
+    """§3.7.1 counts the CSMS failing to process a message: a CALLERROR, or no answer
+    (a timeout, our reading). A session that ends while a transaction message waits for
+    its answer is neither: the CSMS may never have had it. The message stays first in the
+    queue, its count unchanged, and goes out again after the next boot (§3.7). With
+    TransactionMessageAttempts = 1, a single counted failure discards it."""
+    hooks = _LoseOneStartAnswer()
+    charger = make_charger(
+        sim_csms.url, time, hooks=hooks, initial_config={"TransactionMessageAttempts": "1"}
+    )
+    async with running(charger, csms=sim_csms):
+        await boot(time, sim_csms, charger)
+        await charger.plug_in(1)
+        assert await charger.authorize(1, ACCEPTED_TAG) == AuthorizationStatus.accepted
+        transaction = await charger.start(1)
+        # Sent, its answer lost: heartbeat, sampling and the answer timeout asleep.
+        await wait_until(lambda: hooks.lost and time.sleeper_count == 3)
+
+        if ending == "timeout":
+            assert time.advance_to_next() == CALL_TIMEOUT  # a counted failure: given up
+        else:
+            charger.network_outage(5)  # the session ends while it waits
+        await wait_until(lambda: not charger.connected)
+        assert charger.queued_messages == (0 if ending == "timeout" else 1)
+
+        while not charger.booted:  # offline: sampling and the reconnect delay asleep
+            await wait_until(lambda: time.sleeper_count == 2)
+            time.advance_to_next()
+            await wait_until(lambda: charger.booted or not charger.connected)
+        await settle(time, charger, CHARGING)
+
+    starts = calls(read_log(sim_csms.log_path), "StartTransaction")
+    if ending == "timeout":
+        # Discarded after one counted failure: never resent; later messages use -1.
+        assert (len(starts), transaction.transaction_id) == (1, UNKNOWN_TRANSACTION_ID)
+    else:
+        # Kept and resent after the boot (the CSMS, which had the first one, opens a
+        # second transaction: the ghost-session case, C1).
+        assert (len(starts), transaction.transaction_id) == (2, 2)
 
 
 # --- Reproducibility -------------------------------------------------------------------
