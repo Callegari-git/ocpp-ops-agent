@@ -411,18 +411,17 @@ class ZombieCharger(Fault):
             return True
         if direction == "in":
             if self.recovers and (frame.message_type, frame.action) == ("CALL", "Reset"):
-                # The reset path still works: the hang ends and it reboots.
+                # The reset path still works: the hang ends, held frames go out, it reboots.
                 self._hung = False
                 self._woken.set()
                 return True
             return False  # nothing it receives is processed: commands time out
         # Nothing it sends leaves: held, not dropped, so its own CALLs never time out and
-        # the socket stays open (charger/frames.py).
+        # the socket stays open (charger/frames.py). Released if a Reset wakes it up: a
+        # stale Heartbeat then crosses the Reset answer, which the CSMS must not lose
+        # (CsmsChargePoint.start).
         await self._woken.wait()
-        # Then lost: the reset wipes what the hung firmware was trying to send. (Sent
-        # instead, a stale Heartbeat crossing the Reset answer could make the CSMS miss
-        # that answer: see the ROADMAP's open questions.)
-        return False
+        return True
 
     def verify(self, seen: Observation) -> Verdict:
         if not self.recovers:

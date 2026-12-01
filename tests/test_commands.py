@@ -1,13 +1,15 @@
 """Outbound commands (CSMS -> charger) against a fake charger over a real WebSocket."""
 
 import asyncio
+import json
 from contextlib import suppress
 from typing import Any
 
 import pytest
 from ocpp.v16.enums import AvailabilityType, ConfigurationStatus, ResetStatus, ResetType
+from websockets.asyncio.client import connect
 
-from fakes import CsmsHarness, fake_charger, hold_validation, wait_until
+from fakes import OCPP16, CsmsHarness, fake_charger, hold_validation, wait_until
 from ocpp_ops.csms.commands import (
     ChargerCallError,
     ChargerNotConnectedError,
@@ -248,3 +250,47 @@ async def test_concurrent_commands_go_out_in_request_order(
     ]
     sent = [r.action for r in records if r.direction == "out" and r.message_type == "CALL"]
     assert sent == ["GetConfiguration", "ChangeConfiguration"]
+
+
+# --- A charger that answers, then closes at once -------------------------------------
+
+
+async def test_an_answer_sent_just_before_a_close_is_not_lost(
+    csms: CsmsHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The charger answers our Reset and closes at once (it reboots), while the CSMS is
+    still answering one of the charger's own CALLs. That answer cannot be sent any more;
+    the Reset answer, already received, must still be read.
+
+    Deterministic: the CSMS's validation of the Heartbeat is held until the charger has
+    answered and the close handshake is over (close() returns once the CSMS echoed it)."""
+    gate = asyncio.Event()
+    hold_validation(monkeypatch, lambda c: c.action == "Heartbeat", gate.wait)
+    async with connect(f"{csms.url}/CP_1", subprotocols=[OCPP16]) as websocket:
+        await wait_until(lambda: csms.registry.get("CP_1") is not None)
+        reset = asyncio.create_task(csms.central_system.reset("CP_1", ResetType.soft))
+        message_type, reset_id, action, _ = json.loads(await websocket.recv())
+        assert (message_type, action) == (2, "Reset")
+
+        await websocket.send(json.dumps([2, "hb-1", "Heartbeat", {}]))
+        await websocket.send(json.dumps([3, reset_id, {"status": "Accepted"}]))
+        await websocket.close()
+    gate.set()
+
+    result = await reset
+    assert result.status == ResetStatus.accepted
+    records = [
+        LogRecord.model_validate_json(line) for line in csms.log_path.read_text().splitlines()
+    ]
+    answer = [r for r in records if r.message_id == reset_id and r.direction == "in"]
+    assert [(r.message_type, r.action) for r in answer] == [("CALLRESULT", "Reset")]
+    # Our answer to the Heartbeat never left, and the log says so.
+    heartbeat = [(r.direction, r.message_type, r.action) for r in records
+                 if r.message_id == "hb-1"]  # fmt: skip
+    assert heartbeat == [
+        ("in", "CALL", "Heartbeat"),
+        ("out", "CALLRESULT", "Heartbeat"),
+        ("out", "SEND_FAILED", "Heartbeat"),
+    ]
+    assert records[-1].message_type == "DISCONNECTED"
+    assert records[-1].payload["reason"] == "clean"  # the charger's own close, not an error

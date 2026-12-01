@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from ocpp.v16.enums import ResetType
+from websockets.exceptions import ConnectionClosedError
 
 from fakes import CsmsHarness, FakeClock, fake_charger, wait_until
 from ocpp_ops.message_log import LoggingConnection, LogRecord, MessageLog, parse_frame
@@ -105,6 +106,47 @@ async def test_response_received_gets_action_of_call_sent(tmp_path: Path) -> Non
         ("out", "CALL", "Reset"),
         ("in", "CALLRESULT", "Reset"),
     ]
+
+
+class ClosedSocket(ScriptedSocket):
+    """The peer has closed: every send fails."""
+
+    async def send(self, message: str) -> None:
+        raise ConnectionClosedError(None, None)
+
+
+@pytest.mark.parametrize(
+    ("incoming", "frame", "action"),
+    [
+        ([], '[2, "c", "Reset", {"type": "Soft"}]', "Reset"),
+        (['[2, "d", "Heartbeat", {}]'], '[3, "d", {"currentTime": "now"}]', "Heartbeat"),
+    ],
+    ids=["our-call", "our-answer"],
+)
+async def test_a_failed_send_is_logged_after_its_out_line(
+    tmp_path: Path, incoming: list[str], frame: str, action: str
+) -> None:
+    """The "out" line is written before sending (ordering); if the send then fails, a
+    SEND_FAILED line says so, with the same id and action: the frame never left."""
+    socket = ClosedSocket(incoming)
+    with MessageLog(tmp_path / "log.jsonl") as log:
+        connection = LoggingConnection(socket, "CP_1", log, FakeClock(), PENDING_TTL)
+        if incoming:
+            await connection.recv()
+        with pytest.raises(ConnectionClosedError):
+            await connection.send(frame)
+        assert connection.pending_count == 0  # a CALL that never left awaits no answer
+
+    *_, sent, failed = _read_log(tmp_path / "log.jsonl")
+    message_id = parse_frame(frame).message_id
+    assert (sent.direction, sent.message_id, sent.action) == ("out", message_id, action)
+    assert (failed.direction, failed.message_type, failed.message_id, failed.action) == (
+        "out",
+        "SEND_FAILED",
+        message_id,
+        action,
+    )
+    assert failed.payload["error"] == "ConnectionClosedError"
 
 
 async def test_response_with_unknown_id_has_no_action(tmp_path: Path) -> None:

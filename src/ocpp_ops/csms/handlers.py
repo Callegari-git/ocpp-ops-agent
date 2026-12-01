@@ -19,6 +19,7 @@ from ocpp.v16.enums import (
     Reason,
     RegistrationStatus,
 )
+from websockets.exceptions import ConnectionClosed
 
 from ocpp_ops.clock import Clock
 from ocpp_ops.csms.authorization import AuthorizationList
@@ -51,6 +52,25 @@ class CsmsChargePoint(ChargePoint):
         # Taken by CentralSystem._call() so commands to this charger go out in the order
         # they were asked (ocpp validates in a thread before its own lock). FIFO.
         self.command_lock = asyncio.Lock()
+
+    async def start(self) -> None:
+        """ocpp's receive loop, except that a failed send does not end it.
+
+        A charger may answer one of our commands and close at once (a Reset: it reboots)
+        while we are still answering one of its own CALLs. That answer then cannot be sent,
+        and ocpp's loop (ocpp 2.1.0 ChargePoint.start) would end on the ConnectionClosed,
+        leaving the charger's answer unread in the buffer: our command would time out
+        although the charger accepted it. Here we go on reading what was already received;
+        recv() raises the connection's own ConnectionClosed (with its close code) once the
+        buffer is empty, and that ends the loop. The failed send is in the log
+        (LoggingConnection: SEND_FAILED).
+        """
+        while True:
+            message = await self._connection.recv()
+            try:
+                await self.route_message(message)
+            except ConnectionClosed:
+                continue  # our answer is lost; the charger's frames may not be
 
     @on(Action.boot_notification)
     def on_boot_notification(

@@ -5,16 +5,18 @@ import random
 import re
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from ocpp_ops.faults.catalog import FAULTS, StatusFlapping, Verdict, WrongHeartbeatInterval
 from ocpp_ops.faults.engine import fault_seed
-from ocpp_ops.faults.evaluate import Action, Result, classify
+from ocpp_ops.faults.evaluate import Result, actions_in_log, classify
 from ocpp_ops.faults.scenario import FaultEntry, ScenarioFileError, load_scenario
-from ocpp_ops.faults.spec import Decision, Invasiveness
+from ocpp_ops.faults.spec import Action, Decision, Invasiveness
 from ocpp_ops.fleet.config import load_fleet
 from ocpp_ops.fleet.reference import sheets_by_charger, standard_config
+from ocpp_ops.message_log import LogRecord
 
 ROOT = Path(__file__).parent.parent
 CATALOG = (ROOT / "docs" / "faults" / "catalog.md").read_text(encoding="utf-8")
@@ -261,3 +263,19 @@ def test_classify(
 ) -> None:
     verdict = Verdict(resolved, "")
     assert classify(decision, minimal, verdict, [_act(level) for level in levels]) == expected
+
+
+def _line(kind: str, message_id: str, action: str | None, payload: Any) -> LogRecord:
+    return LogRecord(timestamp=NOW, charger_id="CP_1", direction="out", message_type=kind,
+                     message_id=message_id, action=action, payload=payload)  # fmt: skip
+
+
+def test_a_command_whose_send_failed_is_not_an_action() -> None:
+    """It never reached the charger. One that went out unanswered still counts: the
+    charger may have acted on it."""
+    records = [
+        _line("CALL", "a", "Reset", {"type": "Soft"}),
+        _line("SEND_FAILED", "a", "Reset", {"error": "ConnectionClosedOK", "detail": ""}),
+        _line("CALL", "b", "Reset", {"type": "Hard"}),  # no answer: a timeout
+    ]
+    assert [a.description for a in actions_in_log(records, "CP_1", NOW)] == ["Reset Hard"]

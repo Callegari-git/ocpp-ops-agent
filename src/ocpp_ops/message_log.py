@@ -21,7 +21,9 @@ FrameType = Literal["CALL", "CALLRESULT", "CALLERROR", "INVALID"]
 # Not frames: connection events, and the CSMS's own records of what an operator did that
 # is not an OCPP message (csms/escalation.py, csms/reconciliation.py).
 EventType = Literal["CONNECTED", "DISCONNECTED", "ESCALATED", "RECONCILED"]
-MessageType = FrameType | EventType
+# A frame logged "out" that could not be sent after all (the connection had closed).
+FailureType = Literal["SEND_FAILED"]
+MessageType = FrameType | EventType | FailureType
 
 _CLEAN_CLOSE_CODES = {CloseCode.NORMAL_CLOSURE, CloseCode.GOING_AWAY}
 
@@ -66,7 +68,8 @@ class LogRecord(BaseModel):
 
     Frames and connection events share this shape so readers parse a single format.
     For event lines (CONNECTED, DISCONNECTED, ESCALATED, RECONCILED), direction, message_id
-    and action are null.
+    and action are null. A SEND_FAILED line follows the "out" line of a frame whose send
+    failed: same direction, message_id and action, payload {"error", "detail"}.
     """
 
     timestamp: datetime
@@ -166,8 +169,29 @@ class LoggingConnection:
     async def send(self, message: str) -> None:
         # Log *before* sending: the reply can be received (and logged) before send()
         # returns, and it needs our CALL to be known already to find its action.
-        self._record("out", message)
-        await self._connection.send(message)
+        record = self._record("out", message)
+        try:
+            await self._connection.send(message)
+        except Exception as error:
+            # The "out" line alone would claim it left. Readers (the agent, the evaluation)
+            # must see that it did not.
+            self._record_send_failure(record, error)
+            raise
+
+    def _record_send_failure(self, sent: LogRecord, error: Exception) -> None:
+        if sent.message_type == "CALL" and sent.message_id is not None:
+            self._calls_sent.pop(sent.message_id, None)  # no answer will ever come
+        self._log.write(
+            LogRecord(
+                timestamp=self._now(),
+                charger_id=self._charger_id,
+                direction="out",
+                message_type="SEND_FAILED",
+                message_id=sent.message_id,
+                action=sent.action,
+                payload={"error": type(error).__name__, "detail": str(error)},
+            )
+        )
 
     def record_event(self, event: EventType, payload: dict[str, Any]) -> None:
         """Log a connection event (not an OCPP frame) for this charger."""
@@ -188,7 +212,7 @@ class LoggingConnection:
         """CALLs (both directions) still remembered while waiting for their response."""
         return len(self._calls_sent) + len(self._calls_received)
 
-    def _record(self, direction: Direction, raw: str | bytes) -> None:
+    def _record(self, direction: Direction, raw: str | bytes) -> LogRecord:
         frame = parse_frame(raw)
         record = LogRecord(
             timestamp=self._now(),
@@ -200,6 +224,7 @@ class LoggingConnection:
             payload=frame.payload,
         )
         self._log.write(record)
+        return record
 
     def _action_for(self, direction: Direction, frame: Frame) -> str | None:
         """A CALL names its action; a response only carries the id of the CALL it answers."""

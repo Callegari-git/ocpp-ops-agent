@@ -49,10 +49,19 @@ class Outcome:
 
 def actions_in_log(records: list[LogRecord], charger_id: str, since: datetime) -> list[Action]:
     """State-changing commands the CSMS sent to this charger, its escalations and its
-    reconciliations, since `since`."""
+    reconciliations, since `since`.
+
+    A command whose send failed (a SEND_FAILED line after its "out" line) never reached
+    the charger: it is not an action. One that went out and got no answer (a timeout) is:
+    the charger may have acted on it."""
+    failed = {
+        r.message_id
+        for r in records
+        if (r.charger_id, r.message_type) == (charger_id, "SEND_FAILED")
+    }
     actions = []
     for r in records:
-        if r.charger_id != charger_id or r.timestamp < since:
+        if r.charger_id != charger_id or r.timestamp < since or r.message_id in failed:
             continue
         if r.message_type == ESCALATED:
             actions.append(_action(r, "Escalation", Invasiveness.ESCALATE))
