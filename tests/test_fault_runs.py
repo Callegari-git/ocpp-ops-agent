@@ -9,9 +9,11 @@ import re
 import signal
 import sys
 from collections import defaultdict
+from collections.abc import Collection
 from contextlib import suppress
 from datetime import datetime, timedelta
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import pytest
@@ -151,10 +153,17 @@ async def _run(
     seed: int = 7,
     drivers: bool | None = None,
     settle_within: float = fakes.WAIT_TIMEOUT_SECONDS,
+    run_within: float | None = None,
+    only: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Run the fleet with these faults for RUN_SECONDS of virtual time. Returns each
     charger's CSMS log lines, the ground truth with its evaluation, and what the agent
-    could see (registry dumps, log text, standard sheet)."""
+    could see (registry dumps, log text, standard sheet).
+
+    `only`: a subset of the fleet's chargers (each keeps its own seeded run).
+    `settle_within`: wall-time budget of one settle step; `run_within`: of the whole run
+    (None: no limit). Each fails with the state of every charger, so that a slow run ends
+    on a diagnosis, before the test's own timeout ends it on a bare stack."""
     time = ManualTime()
     if drivers is None:
         drivers = _faults_need_drivers(entries)
@@ -170,12 +179,17 @@ async def _run(
             sleep=time.sleep,
             tags=TagPool.from_authorization(TEST_AUTHORIZATION),
             hooks=engine,
+            only=only,
             quiet=engine.quiet_chargers,
             call_timeout=CALL_TIMEOUT_S,
         )
         chargers = {m.charger.id: m.charger for m in members}
 
+        checks = 0  # settled() evaluations: what a dense poll costs
+
         def settled() -> bool:
+            nonlocal checks
+            checks += 1
             # Offline, transaction messages wait in the queue: only online ones must drain.
             # Offline, or behind a lost call, transaction messages wait: no answer comes.
             delivered = all(
@@ -214,17 +228,34 @@ async def _run(
                 )
             return "\n".join(lines)
 
+        def run_state() -> str:
+            elapsed = perf_counter() - started
+            return (
+                f"{elapsed:.1f} s of wall time, {checks} settled() evaluations, virtual "
+                f"time {time().time()}, next deadline "
+                f"{time.next_deadline.time() if time.next_deadline else None}"
+            )
+
         async def settle() -> None:
+            # One step may take settle_within, but never more than what the run has left.
+            left = None if run_within is None else run_within - (perf_counter() - started)
+            within = settle_within if left is None else max(0.0, min(settle_within, left))
             try:
-                await wait_until(settled, settle_within)
+                await wait_until(settled, within)
             except TimeoutError:
                 first = diagnosis()
                 await asyncio.sleep(0.5)  # real time, no polling: does it settle then?
+                why = (
+                    f"the run used up its {run_within} s budget"
+                    if within < settle_within
+                    else f"one step did not settle within {settle_within} s"
+                )
                 raise AssertionError(
-                    f"the fleet never settled:\n{first}\n"
+                    f"{why} ({run_state()}):\n{first}\n"
                     f"after 0.5 s more without polling, settled={settled()}:\n{diagnosis()}"
                 ) from None
 
+        started = perf_counter()
         fleet_task = asyncio.create_task(run_fleet(members, time.sleep))
         engine_task = asyncio.create_task(engine.run(chargers))
         try:
@@ -259,6 +290,8 @@ async def _run(
             (r.timestamp, r.direction, r.message_type, r.message_id, r.action, r.payload)
         )
     return {
+        "seconds": perf_counter() - started,  # wall time, from the fleet's start
+        "settle_checks": checks,
         "lines": dict(per_charger),
         "truth": ground_truth(SCENARIO_NAME, seed, engine.placed, outcomes),
         "windows": windows,
@@ -375,6 +408,16 @@ async def test_at_counts_from_the_first_boot(tmp_path: Path) -> None:
     assert len(set(boots.values())) == len(boots)  # the jitter did spread the boots
 
 
+HARNESS_FLEET = ("A-002", "A-003", "A-004", "B-001")
+# Bounds of the harness test, smallest first, so that a slow run ends on a diagnosis: a
+# step budget (one settle step, 10 s), a run budget (each of the two runs, 60 s: ~25x the
+# slowest dense run measured on 1 CPU, 2.4 s), then pytest-timeout (2 x 60 s + 2 x 0.5 s
+# of diagnosis, plus setup margin).
+HARNESS_STEP_S = 10.0
+HARNESS_RUN_S = 60.0
+
+
+@pytest.mark.timeout(150)
 async def test_the_run_does_not_depend_on_when_the_harness_looks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -382,15 +425,41 @@ async def test_the_run_does_not_depend_on_when_the_harness_looks(
     state that only looks settled for an iteration or two (a session ending after a lost
     StopTransaction, C2) must never let virtual time move."""
     c2 = [FaultEntry(fault="C2", charger="A-003", connector=1, at=5)]
-    usual = await _run(c2, tmp_path / "usual", drivers=True)
+    # A small fleet, the same for both runs: A-003 and its fault, with drivers and other
+    # chargers around it. settled() walks every charger at every check, and the dense
+    # run checks at every loop iteration (100,000+ times on Linux): its cost is per charger.
+    small = HARNESS_FLEET
+    usual = await _run(c2, tmp_path / "usual", drivers=True, only=small, run_within=HARNESS_RUN_S)
     monkeypatch.setattr(fakes, "POLL_SECONDS", 0)
     # sleep(0) polling: it must observe every loop iteration, or it could miss a state that
     # lasts one or two (what this test is for). It also keeps the loop busy, so a slow
     # runner gets more time per step; that budget is not the settled() rule.
-    every_iteration = await _run(c2, tmp_path / "every", drivers=True, settle_within=10)
+    every_iteration = await _run(
+        c2,
+        tmp_path / "every",
+        drivers=True,
+        only=small,
+        settle_within=HARNESS_STEP_S,
+        run_within=HARNESS_RUN_S,
+    )
 
+    for name, run in (("usual", usual), ("every iteration", every_iteration)):
+        print(f"[harness] {name}: {run['seconds']:.2f} s, {run['settle_checks']} settled() checks")
     assert usual["truth"]["faults"][0]["cause"].get("lost_transaction")  # it happened
     assert every_iteration["lines"] == usual["lines"]
+
+
+async def test_a_run_out_of_budget_fails_with_a_diagnosis(tmp_path: Path) -> None:
+    """The whole-run budget: a run that is too slow overall (every step under its own
+    budget) ends on the state of the run and of every charger, not on a bare timeout."""
+    c2 = [FaultEntry(fault="C2", charger="A-003", connector=1, at=5)]
+    with pytest.raises(AssertionError) as failure:
+        await _run(c2, tmp_path, drivers=True, only=HARNESS_FLEET, run_within=0.05)
+    message = str(failure.value)
+    assert "the run used up its 0.05 s budget" in message
+    for part in ("s of wall time", "settled() evaluations", "virtual time", "next deadline"):
+        assert part in message, part
+    assert all(f"  {charger}: link=" in message for charger in HARNESS_FLEET)
 
 
 # --- Ground truth stays hidden -------------------------------------------------------------------
