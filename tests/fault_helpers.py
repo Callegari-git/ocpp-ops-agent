@@ -4,17 +4,20 @@ time moves, so runs are exact.
 """
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
+from typing import Any
 
+import pytest
 from ocpp.v16.enums import AuthorizationStatus, AvailabilityType, ResetType
 from ocpp.v16.enums import ChargePointErrorCode as E
 from ocpp.v16.enums import ChargePointStatus as S
 
-from fakes import ACCEPTED_TAG, HEARTBEAT_INTERVAL, CsmsHarness, wait_until
+from fakes import ACCEPTED_TAG, CALL_TIMEOUT, HEARTBEAT_INTERVAL, CsmsHarness, wait_until
 from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger
+from ocpp_ops.csms.commands import CommandTimeoutError
 from ocpp_ops.csms.escalation import EscalationFamily
 from ocpp_ops.faults.engine import FaultEngine
 from ocpp_ops.faults.evaluate import Outcome, evaluate
@@ -22,7 +25,17 @@ from ocpp_ops.faults.scenario import FaultEntry
 from ocpp_ops.fleet.config import ChargerSpec
 from ocpp_ops.fleet.reference import standard_sheet
 from session_helpers import boot, charger_state
-from sim import REBOOT_DELAY, connection_timers, make_charger, read_log, running
+from sim import (
+    REBOOT_DELAY,
+    blocked_by_lost_call,
+    call_at_rest,
+    connection_timers,
+    link_at_rest,
+    lost_call_timers,
+    make_charger,
+    read_log,
+    running,
+)
 
 INJECT_AT = 10  # seconds after the charger's first boot
 DEFAULT_SHEET = standard_sheet(2, HEARTBEAT_INTERVAL, {})
@@ -39,14 +52,23 @@ def expected_timers(charger: VirtualCharger, engine: FaultEngine) -> int:
     else:
         heartbeat_or_reconnect = 1
     sampling = charger.active_transactions if charger.config.meter_value_sample_interval else 0
+    dropped = engine.dropped[charger.id]
+    lost = lost_call_timers(charger, dropped) - blocked_by_lost_call(charger, dropped, 0)
     timers = heartbeat_or_reconnect + sampling + connection_timers(charger) + engine.timers
-    return timers - engine.holding[charger.id]
+    return timers + lost - engine.holding[charger.id]
 
 
 async def settle_all(time: ManualTime, charger: VirtualCharger, engine: FaultEngine) -> None:
     await wait_until(
         lambda: (
-            (charger.queued_messages == 0 or not charger.booted)  # offline: they wait
+            # Offline, or behind a lost call, transaction messages wait: no answer comes.
+            (
+                charger.queued_messages == 0
+                or not charger.booted
+                or lost_call_timers(charger, engine.dropped[charger.id])
+            )
+            and link_at_rest(charger)
+            and call_at_rest(charger, engine.dropped[charger.id], engine.holding[charger.id])
             and engine.injecting == 0
             and time.sleeper_count == expected_timers(charger, engine)
         )
@@ -153,3 +175,15 @@ def escalate(csms: CsmsHarness, family: EscalationFamily, connector_id: int | No
 def reason_of(outcome: Outcome) -> str:
     assert outcome.verdict is not None
     return outcome.verdict.reason
+
+
+async def command_times_out(time: ManualTime, command: Coroutine[Any, Any, Any]) -> None:
+    """Send a CSMS command the charger will never answer. Its answer timeout runs on
+    virtual time (timed_calls.py): wait until it sleeps, move time by exactly that much,
+    and the command fails with CommandTimeoutError."""
+    sleepers = time.sleeper_count
+    task = asyncio.create_task(command)
+    await wait_until(lambda: time.sleeper_count == sleepers + 1)
+    assert time.advance_to_next() == CALL_TIMEOUT
+    with pytest.raises(CommandTimeoutError):
+        await task

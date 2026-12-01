@@ -244,14 +244,41 @@ async def running_csms(
             log,
             HEARTBEAT_INTERVAL,
             now=clock,
+            # ManualTime: commands time out on virtual time; a FakeClock cannot sleep.
+            sleep=getattr(clock, "sleep", asyncio.sleep),
             authorization=TEST_AUTHORIZATION,
             call_timeout=CALL_TIMEOUT,
         )
         server = await start_server(central_system, "127.0.0.1", port)
-        async with server:
+        try:
             actual_port = server.sockets[0].getsockname()[1]
             url = f"ws://127.0.0.1:{actual_port}"
             yield CsmsHarness(url, actual_port, central_system, registry, clock, log_path, server)
+        finally:
+            await _stop_server(server)
+
+
+# Far above a normal stop (milliseconds); far below the CI job's cap.
+STOP_SECONDS = 5.0
+
+
+async def _stop_server(server: Server) -> None:
+    """Close the server and wait for its connection handlers, but not forever.
+
+    A handler a test left blocked would make the stop wait forever, and no test timeout
+    covers it: pytest-timeout cancels its timer as soon as a test fails
+    (pytest_exception_interact, pytest-timeout 2.4), and a fixture's teardown comes after.
+    Fail loudly instead; pytest-asyncio then cancels the leftover tasks with the loop.
+    """
+    server.close()
+    try:
+        async with asyncio.timeout(STOP_SECONDS):
+            await server.wait_closed()
+    except TimeoutError:
+        raise AssertionError(
+            f"the CSMS still had a connection handler running {STOP_SECONDS} s after its "
+            "stop: a test left it blocked"
+        ) from None
 
 
 @asynccontextmanager
@@ -270,6 +297,9 @@ async def fake_charger(base_url: str, charger_id: str = "CP_1") -> AsyncIterator
 
 
 WAIT_TIMEOUT_SECONDS = 2.0
+# How often wait_until() looks. A module attribute so a test can make it look at every
+# loop iteration (0): a harness must give the same run whenever it looks.
+POLL_SECONDS = 0.01
 
 
 async def wait_until(condition: Callable[[], bool], within: float = WAIT_TIMEOUT_SECONDS) -> None:
@@ -280,7 +310,7 @@ async def wait_until(condition: Callable[[], bool], within: float = WAIT_TIMEOUT
     """
     async with asyncio.timeout(within):
         while not condition():  # noqa: ASYNC110
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(POLL_SECONDS)
 
 
 def hold_validation(

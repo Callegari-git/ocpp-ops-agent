@@ -16,7 +16,7 @@ from ocpp.v16.enums import (
 from websockets.exceptions import ConnectionClosed
 
 from ocpp_ops.cancellation import raise_if_cancelling
-from ocpp_ops.clock import Clock
+from ocpp_ops.clock import Clock, Sleep
 from ocpp_ops.csms.authorization import AuthorizationList
 from ocpp_ops.csms.commands import (
     ChangeAvailabilityResult,
@@ -53,14 +53,18 @@ class CentralSystem:
         log: MessageLog,
         heartbeat_interval: int,
         now: Clock,
+        sleep: Sleep,
         authorization: AuthorizationList,
         call_timeout: float = 30.0,
     ) -> None:
+        """`now` and `sleep`: the clock, injected like the charger's. A command's wait for
+        its answer is a sleep of `call_timeout` on it (timed_calls.py)."""
         self.registry = registry
         self._authorization = authorization
         self._log = log
         self._heartbeat_interval = heartbeat_interval
         self._now = now
+        self._sleep = sleep
         self._call_timeout = call_timeout
         # The live session for each charger id: where commands are sent.
         self._charge_points: dict[str, CsmsChargePoint] = {}
@@ -82,7 +86,8 @@ class CentralSystem:
             self._authorization,
             self._heartbeat_interval,
             self._now,
-            response_timeout=self._call_timeout,
+            self._sleep,
+            self._call_timeout,
         )
         # A newer connection for the same id replaces the old one as the command target.
         self._charge_points[charger_id] = charge_point
@@ -189,9 +194,8 @@ class CentralSystem:
             # Our lock, not only ocpp's: commands go out in the order they were asked, even
             # when one payload takes longer to validate (see CsmsChargePoint.command_lock).
             async with charge_point.command_lock:
-                # suppress=False: by default ocpp returns None on a CALLERROR; we want an
-                # error.
-                response = await charge_point.call(request, suppress=False)
+                # A CALLERROR raises; the wait for the answer runs on our clock.
+                response = await charge_point.timed_call(request)
         except TimeoutError as error:
             raise CommandTimeoutError(charger_id, action, self._call_timeout) from error
         except ConnectionClosed as error:

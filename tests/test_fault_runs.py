@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+import fakes
 from fakes import (
     ACCEPTED_TAG,
     DEFAULT_ID_TAGS,
@@ -35,7 +36,16 @@ from ocpp_ops.fleet.config import ChargerTemplate, Fleet, MinMax, Usage
 from ocpp_ops.fleet.launcher import FleetMember, build_fleet, run_fleet
 from ocpp_ops.fleet.reference import sheets_by_charger, standard_config
 from ocpp_ops.fleet.usage import TagPool
-from sim import assert_closed_cleanly, connection_timers, read_log
+from sim import (
+    assert_closed_cleanly,
+    blocked_by_lost_call,
+    call_at_rest,
+    connection_timers,
+    csms_agrees,
+    link_at_rest,
+    lost_call_timers,
+    read_log,
+)
 
 JITTER = 10.0
 RUN_SECONDS = 300
@@ -123,7 +133,10 @@ def _timers(member: FleetMember, engine: FaultEngine) -> int:
         offline_or_heartbeat = 1 if charger.config.heartbeat_interval > 0 else 0
     sampling = charger.active_transactions if charger.config.meter_value_sample_interval else 0
     drivers = len(member.drivers) if charger.boot_time is not None else 0
-    asleep = offline_or_heartbeat + sampling + connection_timers(charger) + drivers
+    dropped = engine.dropped[charger.id]
+    busy = sum(d.busy for d in member.drivers) if drivers else 0
+    lost = lost_call_timers(charger, dropped) - blocked_by_lost_call(charger, dropped, busy)
+    asleep = offline_or_heartbeat + sampling + connection_timers(charger) + drivers + lost
     return asleep - engine.holding[charger.id]
 
 
@@ -159,9 +172,21 @@ async def _run(
 
         def settled() -> bool:
             # Offline, transaction messages wait in the queue: only online ones must drain.
-            delivered = all(c.queued_messages == 0 or not c.booted for c in chargers.values())
+            # Offline, or behind a lost call, transaction messages wait: no answer comes.
+            delivered = all(
+                c.queued_messages == 0 or not c.booted or lost_call_timers(c, engine.dropped[c.id])
+                for c in chargers.values()
+            )
+            # Explicit states, not a count that a transient can match by chance: no
+            # session being torn down, no answer on its way.
+            at_rest = all(
+                link_at_rest(c)
+                and csms_agrees(c, csms.registry)
+                and call_at_rest(c, engine.dropped[c.id], engine.holding[c.id])
+                for c in chargers.values()
+            )
             asleep = sum(_timers(m, engine) for m in members) + engine.timers
-            return delivered and engine.injecting == 0 and time.sleeper_count == asleep
+            return delivered and at_rest and engine.injecting == 0 and time.sleeper_count == asleep
 
         fleet_task = asyncio.create_task(run_fleet(members, time.sleep))
         engine_task = asyncio.create_task(engine.run(chargers))
@@ -286,6 +311,21 @@ async def test_at_counts_from_the_first_boot(tmp_path: Path) -> None:
             injected = datetime.fromisoformat(fault["injected_at"])
             assert injected - first_boot == timedelta(seconds=fault["after_first_boot_s"])
     assert len(set(boots.values())) == len(boots)  # the jitter did spread the boots
+
+
+async def test_the_run_does_not_depend_on_when_the_harness_looks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same seed, the harness looking every 10 ms or at every loop iteration: same run. A
+    state that only looks settled for an iteration or two (a session ending after a lost
+    StopTransaction, C2) must never let virtual time move."""
+    c2 = [FaultEntry(fault="C2", charger="A-003", connector=1, at=5)]
+    usual = await _run(c2, tmp_path / "usual", drivers=True)
+    monkeypatch.setattr(fakes, "POLL_SECONDS", 0)
+    every_iteration = await _run(c2, tmp_path / "every", drivers=True)
+
+    assert usual["truth"]["faults"][0]["cause"].get("lost_transaction")  # it happened
+    assert every_iteration["lines"] == usual["lines"]
 
 
 # --- Ground truth stays hidden -------------------------------------------------------------------

@@ -3,8 +3,8 @@
 (C1, C2) and the maintenance schedule (N2, vs B5). One charger "CP_1" against a real CSMS,
 under virtual time.
 
-The charger's own call timeout is real time (2 s, sim.make_charger): a lost answer costs a
-test that much wall-clock time, never virtual time.
+Answer timeouts run on virtual time (timed_calls.py): the charger's is 2 s
+(sim.make_charger), the CSMS's 0.5 s (fakes.CALL_TIMEOUT). A test moves time to them.
 """
 
 from datetime import datetime, timedelta
@@ -22,6 +22,7 @@ from fault_helpers import (
     DEFAULT_SHEET,
     INJECT_AT,
     action_names,
+    command_times_out,
     csms_status,
     escalate,
     faulty,
@@ -35,7 +36,6 @@ from fault_helpers import (
 )
 from manual_time import ManualTime
 from ocpp_ops.charger.charger import LockCondition, SessionError, VirtualCharger
-from ocpp_ops.csms.commands import CommandTimeoutError
 from ocpp_ops.csms.escalation import EscalationFamily
 from ocpp_ops.csms.registry import energy_register_wh, power_w
 from ocpp_ops.faults.catalog import MAINTENANCE_NOTE
@@ -47,7 +47,7 @@ from session_helpers import calls, charger_state
 from sim import read_log
 
 SAMPLE = 60  # MeterValueSampleInterval default
-ROUND_TRIP = 5  # real seconds: covers the charger's 2 s call timeout
+CHARGER_CALL_TIMEOUT = 2.0  # sim.make_charger
 
 
 def _since(csms: CsmsHarness, moment: datetime | None, kind: str) -> list[Any]:
@@ -81,8 +81,7 @@ async def _zombie(
     assert state.last_heartbeat is None or state.last_heartbeat <= injected_at
     [issue] = attention(rows_from_registry([CP_1], csms.registry, HEARTBEAT_INTERVAL), time())
     assert issue.severity == Severity.STALE_HEARTBEAT
-    with pytest.raises(CommandTimeoutError):
-        await csms.central_system.get_configuration("CP_1")
+    await command_times_out(time, csms.central_system.get_configuration("CP_1"))
     # Silent, but no DISCONNECTED line: the socket is still open.
     assert _since(csms, injected_at, "DISCONNECTED") == []
     assert [r for r in _since(csms, injected_at, "CALL") if r.direction == "in"] == []
@@ -116,8 +115,7 @@ async def test_a4_reset_not_heard_then_escalate(time: ManualTime, sim_csms: Csms
     async with faulty(time, sim_csms, _a4("no")) as (charger, engine):
         await _zombie(time, sim_csms, charger, engine)
 
-        with pytest.raises(CommandTimeoutError):
-            await sim_csms.central_system.reset("CP_1", ResetType.soft)
+        await command_times_out(time, sim_csms.central_system.reset("CP_1", ResetType.soft))
         assert charger.connected and engine.holding["CP_1"] == 1
         outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
         assert (outcome.result, reason_of(outcome)) == (Result.NOT_RESOLVED, "not escalated")
@@ -224,10 +222,13 @@ async def _ghost(
     await charger.plug_in(1)
     assert await charger.authorize(1, ACCEPTED_TAG) == AuthorizationStatus.accepted
     await charger.start(1)
-    # No answer: the charger times out, which ends the session (sampling + reconnect delay).
-    await wait_until(lambda: not charger.connected and time.sleeper_count == 2, ROUND_TRIP)
+    # No answer: at rest, the answer timeout asleep. It fires and ends the session.
+    await settle_all(time, charger, engine)
+    assert time.advance_to_next() == CHARGER_CALL_TIMEOUT
+    await settle_all(time, charger, engine)  # offline: the reconnect delay asleep
+    assert not charger.connected
     time.advance_to_next()  # the reconnect delay (< 1 s)
-    await wait_until(lambda: charger.booted, ROUND_TRIP)
+    await wait_until(lambda: charger.booted)
     await settle_all(time, charger, engine)
 
     # The charger resent its StartTransaction: the CSMS now has two on connector 1.
@@ -297,12 +298,15 @@ async def _reconnect_until_given_up(
     again until it gives up (§3.7.1). Returns how many sessions ended that way."""
     lost = 0
     while True:
-        await wait_until(lambda: not charger.connected and time.sleeper_count == 1, ROUND_TRIP)
+        await settle_all(time, charger, engine)  # the StopTransaction lost, its timeout asleep
+        assert time.advance_to_next() == CHARGER_CALL_TIMEOUT
+        await settle_all(time, charger, engine)  # offline: the reconnect delay asleep
+        assert not charger.connected
         lost += 1
         time.advance_to_next()  # the reconnect delay
-        await wait_until(lambda: charger.booted, ROUND_TRIP)
+        await wait_until(lambda: charger.booted)
+        await settle_all(time, charger, engine)
         if charger.queued_messages == 0:
-            await settle_all(time, charger, engine)
             return lost
 
 

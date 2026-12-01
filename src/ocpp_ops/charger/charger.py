@@ -70,6 +70,18 @@ PLUGGED_STATUSES_AFTER_REBOOT = frozenset({S.finishing, S.preparing, S.available
 _TRANSACTION_STATUSES = frozenset({S.charging, S.suspended_ev})
 
 
+class LinkState(StrEnum):
+    """Where the charger is in its connection lifecycle. WAITING and ONLINE are at rest;
+    the other two are transitions, which can look like rest for a loop iteration or two
+    (a session being torn down still looks booted; a charger connecting has nothing
+    asleep): an observer waiting for the charger to be at rest must wait them out."""
+
+    WAITING = "waiting"  # not started yet, or waiting to reconnect or to reboot
+    CONNECTING = "connecting"  # opening the WebSocket and booting (boot retries included)
+    ONLINE = "online"  # booted
+    CLOSING = "closing"  # the session is being torn down, until the charger waits
+
+
 class LockCondition(StrEnum):
     """The connector's cable lock: it locks when a transaction starts and normally releases
     when it stops (UnlockConnectorOnEVSideDisconnect, §9.1)."""
@@ -192,6 +204,11 @@ class VirtualCharger:
         self._last_heartbeat: datetime | None = None
         # When the last BootNotification was Accepted, by our clock.
         self._boot_time: datetime | None = None
+        # Each change is made in the same step as what causes it (see LinkState).
+        self._link = LinkState.WAITING
+        # The heartbeat task is in a call (waiting for the send lock, sending, or waiting
+        # for the answer), not asleep.
+        self._heartbeat_in_call = False
 
     # --- State, read-only from outside ---
 
@@ -218,6 +235,20 @@ class VirtualCharger:
     @property
     def boot_time(self) -> datetime | None:
         return self._boot_time
+
+    @property
+    def link_state(self) -> LinkState:
+        return self._link
+
+    @property
+    def heartbeat_in_call(self) -> bool:
+        return self._heartbeat_in_call
+
+    @property
+    def pending_call(self) -> str | None:
+        """The id of the CALL we are waiting an answer for, if any."""
+        charge_point = self._charge_point
+        return charge_point.pending_call if charge_point is not None else None
 
     def transaction(self, connector_id: int) -> ChargerTransaction | None:
         return self._transactions.get(connector_id)
@@ -275,6 +306,7 @@ class VirtualCharger:
         (a cut cable, a lost mobile link), and connecting fails until it is back."""
         self._network_back_at = self._now() + timedelta(seconds=seconds)
         if self._websocket is not None:
+            self._link = LinkState.CLOSING
             self._websocket.transport.abort()
 
     # --- The single path for status changes ---
@@ -351,10 +383,13 @@ class VirtualCharger:
                 failures = 0
                 continue
             failures = 0 if connected else failures + 1
+            # Waiting from here: at rest. In the same step as the sleep starts.
+            self._link = LinkState.WAITING
             await self._sleep(reconnect_delay(failures, self._rng))
 
     async def _connect_and_serve(self) -> bool:
         """Run one connection until it ends. Returns False if we could not connect at all."""
+        self._link = LinkState.CONNECTING
         if self._network_back_at is not None and self._now() < self._network_back_at:
             logger.info("%s: network down, cannot connect", self.id)
             return False
@@ -389,7 +424,7 @@ class VirtualCharger:
             seam = FrameSeam(connection, self, self._hooks)
             connection = seam
         charge_point = ChargerChargePoint(
-            self, connection, self._new_message_id, self._call_timeout
+            self, connection, self._new_message_id, self._sleep, self._call_timeout
         )
         self._websocket = websocket
         self._charge_point = charge_point
@@ -421,8 +456,8 @@ class VirtualCharger:
         try:
             async with asyncio.TaskGroup() as tasks:
                 self._session_tasks = tasks
-                tasks.create_task(charge_point.start())
-                tasks.create_task(self._boot(charge_point))
+                tasks.create_task(self._ends_session_on_failure(charge_point.start()))
+                tasks.create_task(self._ends_session_on_failure(self._boot(charge_point)))
         except* ConnectionClosed as closed:
             close_info = describe_close(closed.exceptions[0])
         except* (TimeoutError, OCPPError) as failed:
@@ -450,6 +485,7 @@ class VirtualCharger:
         if interval is not None:
             self.config.set_heartbeat_interval(interval)
         self._booted = True
+        self._link = LinkState.ONLINE
         self._boot_time = self._now()
         for connector_id in self._connectors:  # connector 0 first, then 1..N
             await self._send_status(charge_point, connector_id)
@@ -475,7 +511,17 @@ class VirtualCharger:
         """
         if self._session_tasks is None or is_cancelling():
             return None
-        return self._session_tasks.create_task(make())
+        return self._session_tasks.create_task(self._ends_session_on_failure(make()))
+
+    async def _ends_session_on_failure(self, work: Coroutine[Any, Any, None]) -> None:
+        """Run a session task. If it fails, the session ends (its TaskGroup cancels the
+        rest): mark it at once, in the same step as the failure, before anything else can
+        look at the charger. A task cancelled on its own (a heartbeat restart) does not."""
+        try:
+            await work
+        except Exception:
+            self._link = LinkState.CLOSING
+            raise
 
     def _restart_heartbeat(self) -> None:
         """(Re)start the heartbeat loop with the current HeartbeatInterval; 0 means none."""
@@ -490,7 +536,11 @@ class VirtualCharger:
     async def _heartbeat_loop(self, charge_point: ChargerChargePoint) -> None:
         while True:
             await self._sleep(self.config.heartbeat_interval)
-            await charge_point.send(call.Heartbeat())
+            self._heartbeat_in_call = True
+            try:
+                await charge_point.send(call.Heartbeat())
+            finally:
+                self._heartbeat_in_call = False
             self._last_heartbeat = self._now()
 
     async def _send_status(self, charge_point: ChargerChargePoint, connector_id: int) -> None:
@@ -1006,6 +1056,7 @@ class VirtualCharger:
                 if stop is not None:
                     await self._queue.wait_for_first_attempt(stop)
         if self._websocket is not None:
+            self._link = LinkState.CLOSING
             await self._websocket.close()
 
     async def _reboot(self, reset_type: ResetType) -> None:
@@ -1025,6 +1076,7 @@ class VirtualCharger:
             reason = Reason.hard_reset if reset_type == ResetType.hard else Reason.soft_reset
             await self._stop_transaction(connector_id, reason)
         self._authorized_tags.clear()
+        self._link = LinkState.WAITING  # waiting from here (same step as the sleep starts)
         await self._sleep(self._reboot_delay)
         if self._hooks is not None:
             await self._hooks.after_reboot(self)

@@ -16,6 +16,7 @@ from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.registry import ChargerState, Transaction
 from ocpp_ops.message_log import LogRecord
+from sim import link_at_rest
 
 POWER_W = 7_200  # 2 Wh per second: easy exact numbers
 SAMPLE_INTERVAL = 60  # MeterValueSampleInterval default
@@ -38,8 +39,15 @@ def active_transaction(csms: CsmsHarness, connector_id: int = 1) -> Transaction:
 
 
 async def settle(time: ManualTime, charger: VirtualCharger, sleepers: int) -> None:
-    """Wait until every transaction message is delivered and `sleepers` timers are set."""
-    await wait_until(lambda: charger.queued_messages == 0 and time.sleeper_count == sleepers)
+    """Wait until every transaction message is delivered, no session is being torn down,
+    and `sleepers` timers are set."""
+    await wait_until(
+        lambda: (
+            charger.queued_messages == 0
+            and link_at_rest(charger)
+            and time.sleeper_count == sleepers
+        )
+    )
 
 
 async def advance_to(time: ManualTime, until: datetime, settled: Callable[[], Any]) -> None:

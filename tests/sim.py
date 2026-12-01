@@ -10,9 +10,10 @@ from ocpp.v16.enums import ChargePointStatus
 
 from fakes import CsmsHarness, wait_until
 from manual_time import ManualTime
-from ocpp_ops.charger.charger import DEFAULT_MAX_POWER_W, VirtualCharger
+from ocpp_ops.charger.charger import DEFAULT_MAX_POWER_W, LinkState, VirtualCharger
 from ocpp_ops.charger.hooks import ChargerHooks
 from ocpp_ops.clock import Sleep
+from ocpp_ops.csms.registry import Registry
 from ocpp_ops.message_log import LogRecord, MessageLog
 
 REBOOT_DELAY = 5.0
@@ -24,6 +25,40 @@ def connection_timers(charger: VirtualCharger) -> int:
         return 0
     preparing = ChargePointStatus.preparing
     return sum(charger.connector(i).status == preparing for i in charger.connector_ids[1:])
+
+
+def link_at_rest(charger: VirtualCharger) -> bool:
+    """Waiting (asleep) or online: not connecting, booting or tearing a session down."""
+    return charger.link_state in (LinkState.WAITING, LinkState.ONLINE)
+
+
+def csms_agrees(charger: VirtualCharger, registry: Registry) -> bool:
+    """The CSMS sees the charger connected exactly when it is: the CSMS has also finished
+    with a connection the charger closed (its DISCONNECTED line is written)."""
+    state = registry.get(charger.id)
+    return (state.connected if state is not None else False) == charger.connected
+
+
+def call_at_rest(charger: VirtualCharger, dropped: set[str], holding: int) -> bool:
+    """The charger's CALL in flight, if any, is not an answer on its way: its frame (or
+    its answer) was dropped by a fault, or a fault holds a frame of the charger."""
+    pending = charger.pending_call
+    return pending is None or pending in dropped or holding > 0
+
+
+def lost_call_timers(charger: VirtualCharger, dropped: set[str]) -> int:
+    """1 if the charger waits for an answer that a fault dropped: its timeout is asleep."""
+    return 1 if charger.pending_call is not None and charger.pending_call in dropped else 0
+
+
+def blocked_by_lost_call(charger: VirtualCharger, dropped: set[str], busy_drivers: int) -> int:
+    """Tasks normally counted asleep that wait behind a lost call (one CALL at a time: the
+    charger's send lock) until its timeout: the heartbeat, and drivers acting. Without a
+    lost call, such tasks are in flight: 0, so the count does not match and nobody moves
+    time while an answer is on its way."""
+    if not lost_call_timers(charger, dropped):
+        return 0
+    return int(charger.heartbeat_in_call) + busy_drivers
 
 
 def make_charger(
@@ -38,6 +73,7 @@ def make_charger(
     plugged_status_after_reboot: ChargePointStatus = ChargePointStatus.finishing,
     hooks: ChargerHooks | None = None,
     initial_config: dict[str, str] | None = None,
+    call_timeout: float = 2.0,
 ) -> VirtualCharger:
     return VirtualCharger(
         charger_id,
@@ -48,7 +84,7 @@ def make_charger(
         rng=random.Random(seed),
         log=log,
         reboot_delay=REBOOT_DELAY,
-        call_timeout=2.0,
+        call_timeout=call_timeout,
         max_power_w=max_power_w,
         plugged_status_after_reboot=plugged_status_after_reboot,
         hooks=hooks,

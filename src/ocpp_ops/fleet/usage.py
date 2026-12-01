@@ -7,7 +7,7 @@ goes through the charger's session API, like a real driver at a real charger.
 
 import hashlib
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ocpp.exceptions import OCPPError
 from ocpp.v16.enums import AuthorizationStatus
@@ -105,14 +105,29 @@ class Driver:
     tags: TagPool
     rng: random.Random
 
+    # True while the driver acts at the charger, False while it waits (its sleeps): an
+    # observer waiting for the fleet to be at rest can tell one from the other.
+    busy: bool = field(default=False, init=False)
+
     async def run(self, sleep: Sleep) -> None:
         """Visit after visit, until cancelled."""
+        sleep = self._waiting(sleep)
         while True:
             visit = plan_visit(self.usage, self.tags, self.rng)
             await sleep(visit.idle_s)
             if not self.charger.booted or self._status() != S.available:
                 continue  # offline, in use or out of order: this driver goes elsewhere
             await self._visit(visit, sleep)
+
+    def _waiting(self, sleep: Sleep) -> Sleep:
+        async def wait(seconds: float) -> None:
+            self.busy = False  # in the same step as the sleep starts
+            try:
+                await sleep(seconds)
+            finally:
+                self.busy = True
+
+        return wait
 
     async def _visit(self, visit: Visit, sleep: Sleep) -> None:
         charger, connector_id = self.charger, self.connector_id

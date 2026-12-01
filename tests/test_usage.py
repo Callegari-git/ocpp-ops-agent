@@ -34,6 +34,7 @@ from sim import (
     REBOOT_DELAY,
     assert_closed_cleanly,
     connection_timers,
+    link_at_rest,
     make_charger,
     read_log,
     running,
@@ -177,7 +178,8 @@ def _quiet(time: ManualTime, chargers: list[VirtualCharger], drivers: int) -> bo
     expected = drivers + sum(
         c.booted + c.active_transactions + connection_timers(c) for c in chargers
     )
-    return all(c.queued_messages == 0 for c in chargers) and time.sleeper_count == expected
+    delivered = all(c.queued_messages == 0 and link_at_rest(c) for c in chargers)
+    return delivered and time.sleeper_count == expected
 
 
 @asynccontextmanager

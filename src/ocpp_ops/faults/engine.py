@@ -87,6 +87,9 @@ class FaultEngine:
         # Frames a fault is holding right now, per charger (charger/frames.py): the task
         # that sent one is blocked, not asleep.
         self.holding: dict[str, int] = defaultdict(int)
+        # Ids of the frames a fault dropped, per charger: a CALL of the charger whose CALL
+        # or answer is among them will never be answered (it waits for its timeout).
+        self.dropped: dict[str, set[str]] = defaultdict(set)
 
     @property
     def quiet_chargers(self) -> frozenset[str]:
@@ -115,6 +118,8 @@ class FaultEngine:
             finally:
                 self.holding[charger.id] -= 1
             if not allowed:
+                if frame.message_id is not None:
+                    self.dropped[charger.id].add(frame.message_id)
                 return False
         return True
 

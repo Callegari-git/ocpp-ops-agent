@@ -60,7 +60,9 @@ asyncio_default_fixture_loop_scope = "function"
 # goes on. 30 s is far above any normal test (about 1 s at most) and above the tests' own
 # asyncio bounds, which give clearer failures first. Tests with a longer real-time bound by
 # design say so with @pytest.mark.timeout. "signal" (SIGALRM) fails only the hung test;
-# "thread" would kill the whole run at the first hang.
+# "thread" would kill the whole run at the first hang. Neither covers the teardown of a test
+# that has already failed (pytest-timeout cancels its timer then): tests/session_watchdog.py
+# bounds the whole run instead, and fakes.running_csms bounds its own stop.
 timeout = 30
 timeout_method = "signal"
 # Skip locally with: pytest -m "not slow". CI runs everything.

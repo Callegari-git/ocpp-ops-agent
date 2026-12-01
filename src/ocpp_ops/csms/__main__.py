@@ -68,6 +68,7 @@ async def run(args: argparse.Namespace, log_file: Path, authorization: Authoriza
             log,
             heartbeat_interval=args.heartbeat_interval,
             now=utc_now,
+            sleep=asyncio.sleep,
             authorization=authorization,
             call_timeout=args.call_timeout,
         )

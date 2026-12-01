@@ -53,6 +53,7 @@ async def test_fifty_chargers_boot_within_bound(
             log,
             heartbeat_interval=fleet.heartbeat_interval,
             now=utc_now,
+            sleep=asyncio.sleep,
             authorization=TEST_AUTHORIZATION,
         )
         async with await start_server(central_system, "127.0.0.1", 0) as server:

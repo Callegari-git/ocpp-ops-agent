@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-from contextlib import suppress
 from typing import Any
 
 import pytest
@@ -203,24 +202,23 @@ async def test_commands_go_to_the_newest_connection(csms: CsmsHarness) -> None:
 async def test_command_cancelled_as_the_answer_arrives_raises_cancelled(
     csms: CsmsHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """On Python 3.11, ocpp's call() can return the answer of a cancelled command
-    (CPython gh-86296). Recreated here on every version: the command must still raise."""
+    """On Python 3.11, ocpp's call() could return the answer of a cancelled command:
+    its wait_for swallowed the cancellation of the task awaiting it (CPython gh-86296).
+    ocpp's call() now runs in a task of its own (timed_calls.py), and the command waits in
+    asyncio.wait, which never swallows. Recreated on every version: the command is
+    cancelled just as the answer arrives, and must still raise."""
     original_call = CsmsChargePoint.call
 
-    async def call_like_python_311(
+    async def call_cancelling_the_command(
         self: CsmsChargePoint, payload: Any, *args: Any, **kwargs: Any
     ) -> Any:
         response = await original_call(self, payload, *args, **kwargs)
-        task = asyncio.current_task()
-        assert task is not None
-        task.cancel()  # cancelled just as the answer arrives...
-        with suppress(asyncio.CancelledError):
-            await asyncio.sleep(0)  # ...and the cancellation swallowed, as 3.11's wait_for does
+        command.cancel()  # the answer is here, and the command is cancelled at once
         return response
 
     async with fake_charger(csms.url) as cp:
         await cp.boot()
-        monkeypatch.setattr(CsmsChargePoint, "call", call_like_python_311)
+        monkeypatch.setattr(CsmsChargePoint, "call", call_cancelling_the_command)
         command = asyncio.create_task(csms.central_system.get_configuration("CP_1"))
         with pytest.raises(asyncio.CancelledError):
             await command

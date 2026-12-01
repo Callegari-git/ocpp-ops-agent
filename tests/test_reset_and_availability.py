@@ -31,6 +31,8 @@ from session_helpers import (
 )
 from sim import REBOOT_DELAY, make_charger, read_log, running
 
+CALL_TIMEOUT = 2.0  # sim.make_charger's call timeout, on virtual time
+
 # --- Helpers -----------------------------------------------------------------------------
 
 
@@ -269,20 +271,28 @@ async def test_soft_reset_still_reboots_when_the_stop_gets_no_answer(
 
     monkeypatch.setattr(ocpp.charge_point, "validate_payload", validate)
     charger = make_charger(sim_csms.url, time)
-    async with running(charger, csms=sim_csms):
-        await boot(time, sim_csms, charger)
-        await start_session(time, charger)
+    try:
+        async with running(charger, csms=sim_csms):
+            await boot(time, sim_csms, charger)
+            await start_session(time, charger)
 
-        await _reset(sim_csms, charger, ResetType.soft)
-        # The charger's call timeout (2 s, real time) ends the session.
-        await wait_until(lambda: not charger.connected and time.sleeper_count == 1, within=5)
-        assert time.advance_to_next() == REBOOT_DELAY
-        await wait_until(lambda: charger.booted)
+            await _reset(sim_csms, charger, ResetType.soft)
+            # The StopTransaction waits for its answer: heartbeat + answer timeout asleep.
+            await wait_until(lambda: charger.pending_call is not None and time.sleeper_count == 2)
+            # The charger's call timeout (on virtual time) ends the session.
+            assert time.advance_to_next() == CALL_TIMEOUT
+            await wait_until(lambda: not charger.connected and time.sleeper_count == 1)
+            assert time.advance_to_next() == REBOOT_DELAY
+            await wait_until(lambda: charger.booted)
+            rebooted.set()
+            await settle(time, charger, IDLE)
+
+            [finished] = charger_state(sim_csms).finished_transactions  # resent after boot
+            assert finished.stop_reason == Reason.soft_reset
+    finally:
+        # Released whatever happens: the CSMS's server waits for this connection's handler
+        # when the fixture stops, and no test timeout can interrupt that wait.
         rebooted.set()
-        await settle(time, charger, IDLE)
-
-        [finished] = charger_state(sim_csms).finished_transactions  # resent after the boot
-        assert finished.stop_reason == Reason.soft_reset
 
 
 async def test_lost_start_answer_and_hard_reset_make_a_ghost_session(

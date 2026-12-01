@@ -6,6 +6,9 @@ import pytest
 from fakes import CsmsHarness, FakeClock, running_csms
 from manual_time import ManualTime
 
+# Dumps every stack and exits if the whole run hangs (see session_watchdog.py).
+pytest_plugins = ["session_watchdog"]
+
 
 @pytest.fixture
 async def csms(tmp_path: Path) -> AsyncIterator[CsmsHarness]:

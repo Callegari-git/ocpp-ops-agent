@@ -36,6 +36,7 @@ from ocpp_ops.csms.server import charger_id_from_path
 from ocpp_ops.message_log import LogRecord, MessageLog
 from sim import REBOOT_DELAY, assert_closed_cleanly, make_charger, running
 
+CHARGER_CALL_TIMEOUT = 2.0  # sim.make_charger
 CONNECTORS = 2
 
 
@@ -489,7 +490,10 @@ async def _scenario(seed: int, run_dir: Path) -> tuple[list[tuple[Any, ...]], li
         (r.timestamp, r.direction, r.message_type, r.message_id, r.action, r.payload)
         for r in _read_log(run_dir / "charger.jsonl")
     ]
-    return records, time.requested
+    # Answer timeouts aside: one is requested only if the answer is not already back when
+    # the timer would start (network timing), and a timer its answer cancels never moves
+    # virtual time. The sleeps that drive the run are compared.
+    return records, [s for s in time.requested if s != CHARGER_CALL_TIMEOUT]
 
 
 async def test_same_seed_same_run(tmp_path: Path) -> None:
@@ -574,7 +578,9 @@ async def test_stop_while_the_last_boot_answer_arrives(
     task = asyncio.create_task(charger.run())
 
     assert await _stop_and_collect_warnings(task) == []
-    assert time.requested == []  # the heartbeat loop never started
+    # The heartbeat loop never started. (The other sleeps are answer timeouts: the wait for
+    # each answer is a sleep on the injected clock, timed_calls.py.)
+    assert [s for s in time.requested if s != CHARGER_CALL_TIMEOUT] == []
     await assert_closed_cleanly(sim_csms, "CP_1")
 
 
@@ -606,7 +612,8 @@ async def test_heartbeat_interval_change_while_the_session_is_ending(
     assert await _stop_and_collect_warnings(task) == []
     assert statuses == [ConfigurationStatus.accepted]
     assert charger.config.heartbeat_interval == 10
-    assert time.requested == [HEARTBEAT_INTERVAL]  # no new heartbeat loop asked to sleep
+    # No new heartbeat loop asked to sleep (answer timeouts aside, as above).
+    assert [s for s in time.requested if s != CHARGER_CALL_TIMEOUT] == [HEARTBEAT_INTERVAL]
     await assert_closed_cleanly(sim_csms, "CP_1")
 
 

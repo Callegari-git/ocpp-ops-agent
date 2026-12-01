@@ -10,29 +10,34 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from ocpp.routing import after, on
-from ocpp.v16 import ChargePoint, call_result
+from ocpp.v16 import call_result
 from ocpp.v16.enums import Action, AvailabilityType, ResetStatus, ResetType
 
 from ocpp_ops.cancellation import raise_if_cancelling
+from ocpp_ops.clock import Sleep
 from ocpp_ops.message_log import Connection
+from ocpp_ops.timed_calls import TimedCallsChargePoint
 
 if TYPE_CHECKING:  # only for type hints; avoids a circular import at runtime
     from ocpp_ops.charger.charger import VirtualCharger
 
 
-class ChargerChargePoint(ChargePoint):
+class ChargerChargePoint(TimedCallsChargePoint):
     def __init__(
         self,
         charger: VirtualCharger,
         connection: Connection,
         new_message_id: Callable[[], str],
-        response_timeout: float,
+        sleep: Sleep,
+        call_timeout: float,
     ) -> None:
-        super().__init__(charger.id, connection, response_timeout=response_timeout)
+        super().__init__(charger.id, connection, sleep, call_timeout)
         self._charger = charger
         self._new_message_id = new_message_id
         # See send(). asyncio.Lock serves waiters first come, first served.
         self._send_lock = asyncio.Lock()
+        # The id of our CALL waiting for its answer, if any (one at a time: the lock).
+        self.pending_call: str | None = None
 
     async def send(self, request: Any) -> Any:
         """Send a CALL to the CSMS and return its response.
@@ -43,10 +48,15 @@ class ChargerChargePoint(ChargePoint):
         call() even starts.
 
         Message ids come from the charger's seeded RNG instead of ocpp's default uuid4(),
-        so the same seed gives the same ids. suppress=False: a CALLERROR raises.
+        so the same seed gives the same ids. A CALLERROR raises; no answer within the call
+        timeout (on the injected clock, see timed_calls.py) raises TimeoutError.
         """
         async with self._send_lock:
-            response = await self.call(request, unique_id=self._new_message_id(), suppress=False)
+            self.pending_call = self._new_message_id()
+            try:
+                response = await self.timed_call(request, unique_id=self.pending_call)
+            finally:
+                self.pending_call = None
             # On Python 3.11 call() can swallow a cancellation (see raise_if_cancelling):
             # without this, a stopped session would carry on booting or heartbeating. The
             # CancelledError leaves the `async with`, which releases the lock.

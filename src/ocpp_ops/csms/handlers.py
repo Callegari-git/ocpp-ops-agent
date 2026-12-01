@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Any
 
 from ocpp.routing import on
-from ocpp.v16 import ChargePoint, call_result
+from ocpp.v16 import call_result
 from ocpp.v16.datatypes import IdTagInfo
 from ocpp.v16.enums import (
     Action,
@@ -21,13 +21,14 @@ from ocpp.v16.enums import (
 )
 from websockets.exceptions import ConnectionClosed
 
-from ocpp_ops.clock import Clock
+from ocpp_ops.clock import Clock, Sleep
 from ocpp_ops.csms.authorization import AuthorizationList
 from ocpp_ops.csms.registry import MeterReading, Registry
 from ocpp_ops.message_log import Connection
+from ocpp_ops.timed_calls import TimedCallsChargePoint
 
 
-class CsmsChargePoint(ChargePoint):
+class CsmsChargePoint(TimedCallsChargePoint):
     """Answers one charger's requests and keeps the registry up to date.
 
     Every handler updates the registry *before* returning its response, so by the time the
@@ -42,9 +43,10 @@ class CsmsChargePoint(ChargePoint):
         authorization: AuthorizationList,
         heartbeat_interval: int,
         now: Clock,
-        response_timeout: float,
+        sleep: Sleep,
+        call_timeout: float,
     ) -> None:
-        super().__init__(charger_id, connection, response_timeout=response_timeout)
+        super().__init__(charger_id, connection, sleep, call_timeout)
         self._registry = registry
         self._authorization = authorization
         self._heartbeat_interval = heartbeat_interval

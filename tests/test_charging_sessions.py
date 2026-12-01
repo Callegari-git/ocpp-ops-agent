@@ -824,7 +824,9 @@ async def test_set_status_from_the_sender_task_is_refused(
 
     async def sleep(seconds: float) -> None:
         nonlocal armed
-        if armed:  # the only sleeper after stop(): the sender, about to back off
+        # The sender's backoff after its first failure (the answer timeout is a sleep too:
+        # it comes first, from another task).
+        if armed and seconds == charger.config.transaction_message_retry_interval:
             armed = False
             try:
                 await charger.set_status(2, S.unavailable)

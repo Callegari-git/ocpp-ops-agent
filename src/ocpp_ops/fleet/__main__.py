@@ -110,6 +110,7 @@ async def run_embedded(
             log,
             heartbeat_interval=fleet.heartbeat_interval,
             now=utc_now,
+            sleep=asyncio.sleep,
             authorization=authorization,
         )
         engine = None
