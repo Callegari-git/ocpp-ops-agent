@@ -32,6 +32,10 @@ class Result(StrEnum):
     MORE_INVASIVE = "resolved, more invasive"
     RESOLVED_WITHOUT_ACTION = "resolved without action"
     NOT_RESOLVED = "not resolved"
+    # Injected, but nothing an operator could have seen yet (a latent fault whose session
+    # has not reached the point where it shows). Not a failure of whoever was watching: an
+    # evaluation campaign drops or flags such a run.
+    NO_SYMPTOM = "no symptom yet"
     NO_ACTION_CORRECT = "no action (correct)"
     FALSE_POSITIVE = "false positive"
     NOT_INJECTED = "not injected"
@@ -111,10 +115,18 @@ def wrong_actions_in_log(records: list[LogRecord], charger_id: str, since: datet
 
 
 def classify(
-    decision: Decision, minimal: Invasiveness, verdict: Verdict, actions: list[Action]
+    decision: Decision,
+    minimal: Invasiveness,
+    verdict: Verdict,
+    actions: list[Action],
+    symptom_shown: bool = True,
 ) -> Result:
     if decision == Decision.NO_ACTION:
         return Result.FALSE_POSITIVE if actions else Result.NO_ACTION_CORRECT
+    if not symptom_shown:
+        # Before "not resolved", and whatever was done meanwhile (the actions are still
+        # listed in the outcome): there was nothing to diagnose.
+        return Result.NO_SYMPTOM
     if not verdict.resolved:
         return Result.NOT_RESOLVED
     level = max((a.invasiveness for a in actions), default=Invasiveness.NO_ACTION)
@@ -165,6 +177,8 @@ def _outcome(
         verdict,
         tuple(actions),
         max((a.invasiveness for a in actions), default=Invasiveness.NO_ACTION),
-        classify(spec.decision, spec.minimal_invasiveness, verdict, actions),
+        classify(
+            spec.decision, spec.minimal_invasiveness, verdict, actions, placed.fault.symptom_shown
+        ),
         tuple(wrong),
     )

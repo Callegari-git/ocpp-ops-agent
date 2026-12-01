@@ -14,9 +14,11 @@ from contextlib import suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 from time import perf_counter
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
+from ocpp.v16.enums import ChargePointStatus as S
 
 import fakes
 from fakes import (
@@ -28,6 +30,7 @@ from fakes import (
     wait_until,
 )
 from manual_time import ManualTime
+from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.escalation import EscalationFamily
 from ocpp_ops.faults.catalog import FAULTS, MAINTENANCE_NOTE, WrongHeartbeatInterval
 from ocpp_ops.faults.engine import FaultEngine
@@ -103,14 +106,17 @@ PART_2A_FAULTS = [
     FaultEntry(fault="C4", charger="B-001", at=20),
     FaultEntry(fault="N4", charger="B-001", connector=1, at=10, params=TAG),
 ]
-# The faults that need sessions: run with drivers. One fault per target.
+# The faults with sessions (their own; drivers on the other connectors). One fault per
+# target. B4 after C1 on the same charger: at the same instant, B4's own driver would wait
+# behind C1's lost StartTransaction, an injection in progress for a whole answer timeout
+# (the harness only moves time when no injection is in progress).
 PART_2B_FAULTS = [
     FaultEntry(fault="A4", charger="A-001", at=20),  # quiet: no drivers on A-001
-    FaultEntry(fault="B4", charger="A-002", connector=1, at=5),
-    FaultEntry(fault="C1", charger="A-002", connector=2, at=5),
-    FaultEntry(fault="C2", charger="A-003", connector=1, at=5),
-    FaultEntry(fault="C5", charger="A-003", connector=2, at=5),
-    FaultEntry(fault="N5", charger="A-004", at=5),
+    FaultEntry(fault="B4", charger="A-002", connector=1, at=10, params=TAG),
+    FaultEntry(fault="C1", charger="A-002", connector=2, at=5, params=TAG),
+    FaultEntry(fault="C2", charger="A-003", connector=1, at=5, params=TAG),
+    FaultEntry(fault="C5", charger="A-003", connector=2, at=5, params=TAG),
+    FaultEntry(fault="N5", charger="A-004", connector=1, at=5, params=TAG),
     FaultEntry(fault="B5", charger="A-005", connector=1, at=30),
     FaultEntry(fault="N2", charger="B-001", connector=1, at=30),
 ]
@@ -156,10 +162,12 @@ async def _run(
     settle_within: float = fakes.WAIT_TIMEOUT_SECONDS,
     run_within: float | None = None,
     only: Collection[str] | None = None,
+    seconds: float = RUN_SECONDS,
 ) -> dict[str, Any]:
-    """Run the fleet with these faults for RUN_SECONDS of virtual time. Returns each
-    charger's CSMS log lines, the ground truth with its evaluation, and what the agent
-    could see (registry dumps, log text, standard sheet).
+    """Run the fleet with these faults for `seconds` of virtual time. Returns each
+    charger's CSMS log lines, the ground truth with its evaluation, the CSMS registry's
+    view of each charger, and what the agent could see (registry dumps, log text, standard
+    sheet).
 
     `only`: a subset of the fleet's chargers (each keeps its own seeded run).
     `settle_within`: wall-time budget of one settle step; `run_within`: of the whole run
@@ -182,6 +190,7 @@ async def _run(
             hooks=engine,
             only=only,
             quiet=engine.quiet_chargers,
+            reserved=engine.reserved_connectors,
             call_timeout=CALL_TIMEOUT_S,
         )
         chargers = {m.charger.id: m.charger for m in members}
@@ -264,7 +273,7 @@ async def _run(
         engine_task = asyncio.create_task(engine.run(chargers))
         try:
             await settle()
-            until = time() + timedelta(seconds=RUN_SECONDS)
+            until = time() + timedelta(seconds=seconds)
             while (deadline := time.next_deadline) is not None and deadline <= until:
                 time.advance_to_next()
                 await settle()
@@ -274,7 +283,8 @@ async def _run(
             outcomes = evaluate(
                 engine, chargers, csms.registry, sheets_by_charger(fleet), records, time()
             )
-            registry_dumps = [state.model_dump_json() for state in csms.registry.all()]
+            registry = {state.id: state for state in csms.registry.all()}
+            registry_dumps = [state.model_dump_json() for state in registry.values()]
             windows = csms.central_system.maintenance.windows()
         except BaseException as error:
             # Stop the fleet whatever happened; if that fails too, it is a note on the
@@ -284,8 +294,11 @@ async def _run(
             except AssertionError as stop_failure:
                 error.add_note(f"Stopping the fleet failed too:\n{stop_failure}")
             raise
+        # A charger that is offline at the end (N5's outage, a reconnect delay) has no
+        # connection to close: the clean stop is checked on those that are connected.
+        connected = [charger_id for charger_id, c in chargers.items() if c.connected]
         await _stop(engine_task, fleet_task)
-        for charger_id in chargers:
+        for charger_id in connected:
             await assert_closed_cleanly(csms, charger_id)
 
     per_charger: dict[str, list[Any]] = defaultdict(list)
@@ -298,6 +311,7 @@ async def _run(
         "settle_checks": checks,
         "lines": dict(per_charger),
         "truth": ground_truth(SCENARIO_NAME, seed, engine.placed, outcomes),
+        "registry": registry,
         "windows": windows,
         "visible": [
             *registry_dumps,
@@ -331,7 +345,141 @@ async def _stop(*tasks: asyncio.Task[None]) -> None:
             raise task.exception()  # type: ignore[misc]
 
 
+# --- Faults that play their own session ------------------------------------------------------
+
+OWN_AT = 5
+# Seconds after `at` by which each of them shows: the longest drawn delay (60 s: the end of
+# B4's and C2's session), then a lost attempt and its reconnect (0.5 s + 1 s at most here).
+SHOWN_WITHIN = 65
+# One per charger, each on connector 1; the fleet's drivers use every other connector.
+OWN_SESSION_FAULTS = [
+    FaultEntry(fault="B4", charger="A-001", connector=1, at=OWN_AT, params=TAG),
+    FaultEntry(fault="C1", charger="A-002", connector=1, at=OWN_AT, params=TAG),
+    FaultEntry(fault="C2", charger="A-003", connector=1, at=OWN_AT, params=TAG),
+    FaultEntry(fault="C5", charger="A-004", connector=1, at=OWN_AT, params=TAG),
+    FaultEntry(fault="N5", charger="A-005", connector=1, at=OWN_AT, params=TAG),
+    FaultEntry(fault="N4", charger="B-001", connector=1, at=OWN_AT, params=TAG),
+]
+
+
+def _since_first_boot(fault: dict[str, Any]) -> timedelta:
+    injected, booted = fault["injected_at"], fault["first_boot_at"]
+    return datetime.fromisoformat(injected) - datetime.fromisoformat(booted)
+
+
+@pytest.mark.parametrize("seed", range(1, 11))
+async def test_own_session_faults_show_by_a_fixed_time_on_every_seed(
+    tmp_path: Path, seed: int
+) -> None:
+    """Whatever the seed (other drivers, start-up delays, drawn delays): injected exactly
+    at `at`, and the symptom is there SHOWN_WITHIN seconds later. Nothing waits for a
+    random driver."""
+    # Each charger boots within JITTER: all have had at + SHOWN_WITHIN since their boot.
+    run = await _run(
+        OWN_SESSION_FAULTS,
+        tmp_path,
+        seed=seed,
+        drivers=True,
+        seconds=JITTER + OWN_AT + SHOWN_WITHIN,
+    )
+    faults = {fault["fault"]: fault for fault in run["truth"]["faults"]}
+    for fault in faults.values():
+        assert _since_first_boot(fault) == timedelta(seconds=OWN_AT), fault["fault"]
+    # The latent ones have shown: they count against whoever was watching.
+    for fault_id in ("B4", "C1", "C2"):
+        outcome = faults[fault_id]["outcome"]
+        assert (outcome["symptom_shown"], outcome["result"]) == (True, "not resolved"), fault_id
+
+    seen = run["registry"]
+    # B4: the session has ended, the connector stays Finishing.
+    assert seen["A-001"].connectors[1].status == S.finishing
+    assert seen["A-001"].transaction_on(1) is None
+    # C1: a second start on the busy connector; the first transaction is still open.
+    assert [a.kind for a in seen["A-002"].anomalies] == ["start_on_busy_connector"]
+    assert int(faults["C1"]["cause"]["orphan_transaction"]) in seen["A-002"].active_transactions
+    # C2: the driver has left, the CSMS still has the transaction.
+    assert seen["A-003"].connectors[1].status == S.available
+    assert int(faults["C2"]["cause"]["lost_transaction"]) in seen["A-003"].active_transactions
+    # C5, N5, N4: their session runs.
+    for charger_id in ("A-004", "A-005", "B-001"):
+        assert seen[charger_id].transaction_on(1) is not None, charger_id
+
+
+async def test_a_latent_fault_scores_no_symptom_yet_until_it_shows(tmp_path: Path) -> None:
+    """Evaluated 10 s after `at`: B4's and C2's sessions still run (they end 20-60 s after
+    their start), so there is nothing to diagnose yet. C1's lost answer has already been
+    resent (0.5 s timeout here)."""
+    run = await _run(OWN_SESSION_FAULTS, tmp_path, drivers=True, seconds=JITTER + OWN_AT + 10)
+    results = {
+        fault["fault"]: (fault["outcome"]["symptom_shown"], fault["outcome"]["result"])
+        for fault in run["truth"]["faults"]
+    }
+    assert results == {
+        "B4": (False, "no symptom yet"),
+        "C1": (True, "not resolved"),
+        "C2": (False, "no symptom yet"),
+        "C5": (True, "not resolved"),
+        "N5": (True, "no action (correct)"),
+        "N4": (True, "no action (correct)"),
+    }
+
+
+def test_the_connector_of_a_connector_level_fault_gets_no_driver() -> None:
+    """One rule: no usage driver on the connector a fault is placed on. A driver could
+    delay an injection that waits for a free connector (B1, B2, B3, B7, N3, N4) or stand
+    in for the session a fault plays itself (B4, C1, C2, C5, N5)."""
+    time = ManualTime()
+    entries = [
+        FaultEntry(fault="B1", charger="A-001", connector=2, at=5),
+        FaultEntry(fault="C1", charger="A-002", connector=1, at=5, params=TAG),
+        FaultEntry(fault="A1", charger="A-003", at=5),  # charger-level: drivers stay
+    ]
+    engine = FaultEngine(entries, 7, now=time, sleep=time.sleep)
+    assert engine.reserved_connectors == {("A-001", 2), ("A-002", 1)}
+
+    members = build_fleet(
+        _fleet(drivers=True),
+        "ws://unused",
+        now=time,
+        sleep=time.sleep,
+        tags=TagPool(accepted=("TAG-OK",), refused=()),
+        reserved=engine.reserved_connectors,
+    )
+    drivers = {m.charger.id: [d.connector_id for d in m.drivers] for m in members}
+    assert drivers == {
+        "A-001": [1],
+        "A-002": [2],
+        "A-003": [1, 2],
+        "A-004": [1, 2],
+        "A-005": [1, 2],
+        "B-001": [1],
+    }
+
+
 # --- Reproducibility --------------------------------------------------------------------------
+
+
+async def test_faults_waiting_on_a_charger_are_woken_in_the_order_they_started() -> None:
+    """Two faults due at the same instant on one charger must always go in the same order
+    (each may start a session: the order is on the wire, and in the message ids). The
+    engine once kept its waiters in a set, which iterates by memory address."""
+    time = ManualTime()
+    engine = FaultEngine([], 0, now=time, sleep=time.sleep)
+    charger = cast(VirtualCharger, SimpleNamespace(id="CP_1"))  # until() only reads its id
+    ready = False
+    woken: list[int] = []
+
+    async def wait(number: int) -> None:
+        await engine.until(charger, lambda: ready)
+        woken.append(number)
+
+    waiters = [asyncio.create_task(wait(number)) for number in range(50)]
+    await asyncio.sleep(0)  # every waiter has started waiting
+    ready = True
+    engine.status_changed(charger, 1)
+    await asyncio.gather(*waiters)
+
+    assert woken == list(range(50))
 
 
 @FAULT_SETS
@@ -374,8 +522,8 @@ def _without_ids(lines: list[Any]) -> list[Any]:
         (FaultEntry(fault="N4", charger="B-001", connector=1, at=20, params=TAG), False),
         # Connection seam (a held or lost frame, an outage), with drivers everywhere.
         (FaultEntry(fault="A4", charger="B-001", at=20), True),
-        (FaultEntry(fault="C1", charger="B-001", connector=1, at=5), True),
-        (FaultEntry(fault="N5", charger="B-001", at=5), True),
+        (FaultEntry(fault="C1", charger="B-001", connector=1, at=5, params=TAG), True),
+        (FaultEntry(fault="N5", charger="B-001", connector=1, at=5, params=TAG), True),
     ],
     ids=lambda value: value.fault if isinstance(value, FaultEntry) else None,
 )
@@ -428,7 +576,7 @@ async def test_the_run_does_not_depend_on_when_the_harness_looks(
     """Same seed, the harness looking every 10 ms or at every loop iteration: same run. A
     state that only looks settled for an iteration or two (a session ending after a lost
     StopTransaction, C2) must never let virtual time move."""
-    c2 = [FaultEntry(fault="C2", charger="A-003", connector=1, at=5)]
+    c2 = [FaultEntry(fault="C2", charger="A-003", connector=1, at=5, params=TAG)]
     # A small fleet, the same for both runs: A-003 and its fault, with drivers and other
     # chargers around it. settled() walks every charger at every check, and the dense
     # run checks at every loop iteration (100,000+ times on Linux): its cost is per charger.
@@ -456,7 +604,7 @@ async def test_the_run_does_not_depend_on_when_the_harness_looks(
 async def test_a_run_out_of_budget_fails_with_a_diagnosis(tmp_path: Path) -> None:
     """The whole-run budget: a run that is too slow overall (every step under its own
     budget) ends on the state of the run and of every charger, not on a bare timeout."""
-    c2 = [FaultEntry(fault="C2", charger="A-003", connector=1, at=5)]
+    c2 = [FaultEntry(fault="C2", charger="A-003", connector=1, at=5, params=TAG)]
     with pytest.raises(AssertionError) as failure:
         await _run(c2, tmp_path, drivers=True, only=HARNESS_FLEET, run_within=0.05)
     message = str(failure.value)

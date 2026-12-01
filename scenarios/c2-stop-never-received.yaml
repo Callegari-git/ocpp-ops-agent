@@ -1,10 +1,12 @@
-# C2 (docs/faults/catalog.md): every attempt of the StopTransaction of the next session on
-# this connector is lost (each one times out and ends the connection), until the charger
-# gives up. The CSMS keeps the transaction active.
+# C2 (docs/faults/catalog.md): the fault starts its own session and stops it 20-60 s
+# (drawn) later; every attempt of its StopTransaction is lost (each one times out and ends
+# the connection), until the charger gives up, about 90 s later (3 attempts, 30 s each).
+# The CSMS keeps the transaction active from the first lost attempt.
 # Ground truth: which fault is on which charger. Never shown to the agent.
 name: c2-stop-never-received
 seed: 116
 fleet: ../fleet.yaml
 faults:
-  # `at`: seconds after the charger's first accepted boot (then: once a session runs).
-  - {fault: C2, charger: NWT-AC-007, connector: 2, at: 30}
+  # `at`: seconds after the charger's first accepted boot. `id_tag`: an Accepted tag of
+  # the authorization list (id_tags.yaml), for the fault's own session.
+  - {fault: C2, charger: NWT-AC-007, connector: 2, at: 30, params: {id_tag: TAG-0005}}

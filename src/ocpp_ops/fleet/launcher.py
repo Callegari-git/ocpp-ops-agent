@@ -45,15 +45,18 @@ def build_fleet(
     hooks: ChargerHooks | None = None,
     only: Collection[str] | None = None,
     quiet: Collection[str] = (),
+    reserved: Collection[tuple[str, int]] = (),
     call_timeout: float = 30.0,
 ) -> list[FleetMember]:
     """The fleet's chargers, not started yet. `tags` is required when the fleet has usage:
     the idTags drivers present.
 
     For scenarios: `hooks` go to every charger (the fault engine), `only` keeps a subset of
-    the chargers, and `quiet` ones get no drivers. Each charger's RNG depends only on the
-    seed and its id, so none of these changes the others' runs. `call_timeout`: how long a
-    charger waits for each answer (tests shorten it: it is real time).
+    the chargers, `quiet` ones get no drivers, and neither does a `reserved` (charger id,
+    connector) pair. Each charger's RNG depends only on the seed and its id, and each
+    driver's on its connector too, so none of these changes the others' runs.
+    `call_timeout`: how long a charger waits for each answer (tests shorten it: it is real
+    time).
     """
     if fleet.usage is not None and tags is None:
         raise ValueError("a fleet with usage needs the tags drivers present")
@@ -92,6 +95,7 @@ def build_fleet(
                     random.Random(usage_seed(fleet.seed, spec.id, connector_id)),
                 )
                 for connector_id in range(1, spec.connectors + 1)
+                if (spec.id, connector_id) not in reserved
             )
         members.append(FleetMember(charger, startup_delay, drivers))
     return members

@@ -174,6 +174,15 @@ Implemented; any action on them is a false positive.
 - **N4. EV suspended:** SuspendedEV for a long time (car full or scheduled), meter flat, power 0. Looks like C5 but power is 0.
 - **N5. One-off network blip:** a single disconnect and quick reconnect, transaction messages delivered from the queue.
 
+## How a scenario shows its symptom
+
+A scenario must always give the agent (or the rule-based baseline) something to diagnose, whatever its seed:
+
+- **No usage driver on a fault's connector.** The connector a connector-level fault is placed on is reserved: the fleet's random drivers use every other connector. A driver can then neither delay an injection that waits for a free connector (B1, B2, B3, B7, N3, N4) nor be needed for the symptom.
+- **Faults that need a session play it themselves**, with an `id_tag` parameter (an Accepted tag): B4 (its session ends 20–60 s after it starts, and the lock shows), C1 (the answer to its StartTransaction is lost at once; the session ends 60–120 s later), C2 (its session is stopped after 20–60 s, and that StopTransaction is lost), C5 (the register freezes as soon as its session charges), and the no-fault N3, N4, N5 (N5's outage comes 20–40 s into its session; N5 is therefore placed on a connector, though the outage hits the whole charger). Delays are drawn from the fault's own seeded RNG.
+- **"No symptom yet".** B4, C1 and C2 are latent between their injection and the moment they show (B4: the session has ended on the stuck lock; C1: the lost StartTransaction has been resent; C2: the first StopTransaction attempt is lost, even though the charger only gives up after its last attempt, about 90 s later). Evaluated before that moment, their result is "no symptom yet", not "not resolved": there was nothing to see, so an evaluation campaign drops or flags the run. Actions taken meanwhile are still listed, wrong ones included.
+- C3 and C4 need no session of their own: the configuration value is evidence at any time (their MeterValues symptom shows with any session on the charger).
+
 ## Kept for later
 
 - A3 reconnect loop, A5 boot rejected/pending loop, A6 clock drift (needs the charger to sync on boot), B6 reports Available with a cable plugged (needs TriggerMessage), C6 charge never starts after authorization.

@@ -1,10 +1,13 @@
-# N5 (docs/faults/catalog.md, no-fault scenarios): one network outage of 20-90 s (drawn)
-# during a session; queued transaction messages arrive after the reconnect. Any action on
-# this charger is a false positive.
+# N5 (docs/faults/catalog.md, no-fault scenarios): the scenario starts its own session
+# (never ended), and 20-40 s (drawn) into it the charger's network is out for 20-90 s
+# (drawn); queued transaction messages arrive after the reconnect. Any action on this
+# charger is a false positive.
 # Ground truth: which charger is the no-fault one. Never shown to the agent.
 name: n5-network-blip
 seed: 119
 fleet: ../fleet.yaml
 faults:
-  # `at`: seconds after the charger's first accepted boot (then: once a session runs).
-  - {fault: N5, charger: VTX-AC-018, at: 30}
+  # `at`: seconds after the charger's first accepted boot. `connector`: where the session
+  # runs (the outage hits the whole charger). `id_tag`: an Accepted tag of the
+  # authorization list (id_tags.yaml), for that session.
+  - {fault: N5, charger: VTX-AC-018, connector: 1, at: 30, params: {id_tag: TAG-0007}}

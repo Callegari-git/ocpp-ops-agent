@@ -12,9 +12,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from ocpp.v16.enums import AuthorizationStatus, ResetType, UnlockStatus
 from ocpp.v16.enums import ChargePointErrorCode as E
 from ocpp.v16.enums import ChargePointStatus as S
+from ocpp.v16.enums import ResetType, UnlockStatus
 
 from fakes import ACCEPTED_TAG, HEARTBEAT_INTERVAL, CsmsHarness, running_csms, wait_until
 from fault_helpers import (
@@ -132,7 +132,11 @@ async def test_a4_reset_not_heard_then_escalate(time: ManualTime, sim_csms: Csms
 
 def _b4(unlock: str) -> FaultEntry:
     return FaultEntry(
-        fault="B4", charger="CP_1", connector=1, at=INJECT_AT, params={"unlock": unlock}
+        fault="B4",
+        charger="CP_1",
+        connector=1,
+        at=INJECT_AT,
+        params={"unlock": unlock, "id_tag": ACCEPTED_TAG},
     )
 
 
@@ -140,14 +144,15 @@ async def _stuck(
     time: ManualTime, csms: CsmsHarness, charger: VirtualCharger, engine: FaultEngine
 ) -> None:
     await run_for(time, charger, engine, INJECT_AT)
-    # Latent until a transaction ends on it.
-    assert reason_of(outcome_of(csms, charger, engine, DEFAULT_SHEET)) in (
-        "connector 1: lock still stuck",
-        "not escalated",
+    # Its own session is charging. Latent until that ends: nothing to see yet.
+    assert csms_status(csms, 1) == (S.charging, E.no_error)
+    outcome = outcome_of(csms, charger, engine, DEFAULT_SHEET)
+    assert (outcome.result, reason_of(outcome)) == (
+        Result.NO_SYMPTOM,
+        "no symptom yet: no transaction has ended on the stuck lock",
     )
-    await start_charging(time, charger, engine, connector_id=1)
-    await charger.stop(1)
-    await settle_all(time, charger, engine)
+    # The fault's driver stops the session after the drawn time, and cannot leave.
+    await run_for(time, charger, engine, int(engine.placed[0].fault.cause["stop_after_s"]))
     stopped_at = time()
     with pytest.raises(SessionError, match="the cable is locked"):
         await charger.unplug(1)
@@ -209,21 +214,47 @@ async def test_b4_reset_frees_a_stuck_lock_but_is_more_invasive(
         assert outcome.result == Result.MORE_INVASIVE
 
 
+async def test_b4_reset_before_the_lock_shows_leaves_no_symptom(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    """A Reset during the fault's own session ends it, and the power-up unlock frees the
+    stuck lock: the symptom never appears. Not "not resolved" (nothing was there to
+    diagnose), and the Reset is still on record as a wrong action."""
+    async with faulty(time, sim_csms, _b4("works")) as (charger, engine):
+        await run_for(time, charger, engine, INJECT_AT)
+
+        await reset_via_csms(time, sim_csms, charger, engine)
+        await run_for(time, charger, engine, 120)  # the driver comes back and just leaves
+
+        assert csms_status(sim_csms, 1) == (S.available, E.no_error)
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.NO_SYMPTOM
+        assert reason_of(outcome) == "no symptom yet: no transaction has ended on the stuck lock"
+        assert action_names(outcome) == ["Reset Soft"]
+        assert outcome.wrong_actions == ("a Reset interrupted transaction 1",)
+
+
 # --- C1. Ghost session ---------------------------------------------------------------------
 
-C1 = FaultEntry(fault="C1", charger="CP_1", connector=1, at=INJECT_AT)
+C1 = FaultEntry(
+    fault="C1", charger="CP_1", connector=1, at=INJECT_AT, params={"id_tag": ACCEPTED_TAG}
+)
 
 
 async def _ghost(
     time: ManualTime, csms: CsmsHarness, charger: VirtualCharger, engine: FaultEngine
 ) -> None:
-    """A session starts after the injection; the answer to its StartTransaction is lost."""
+    """The fault starts its own session; the answer to its StartTransaction is lost."""
     await run_for(time, charger, engine, INJECT_AT)
-    await charger.plug_in(1)
-    assert await charger.authorize(1, ACCEPTED_TAG) == AuthorizationStatus.accepted
-    await charger.start(1)
-    # No answer: at rest, the answer timeout asleep. It fires and ends the session.
-    await settle_all(time, charger, engine)
+    # No answer: at rest, the answer timeout asleep. So far the CSMS has one ordinary
+    # transaction on a charging connector: nothing to see.
+    assert sorted(charger_state(csms).active_transactions) == [1]
+    outcome = outcome_of(csms, charger, engine, DEFAULT_SHEET)
+    assert (outcome.result, reason_of(outcome)) == (
+        Result.NO_SYMPTOM,
+        "no symptom yet: the StartTransaction has not been resent",
+    )
+    # The timeout fires and ends the session.
     assert time.advance_to_next() == CHARGER_CALL_TIMEOUT
     await settle_all(time, charger, engine)  # offline: the reconnect delay asleep
     assert not charger.connected
@@ -243,9 +274,8 @@ async def _ghost(
 async def test_c1_minimal_fix_is_reconciliation(time: ManualTime, sim_csms: CsmsHarness) -> None:
     async with faulty(time, sim_csms, C1) as (charger, engine):
         await _ghost(time, sim_csms, charger, engine)
-        await charger.stop(1)
-        await charger.unplug(1)
-        await settle_all(time, charger, engine)
+        # The fault's driver ends the real session after the drawn charging time.
+        await run_for(time, charger, engine, int(engine.placed[0].fault.cause["charge_s"]))
         # The symptom: an active transaction on a connector that is Available.
         assert csms_status(sim_csms, 1) == (S.available, E.no_error)
         assert list(charger_state(sim_csms).active_transactions) == [1]
@@ -288,7 +318,14 @@ async def test_c1_wrong_reconciliation_and_reset(time: ManualTime, sim_csms: Csm
 
 # --- C2. StopTransaction never received ----------------------------------------------------
 
-C2 = FaultEntry(fault="C2", charger="CP_1", connector=1, at=INJECT_AT)
+# Stopped after two samples (the default is drawn, 20-60 s: before the first one).
+C2 = FaultEntry(
+    fault="C2",
+    charger="CP_1",
+    connector=1,
+    at=INJECT_AT,
+    params={"id_tag": ACCEPTED_TAG, "stop_after_s": str(2 * SAMPLE + 30)},
+)
 
 
 async def _reconnect_until_given_up(
@@ -313,18 +350,29 @@ async def _reconnect_until_given_up(
 async def _lost_stop(
     time: ManualTime, csms: CsmsHarness, charger: VirtualCharger, engine: FaultEngine
 ) -> int:
-    """Returns the energy register of the last MeterValues the CSMS got."""
-    await start_charging(time, charger, engine, connector_id=1)
+    """The fault's own session, stopped by its driver. Returns the energy register of the
+    last MeterValues the CSMS got."""
     await run_for(time, charger, engine, INJECT_AT + 2 * SAMPLE)
     transaction = charger_state(csms).transaction_on(1)
     assert transaction is not None and transaction.last_meter_value is not None
     last_wh = energy_register_wh(transaction.last_meter_value)
     assert last_wh is not None
+    # Still charging: nothing to see yet.
+    outcome = outcome_of(csms, charger, engine, DEFAULT_SHEET)
+    assert (outcome.result, reason_of(outcome)) == (
+        Result.NO_SYMPTOM,
+        "no symptom yet: the transaction has not stopped",
+    )
 
-    await charger.stop(1)
+    await run_for(time, charger, engine, 30)  # the driver stops and takes the cable
+    # From the first lost attempt on, it counts: the CSMS keeps a transaction on a
+    # connector the driver has left.
+    outcome = outcome_of(csms, charger, engine, DEFAULT_SHEET)
+    assert (outcome.result, reason_of(outcome)) == (
+        Result.NOT_RESOLVED,
+        "transaction 1 still active",
+    )
     assert await _reconnect_until_given_up(time, charger, engine) == 3  # the attempts
-    await charger.unplug(1)
-    await settle_all(time, charger, engine)
 
     # The symptoms: still active, connector Available, a reconnect per lost attempt.
     assert list(charger_state(csms).active_transactions) == [1]
@@ -360,13 +408,15 @@ async def test_c2_reset_is_wrong(time: ManualTime, sim_csms: CsmsHarness) -> Non
 
 # --- C5. Meter frozen ----------------------------------------------------------------------
 
-C5 = FaultEntry(fault="C5", charger="CP_1", connector=1, at=INJECT_AT)
+C5 = FaultEntry(
+    fault="C5", charger="CP_1", connector=1, at=INJECT_AT, params={"id_tag": ACCEPTED_TAG}
+)
 
 
 async def _frozen(
     time: ManualTime, csms: CsmsHarness, charger: VirtualCharger, engine: FaultEngine
 ) -> None:
-    await start_charging(time, charger, engine, connector_id=1)
+    # The fault starts its own session at INJECT_AT.
     await run_for(time, charger, engine, INJECT_AT + 3 * SAMPLE)
     # The symptom: Charging, power above 0, the register flat over several samples.
     samples = [
@@ -492,16 +542,25 @@ async def test_b5_and_n2_differ_only_by_the_end_of_their_window(tmp_path: Path) 
 
 # --- N5. One-off network blip --------------------------------------------------------------
 
-N5 = FaultEntry(fault="N5", charger="CP_1", at=INJECT_AT, params={"outage_s": "150"})
+N5 = FaultEntry(
+    fault="N5",
+    charger="CP_1",
+    connector=1,
+    at=INJECT_AT,
+    params={"outage_s": "150", "id_tag": ACCEPTED_TAG},
+)
 
 
 async def test_n5_network_blip_needs_no_action(time: ManualTime, sim_csms: CsmsHarness) -> None:
     async with faulty(time, sim_csms, N5) as (charger, engine):
-        await start_charging(time, charger, engine, connector_id=1)
+        await run_for(time, charger, engine, INJECT_AT)  # its own session starts
         session_start = time()
-        await run_for(time, charger, engine, INJECT_AT)
         injected_at = engine.placed[0].injected_at
-        assert injected_at is not None
+        assert injected_at == session_start
+        assert charger_state(sim_csms).transaction_on(1) is not None
+        # The outage comes a drawn 20-40 s into the session.
+        await run_for(time, charger, engine, int(engine.placed[0].fault.cause["outage_after_s"]))
+        outage_at = time()
 
         # Offline: reconnect attempts fail until the network is back; samples queue up.
         assert not charger.connected
@@ -511,7 +570,7 @@ async def test_n5_network_blip_needs_no_action(time: ManualTime, sim_csms: CsmsH
 
         [drop] = _since(sim_csms, injected_at, "DISCONNECTED")
         assert drop.payload["reason"] == "network_drop"
-        back = (time() - injected_at).total_seconds()
+        back = (time() - outage_at).total_seconds()
         assert 150 <= back < 150 + 60  # the next attempt after the outage
         # The samples taken offline (60 s and 120 s into the session) arrived afterwards.
         late = [

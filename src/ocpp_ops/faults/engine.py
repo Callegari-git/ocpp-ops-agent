@@ -78,8 +78,10 @@ class FaultEngine:
         # When each charger's first BootNotification was accepted: `at` counts from there.
         self.first_boot: dict[str, datetime] = {}
         # Events of faults waiting for a charger to be ready, set at each status change and
-        # at each boot.
-        self._waiting: dict[str, set[asyncio.Event]] = defaultdict(set)
+        # at each boot. A list, woken in the order they started waiting: a set of Events
+        # iterates in the order of their memory addresses, so two faults due at the same
+        # instant on one charger would go in another order from one run to the next.
+        self._waiting: dict[str, list[asyncio.Event]] = defaultdict(list)
         # For virtual-time runs: an engine is settled when no fault is sleeping (until its
         # time, or between two steps) and none is in the middle of an injection.
         self.timers = 0
@@ -95,6 +97,18 @@ class FaultEngine:
     def quiet_chargers(self) -> frozenset[str]:
         """Chargers that must get no drivers (no-fault "quiet charger")."""
         return frozenset(p.entry.charger for p in self.placed if p.fault.quiet)
+
+    @property
+    def reserved_connectors(self) -> frozenset[tuple[str, int]]:
+        """(charger, connector) pairs that must get no usage driver: the connector of every
+        connector-level fault. One rule: a random driver can then neither delay an
+        injection (a fault that waits for its connector to be free) nor stand in for the
+        session a fault plays itself."""
+        return frozenset(
+            (p.entry.charger, p.entry.connector)
+            for p in self.placed
+            if p.entry.connector is not None
+        )
 
     # --- ChargerHooks ---
 
@@ -149,13 +163,13 @@ class FaultEngine:
 
     async def until(self, charger: VirtualCharger, ready: Callable[[], bool]) -> None:
         event = asyncio.Event()
-        self._waiting[charger.id].add(event)
+        self._waiting[charger.id].append(event)
         try:
             while not ready():
                 event.clear()
                 await event.wait()
         finally:
-            self._waiting[charger.id].discard(event)
+            self._waiting[charger.id].remove(event)
 
     # --- Running ---
 

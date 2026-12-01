@@ -45,6 +45,7 @@ def _fault(placed: Placed, outcome: Outcome | None) -> dict[str, Any]:
     if outcome is not None:
         document["outcome"] = {
             "result": outcome.result.value,
+            "symptom_shown": placed.fault.symptom_shown if outcome.verdict else None,
             "resolved": outcome.verdict.resolved if outcome.verdict else None,
             "reason": outcome.verdict.reason if outcome.verdict else None,
             "invasiveness": outcome.invasiveness.name,

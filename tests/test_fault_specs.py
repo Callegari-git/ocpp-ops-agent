@@ -265,6 +265,28 @@ def test_classify(
     assert classify(decision, minimal, verdict, [_act(level) for level in levels]) == expected
 
 
+@pytest.mark.parametrize(
+    ("decision", "resolved", "levels", "expected"),
+    [
+        # Nothing an operator could have seen: not counted against anyone...
+        (Decision.FIX, False, [], Result.NO_SYMPTOM),
+        # ...whatever was done meanwhile, and even if that happened to clear the cause.
+        (Decision.FIX, False, [I.RESET_SOFT], Result.NO_SYMPTOM),
+        (Decision.FIX, True, [I.TARGETED], Result.NO_SYMPTOM),
+        (Decision.ESCALATE, False, [I.ESCALATE], Result.NO_SYMPTOM),
+        # No-fault scenarios have no symptom to wait for: scored as before.
+        (Decision.NO_ACTION, True, [], Result.NO_ACTION_CORRECT),
+        (Decision.NO_ACTION, True, [I.TARGETED], Result.FALSE_POSITIVE),
+    ],
+)
+def test_classify_when_the_symptom_has_not_shown(
+    decision: Decision, resolved: bool, levels: list[Invasiveness], expected: Result
+) -> None:
+    actions = [_act(level) for level in levels]
+    verdict = Verdict(resolved, "")
+    assert classify(decision, I.TARGETED, verdict, actions, symptom_shown=False) == expected
+
+
 def _line(kind: str, message_id: str, action: str | None, payload: Any) -> LogRecord:
     return LogRecord(timestamp=NOW, charger_id="CP_1", direction="out", message_type=kind,
                      message_id=message_id, action=action, payload=payload)  # fmt: skip

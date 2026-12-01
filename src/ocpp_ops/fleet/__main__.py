@@ -136,6 +136,7 @@ async def run_embedded(
                 hooks=engine,
                 only={spec.id for spec in specs},
                 quiet=engine.quiet_chargers if engine is not None else (),
+                reserved=engine.reserved_connectors if engine is not None else (),
             )
             chargers = {member.charger.id: member.charger for member in members}
             try:

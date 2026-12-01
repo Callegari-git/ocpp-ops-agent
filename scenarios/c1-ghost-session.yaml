@@ -1,9 +1,11 @@
-# C1 (docs/faults/catalog.md): the answer to the next StartTransaction on this connector is
-# lost; the charger times out, reconnects and resends it, and the CSMS keeps an orphan.
+# C1 (docs/faults/catalog.md): the fault starts its own session, and the answer to its
+# StartTransaction is lost; the charger times out (30 s), reconnects and resends it, and
+# the CSMS keeps an orphan. The session ends 60-120 s (drawn) after its start.
 # Ground truth: which fault is on which charger. Never shown to the agent.
 name: c1-ghost-session
 seed: 115
 fleet: ../fleet.yaml
 faults:
-  # `at`: seconds after the charger's first accepted boot (then: the next session).
-  - {fault: C1, charger: VTX-AC-011, connector: 1, at: 30}
+  # `at`: seconds after the charger's first accepted boot. `id_tag`: an Accepted tag of
+  # the authorization list (id_tags.yaml), for the fault's own session.
+  - {fault: C1, charger: VTX-AC-011, connector: 1, at: 30, params: {id_tag: TAG-0004}}
