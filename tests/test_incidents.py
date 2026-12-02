@@ -190,9 +190,32 @@ def test_reopening_keeps_the_id_and_the_history(log: IncidentLog) -> None:
     assert len(log.incidents()) == 1
 
 
+def test_an_episode_is_added_to_an_incident_a_human_has(log: IncidentLog) -> None:
+    incident = _open(log)
+    with pytest.raises(IncidentStateError, match="somebody is working it"):
+        log.note_episode(incident.id, "again", {})
+    log.escalate(incident.id, AGENT, "intermittent connector failure", "2 episodes")
+    log.close(incident.id, AGENT, Closure.ESCALATED, "technician needed")
+
+    log.note_episode(incident.id, "connector 2 Faulted (GroundFailure)", {"status": "Faulted"})
+    assert (incident.status, incident.outcome) == (Status.CLOSED, Closure.ESCALATED)  # unchanged
+    assert incident.events[-1].event == Event.SYMPTOM_SEEN
+    assert incident.events[-1].actor == "detector"
+    assert incident.events[-1].details == {
+        "detail": "connector 2 Faulted (GroundFailure)",
+        "evidence": {"status": "Faulted"},
+    }
+
+
 def test_record_is_for_the_work_events_only(log: IncidentLog) -> None:
     incident = _open(log)
-    for event in (Event.OPENED, Event.ESCALATED, Event.CLOSED, Event.REOPENED):
+    for event in (
+        Event.OPENED,
+        Event.ESCALATED,
+        Event.CLOSED,
+        Event.REOPENED,
+        Event.SYMPTOM_SEEN,
+    ):
         with pytest.raises(IncidentStateError, match="has its own method"):
             log.record(incident.id, event, AGENT)
 
@@ -249,9 +272,13 @@ def test_a_human_has_it_nothing_while_the_symptom_lasts(
     closed_at = clock()
 
     assert on_symptom(incident, closed_at + 3 * HOUR, cleared_since=False) == Step.SUPPRESS
-    # Gone, then back: a recurrence (e.g. a connector that flaps).
-    assert on_symptom(incident, closed_at + timedelta(minutes=9), cleared_since=True) == Step.REOPEN
-    assert on_symptom(incident, closed_at + 2 * HOUR, cleared_since=True) == Step.OPEN
+    # Gone, then back (e.g. a connector that flaps): for an hour, one more line of evidence
+    # on the incident, and nobody is woken up. After that hour, it reopens it.
+    assert on_symptom(incident, closed_at + timedelta(minutes=9), cleared_since=True) == Step.NOTE
+    assert on_symptom(incident, closed_at + HOUR, cleared_since=True) == Step.NOTE
+    later = closed_at + HOUR + timedelta(seconds=1)
+    assert on_symptom(incident, later, cleared_since=True) == Step.REOPEN
+    assert on_symptom(incident, closed_at + 30 * HOUR, cleared_since=True) == Step.REOPEN
 
 
 def test_no_action_needed_waits_for_its_follow_up(log: IncidentLog, clock: FakeClock) -> None:

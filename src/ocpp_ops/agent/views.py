@@ -455,6 +455,8 @@ def _step(event: Event, details: Mapping[str, Any]) -> str | None:
         )
     if event == Event.REOPENED:
         return f"reopened: {details['reason']}"
+    if event == Event.SYMPTOM_SEEN:
+        return f"seen again: {details['detail']}"
     return None
 
 
