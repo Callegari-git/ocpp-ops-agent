@@ -1,0 +1,114 @@
+"""Claude as the agent's model, through the official Anthropic SDK (2.x).
+
+One request per turn (Messages API, no streaming: replies are short). Choices, each checked
+against the docs on 2026-12-01:
+- The API key comes from OCPP_OPS_ANTHROPIC_KEY and is passed to the client explicitly.
+  ANTHROPIC_API_KEY is never read here: on a developer's machine that variable switches
+  other tools to API billing.
+- No `thinking` field: both models think by default (adaptive). No `tool_choice` either:
+  forcing a tool is rejected by Claude Sonnet 5.5, and the prompt asks for tools anyway.
+- `output_config.effort` is set explicitly, the same for both models (their defaults
+  differ: medium on Haiku 5.5, high on Sonnet 5.5), so a comparison is like for like.
+- Prompt caching: one breakpoint at the end of the system prompt (tools and system are the
+  same for every request of a run), plus the top-level automatic one for the conversation
+  as it grows. Nothing in the prefix changes between requests.
+- No fallback model: a refusal is reported as one, and the loop hands the incident over.
+"""
+
+import os
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+import anthropic
+
+from ocpp_ops.agent.model import ModelError, ModelTurn, Stop, ToolCall, ToolSpec, Usage
+from ocpp_ops.agent.prices import PRICES, cost_usd
+
+KEY_VARIABLE = "OCPP_OPS_ANTHROPIC_KEY"
+MODELS = tuple(PRICES)
+EFFORT = "medium"
+# Replies are a few sentences and a few tool calls; reasoning counts in it too.
+MAX_TOKENS = 8000
+_STOPS = {"tool_use": Stop.TOOL_USE, "end_turn": Stop.END_TURN, "refusal": Stop.REFUSAL}
+
+
+class MissingKeyError(Exception):
+    """No API key where this project looks for one."""
+
+
+def key_from_environment(environ: Mapping[str, str] | None = None) -> str:
+    """The key in OCPP_OPS_ANTHROPIC_KEY. Nothing else is looked at."""
+    key = (os.environ if environ is None else environ).get(KEY_VARIABLE, "").strip()
+    if not key:
+        raise MissingKeyError(
+            f"a real model needs an Anthropic API key in the environment variable "
+            f"{KEY_VARIABLE} (ANTHROPIC_API_KEY is not read, on purpose)"
+        )
+    return key
+
+
+class AnthropicModel:
+    def __init__(
+        self,
+        model: str,
+        api_key: str,
+        effort: str = EFFORT,
+        max_tokens: int = MAX_TOKENS,
+        client: Any = None,
+    ) -> None:
+        """`client`: an AsyncAnthropic, or a stand-in for tests; built from `api_key` if
+        not given."""
+        if model not in PRICES:
+            raise ValueError(f"no model {model!r} here: one of {', '.join(MODELS)}")
+        self.name = model
+        self.effort = effort
+        self._max_tokens = max_tokens
+        self._client = client or anthropic.AsyncAnthropic(api_key=api_key)
+
+    async def turn(
+        self, system: str, tools: Sequence[ToolSpec], messages: Sequence[Mapping[str, Any]]
+    ) -> ModelTurn:
+        cached = {"type": "ephemeral"}
+        try:
+            response = await self._client.messages.create(
+                model=self.name,
+                max_tokens=self._max_tokens,
+                system=[{"type": "text", "text": system, "cache_control": cached}],
+                tools=[
+                    {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "input_schema": dict(tool.input_schema),
+                    }
+                    for tool in tools
+                ],
+                messages=list(messages),
+                cache_control=cached,
+                output_config={"effort": self.effort},
+            )
+        except anthropic.APIError as error:
+            # The SDK has already retried what can be retried (rate limits, 5xx, network).
+            raise ModelError(f"{type(error).__name__}: {error}") from error
+        return _turn(response)
+
+    def cost_usd(self, usage: Usage) -> float:
+        return cost_usd(self.name, usage)
+
+
+def _turn(response: Any) -> ModelTurn:
+    blocks = list(response.content)
+    text = "".join(block.text for block in blocks if block.type == "text")
+    calls = [
+        ToolCall(block.id, block.name, dict(block.input))
+        for block in blocks
+        if block.type == "tool_use"
+    ]
+    used = response.usage
+    usage = Usage(
+        input_tokens=used.input_tokens,
+        cache_write_tokens=used.cache_creation_input_tokens or 0,
+        cache_read_tokens=used.cache_read_input_tokens or 0,
+        output_tokens=used.output_tokens,
+    )
+    # The blocks themselves go back in the conversation, unchanged (reasoning included).
+    return ModelTurn(blocks, text, calls, _STOPS.get(response.stop_reason or "", Stop.OTHER), usage)

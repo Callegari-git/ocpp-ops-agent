@@ -4,6 +4,7 @@ The only file the engine writes. It goes to its own directory (ground_truth/, gi
 apart from logs/: like scenario files, it is never shown to the agent.
 """
 
+import dataclasses
 import json
 from collections.abc import Sequence
 from datetime import datetime
@@ -55,6 +56,8 @@ def _fault(placed: Placed, outcome: Outcome | None) -> dict[str, Any]:
             ],
             "wrong_actions": list(outcome.wrong_actions),
         }
+        if outcome.incidents is not None:
+            document["outcome"]["incidents"] = dataclasses.asdict(outcome.incidents)
     return document
 
 
