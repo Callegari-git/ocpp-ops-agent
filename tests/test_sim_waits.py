@@ -8,12 +8,14 @@ that no CALL is in flight unless the caller says an answer timer is expected.
 
 import re
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
 
 from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger
+from ocpp_ops.csms.central_system import CentralSystem
 from sim import asleep
 
 TESTS = Path(__file__).parent
@@ -60,6 +62,18 @@ def test_asleep_counts_an_answer_timer_only_when_told_to() -> None:
     assert asleep(time, 1, _charger(pending_call="id-1"), answer_timer_expected=True)
     assert asleep(time, 1, answer_timer_expected=True)  # e.g. a CSMS command's own timer
     assert not asleep(time, 2, answer_timer_expected=True)  # the count still has to match
+
+
+def test_asleep_with_a_csms_sees_its_commands_in_flight() -> None:
+    """A command the CSMS has sent and not got an answer to has its answer timer asleep
+    too: with the CSMS given, that is not "at rest" (the agent's tools send commands)."""
+    time = _Sleepers(1)
+    busy = cast(CentralSystem, SimpleNamespace(commands_in_flight=1))
+    idle = cast(CentralSystem, SimpleNamespace(commands_in_flight=0))
+    assert not asleep(time, 1, _charger(), central_system=busy)
+    assert asleep(time, 1, _charger(), central_system=idle)
+    assert asleep(time, 1, central_system=idle)  # a CSMS alone is somebody to check
+    assert asleep(time, 1, central_system=busy, answer_timer_expected=True)
 
 
 def test_asleep_refuses_to_check_nobody() -> None:

@@ -162,13 +162,18 @@ def decide(action: Action, facts: Facts) -> Decision:
     return rules[action.kind](action, facts)
 
 
+def incident_not_open() -> Blocked:
+    """What anything attempted under a closed or handed-over incident is answered."""
+    return Blocked(
+        "incident_not_open",
+        "This incident is closed or handed over: nothing more can be done under it.",
+    )
+
+
 def _scope(action: Action, facts: Facts) -> Blocked | None:
     """An action belongs to an open incident, and to that incident's charger."""
     if not facts.incident_open:
-        return Blocked(
-            "incident_not_open",
-            "This incident is closed or handed over: nothing more can be done under it.",
-        )
+        return incident_not_open()
     if action.charger_id != facts.incident_charger_id:
         return Blocked(
             "other_charger",
