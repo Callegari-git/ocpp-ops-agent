@@ -76,6 +76,7 @@ class ModelTurn:
     tool_calls: Sequence[ToolCall]
     stop: Stop
     usage: Usage
+    stop_reason: str = ""  # the provider's own word for it (e.g. "max_tokens"), if any
 
 
 class ModelError(Exception):

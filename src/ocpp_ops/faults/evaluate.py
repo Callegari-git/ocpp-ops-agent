@@ -81,7 +81,8 @@ class IncidentReport:
     turns: int
     tokens: int
     cost_usd: float
-    seconds: float
+    seconds: float  # of work, on the run's clock, approval waits excluded
+    queue_wait_s: float  # between an incident's opening and the moment it was picked up
 
 
 @dataclass(frozen=True)
@@ -232,6 +233,7 @@ def incident_report(incidents: Sequence[Incident]) -> IncidentReport:
         tokens=sum(usage.get("total_tokens", 0) for usage in spent),
         cost_usd=round(sum(usage.get("cost_usd", 0.0) for usage in spent), 6),
         seconds=round(sum(usage.get("seconds", 0.0) for usage in spent), 1),
+        queue_wait_s=round(sum(usage.get("queue_wait_s", 0.0) for usage in spent), 1),
     )
 
 

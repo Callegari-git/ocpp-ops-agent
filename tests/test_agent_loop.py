@@ -7,11 +7,14 @@ No real model anywhere: the script replays tool calls through the real MCP serve
 
 import ast
 import asyncio
+import json
 from collections.abc import AsyncIterator
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
+from anthropic.types import Message
 
 from agent_helpers import RUNBOOKS, Desk, make_agent, make_desk, work_incident
 from fake_model import ScriptedModel, Step, error
@@ -19,11 +22,13 @@ from fakes import CsmsHarness, wait_until
 from fault_helpers import DEFAULT_SHEET, INJECT_AT, faulty, outcome_of
 from ground_truth_guard import ground_truth_in
 from manual_time import ManualTime
+from ocpp_ops.agent.anthropic_model import AnthropicModel
 from ocpp_ops.agent.incidents import Closure, Event, Incident, IncidentLog, Status, Symptom
 from ocpp_ops.agent.loop import REMINDER, Limits, State, hand_over
 from ocpp_ops.agent.model import Stop
 from ocpp_ops.agent.prompt import system_prompt
 from ocpp_ops.agent.thresholds import Thresholds
+from ocpp_ops.agent.transcript import Transcript
 from ocpp_ops.faults.evaluate import Result
 from ocpp_ops.faults.scenario import FaultEntry
 from session_helpers import boot, start_session
@@ -285,6 +290,7 @@ async def test_a_closed_incident_ends_the_work_and_carries_its_cost(desk: Desk) 
         "total_tokens": closed["usage"]["input_tokens"] + 100,
         "cost_usd": round((closed["usage"]["input_tokens"] + 100) / 1_000_000, 6),
         "seconds": 0.0,
+        "queue_wait_s": 0.0,
     }
     assert incident.events[-1].actor == "agent:test"
 
@@ -323,6 +329,146 @@ async def test_run_takes_incidents_from_the_queue_one_at_a_time(desk: Desk) -> N
     running_loop.cancel()
     await asyncio.gather(running_loop, return_exceptions=True)
     assert agent.state == State.IDLE
+
+
+# --- The transcript, and the queue wait ---------------------------------------------------------
+
+
+async def test_the_transcript_has_one_line_per_request_with_only_what_is_new(
+    desk: Desk, tmp_path: Path
+) -> None:
+    incident = desk.incident(Symptom.STUCK, 1)
+    model = ScriptedModel(
+        [("get_charger", ON), ("list_runbooks", {})],
+        "It looks fine.",
+        _close("no action needed", "cable left"),
+    )
+    with Transcript(tmp_path / "transcript.jsonl") as transcript:
+        agent = make_agent(desk, model, transcript=transcript)
+        await desk.let_pass(agent.work(incident), parked=lambda: agent.state == State.TOOL)
+    run, first, second, third = [
+        json.loads(line) for line in transcript.path.read_text().splitlines()
+    ]
+
+    # Once: the model, the prompt and the tools.
+    assert (run["kind"], run["model"], run["effort"]) == ("run", "scripted", None)
+    assert run["system"] == model.requests[0]["system"] and len(run["tools"]) == 20
+    # Then one line per request, with what was sent since the previous one.
+    assert [
+        (line["kind"], line["incident_id"], line["turn"]) for line in (first, second, third)
+    ] == [
+        ("request", incident.id, 1),
+        ("request", incident.id, 2),
+        ("request", incident.id, 3),
+    ]
+    assert first["sent"] == [{"role": "user", "content": hand_over(incident, desk.time())}]
+    [results] = second["sent"]  # the two tool results, not the hand-over again
+    assert [block["type"] for block in results["content"]] == ["tool_result", "tool_result"]
+    [reminder] = third["sent"]
+    assert reminder["content"].startswith(REMINDER)
+    # The reply: its text, its blocks as returned, its tool calls; why it stopped; the cost.
+    assert [call["name"] for call in first["reply"]["tool_calls"]] == [
+        "get_charger",
+        "list_runbooks",
+    ]
+    assert first["reply"]["blocks"] == model.requests[1]["messages"][1]["content"]
+    assert (first["stop_reason"], second["stop_reason"]) == ("tool_use", "end_turn")
+    assert second["reply"]["text"] == "It looks fine."
+    assert set(first["usage"]) == {
+        "input_tokens",
+        "cache_write_tokens",
+        "cache_read_tokens",
+        "output_tokens",
+    }
+    total = sum(
+        line["usage"]["input_tokens"] + line["usage"]["output_tokens"]
+        for line in (first, second, third)
+    )
+    assert incident.events[-1].details["usage"]["total_tokens"] == total
+    assert first["cost_usd"] == round((first["usage"]["input_tokens"] + 50) / 1e6, 6)
+
+
+async def test_a_failed_request_is_in_the_transcript_too(desk: Desk, tmp_path: Path) -> None:
+    incident = desk.incident(Symptom.STUCK, 1)
+    with Transcript(tmp_path / "transcript.jsonl") as transcript:
+        agent = make_agent(desk, ScriptedModel(error("overloaded")), transcript=transcript)
+        await desk.let_pass(agent.work(incident), parked=lambda: agent.state == State.TOOL)
+    _, failed = [json.loads(line) for line in transcript.path.read_text().splitlines()]
+    assert (failed["turn"], failed["error"]) == (1, "overloaded") and "reply" not in failed
+
+
+async def test_the_transcript_of_a_claude_reply_keeps_its_blocks_and_never_the_key(
+    desk: Desk, tmp_path: Path
+) -> None:
+    """With the real client class (and a stand-in for the network): the reasoning block is
+    written as returned, the model and its effort are named, the API key is nowhere."""
+    incident = desk.incident(Symptom.STUCK, 1)
+    reply = Message.model_validate(
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-haiku-5-5",
+            "content": [
+                {"type": "thinking", "thinking": "Nothing is wrong here.", "signature": "sig-abc"},
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "close_incident",
+                    "input": {
+                        "incident_id": incident.id,
+                        "outcome": "no action needed",
+                        "summary": "cable left on the vehicle",
+                    },
+                },
+            ],
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 900, "output_tokens": 60, "cache_read_input_tokens": 5000},
+        }
+    )
+
+    class Network:
+        def __init__(self) -> None:
+            self.messages = self
+
+        async def create(self, **request: Any) -> Message:
+            return reply
+
+    model = AnthropicModel("claude-haiku-5-5", "sk-very-secret-key", client=Network())
+    with Transcript(tmp_path / "transcript.jsonl") as transcript:
+        agent = make_agent(desk, model, transcript=transcript)
+        await desk.let_pass(agent.work(incident), parked=lambda: agent.state == State.TOOL)
+    text = transcript.path.read_text()
+    run, request = [json.loads(line) for line in text.splitlines()]
+
+    assert (run["model"], run["effort"]) == ("claude-haiku-5-5", "medium")
+    assert request["stop_reason"] == "tool_use"  # the provider's own word
+    assert request["reply"]["blocks"][0] == {
+        "type": "thinking",
+        "thinking": "Nothing is wrong here.",
+        "signature": "sig-abc",
+    }
+    assert request["usage"] == {
+        "input_tokens": 900,
+        "cache_write_tokens": 0,
+        "cache_read_tokens": 5000,
+        "output_tokens": 60,
+    }
+    assert request["cost_usd"] == round((900 * 0.10 + 5000 * 0.01 + 60 * 0.50) / 1e6, 6)
+    assert "sk-very-secret-key" not in text and "api_key" not in text
+    assert incident.status == Status.CLOSED
+
+
+async def test_the_wait_in_the_queue_is_its_own_metric(desk: Desk) -> None:
+    """Opened 40 s before the agent picks it up: on its closure as queue_wait_s, and not
+    in the incident's own 10 minutes."""
+    incident = desk.incident(Symptom.STUCK, 1)
+    desk.time.current += timedelta(seconds=40)
+    model = ScriptedModel(_close("no action needed", "cable left"))
+    await _run(desk, model, incident)
+    usage = _last(incident)["usage"]
+    assert (usage["queue_wait_s"], usage["seconds"]) == (40.0, 0.0)
 
 
 # --- Limits -------------------------------------------------------------------------------
@@ -463,6 +609,10 @@ def test_the_system_prompt_names_nothing_of_the_catalog() -> None:
     # It does carry the general rules, the runbook index and the values in force.
     assert "| Reset Soft / Reset Hard |" in prompt and "RB-07 Unknown symptom" in prompt
     assert "| Finishing too long | more than 120 s after the transaction ended |" in prompt
+    assert (
+        "| Unavailable too long | more than 120 s; with a maintenance window, more than 30 s "
+        "after its end |"
+    ) in prompt
     assert "at most 15 turns" in prompt and "200,000 tokens" in prompt and "10 minutes" in prompt
 
 
