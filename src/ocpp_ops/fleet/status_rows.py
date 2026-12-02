@@ -196,6 +196,8 @@ class Severity(IntEnum):
 class Reason:
     severity: Severity
     text: str
+    # The connector the reason is about (a Faulted one); None: the charger as a whole.
+    connector_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -232,7 +234,7 @@ def _reasons(row: ChargerRow, now: datetime) -> list[Reason]:
         # Same: statuses from before this connection may be stale.
         return [Reason(Severity.NOT_BOOTED, "connected, not booted")]
     reasons = [
-        Reason(Severity.FAULTED, _faulted_text(connector_id, connector))
+        Reason(Severity.FAULTED, _faulted_text(connector_id, connector), connector_id)
         for connector_id, connector in row.connectors.items()
         if connector.status == ChargePointStatus.faulted
     ]
