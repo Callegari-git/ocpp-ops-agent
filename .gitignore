@@ -29,3 +29,6 @@ logs/
 
 # Fault scenario results: ground truth, kept apart from logs/
 ground_truth/
+
+# End-to-end runs with a real model (make e2e): logs, transcripts, result files
+e2e/
