@@ -9,7 +9,13 @@ from typing import Any
 
 import pytest
 
-from ocpp_ops.faults.catalog import FAULTS, StatusFlapping, Verdict, WrongHeartbeatInterval
+from ocpp_ops.faults.catalog import (
+    FAULTS,
+    LeftUnavailable,
+    StatusFlapping,
+    Verdict,
+    WrongHeartbeatInterval,
+)
 from ocpp_ops.faults.engine import fault_seed
 from ocpp_ops.faults.evaluate import Result, actions_in_log, classify
 from ocpp_ops.faults.scenario import FaultEntry, ScenarioFileError, load_scenario
@@ -105,6 +111,23 @@ def test_a1_value_is_drawn_from_the_seed_unless_given() -> None:
     assert drawn == [cause(seed, {}) for seed in range(30)]
     assert set(drawn) == set(WrongHeartbeatInterval.WRONG_VALUES)
     assert cause(0, {"value": "7200"}) == "7200"
+
+
+def test_b5_window_is_drawn_unless_given() -> None:
+    def window(seed: int, params: dict[str, str]) -> int:
+        fault = LeftUnavailable("CP-1", 1, params, random.Random(seed))
+        return int(fault.cause["window_minutes"])
+
+    drawn = [window(seed, {}) for seed in range(30)]
+    assert drawn == [window(seed, {}) for seed in range(30)]
+    assert all(20 <= minutes <= 60 for minutes in drawn) and len(set(drawn)) > 5
+    assert window(0, {"window_minutes": "1"}) == 1  # a run of a few minutes
+    for bad in ("0", "-5", "soon", "1.5"):
+        with pytest.raises(ValueError, match="B5 window_minutes"):
+            LeftUnavailable("CP-1", 1, {"window_minutes": bad}, random.Random(0))
+    short = load_scenario(ROOT / "scenarios" / "b5-left-unavailable-short-window.yaml")
+    [entry] = short.scenario.faults
+    assert (entry.fault, entry.params) == ("B5", {"window_minutes": "1"})
 
 
 def test_b7_pattern_is_drawn_from_the_seed() -> None:

@@ -104,6 +104,8 @@ def test_the_demo_values_are_above_the_default_fleet_s_normal_delays() -> None:
     # A driver may stay plugged in that long after stopping: Finishing is then normal.
     assert demo.finishing_s > usage.stay_after_stop_minutes.max * 60
     assert demo.unavailable_s < T.unavailable_s and demo.offline_grace_s < T.offline_grace_s
+    # After a window: the runbooks' 10 minutes, or 30 s in a run of minutes.
+    assert (T.unavailable_after_window_s, demo.unavailable_after_window_s) == (600, 30)
 
 
 # --- Rules --------------------------------------------------------------------------------
