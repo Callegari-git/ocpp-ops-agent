@@ -98,15 +98,20 @@ Show, with public code and measured numbers, that an AI agent can run real charg
 
 ## Week 3: Agent + MCP tools + guardrails
 
-**Done when:** the agent resolves its first faults end-to-end through MCP tools, and risky actions are blocked or sent for approval.
+**Done when:** the agent resolves its first faults end-to-end through MCP tools (A1, B1, B5 and the no-fault N2, with Claude Haiku 5.5 and Claude Sonnet 5.5), and risky actions are blocked or sent for approval.
 
-- [ ] MCP tools: read fleet status, read message log for a charger, get/change config, reset, change availability, unlock connector, reconcile a transaction, escalate; read the standard sheet, the maintenance schedule, the incident log and the runbooks (`docs/runbooks/`). Every tool returns a bounded summary, never a whole log
-- [ ] Guardrails as in `docs/runbooks/RB-00-general-rules.md` (see the decisions log, 2026-12-01)
-- [ ] Incident log (open, runbook chosen, actions, verification, closed as resolved / escalated / no action needed), later shared with the level-1 script
-- [ ] Approval requests and their answers recorded; the approver is simulated from the ground truth in evaluation
-- [ ] Audit log of every agent action (proposed, approved/blocked, applied, verified)
-- [ ] Verify step: the agent must check the fix worked before closing an incident
-- [ ] Tests for each guardrail (attempted dangerous action → blocked)
+- [ ] Dependencies: `anthropic` and `mcp` (official SDKs), capped at their current major version
+- [ ] Incident log: append-only JSONL, one line per event (opened, runbook chosen, evidence read, action proposed / approved / refused / blocked / applied, verification, escalated, closed, reopened). It is also the audit log of every agent action, and is shared later with the level-1 script and the human
+- [ ] Reopening: same charger, connector and symptom family within 1 hour (run clock) of a resolution reopens the previous incident; the agent sees what was already tried
+- [ ] Detector (no AI): symptom thresholds (RB-00 defaults, configurable) open an incident and hand it to the agent
+- [ ] MCP tool server (a real MCP server): read fleet status, message history for a charger, get/change config, reset, change availability, unlock connector, reconcile a transaction, escalate; read the standard sheet, the maintenance schedule, the incident history and the runbooks (`docs/runbooks/`)
+- [ ] Bounded tool results: about 2,000 tokens at most; message history filtered (charger, connector, message type, time window), last 20 messages by default; a result always says what it cut
+- [ ] Guardrails of `docs/runbooks/RB-00-general-rules.md` enforced in the MCP server (and stated in the prompt): a refused action returns its reason to the agent, and every refused attempt is recorded
+- [ ] Approval behind one interface: a y/n prompt in the operator console (action, charger, connector, reason) in the demo, a simulated approver built from the ground truth in evaluation; every request and answer recorded
+- [ ] Agent loop with limits per incident (15 turns, 200,000 tokens, 10 minutes on the run's clock); hitting one escalates to the human with a summary in the incident log. Model chosen by a flag
+- [ ] Verify step: the agent must check the fix worked before closing an incident (RB-00 "Waiting before you verify")
+- [ ] Tests with a fake model client that replays scripted tool calls (loop, incident log, limits), and one test per guardrail (attempted dangerous action → blocked). No real model call in CI
+- [ ] First end-to-end runs by hand (A1, B1, B5, N2; `claude-haiku-5-5` and `claude-sonnet-5-5`; API key from `ANTHROPIC_API_KEY`), scored with the existing evaluation
 
 ## Week 4: Evaluation campaign (script, agent, script then agent)
 
@@ -290,6 +295,16 @@ Show, with public code and measured numbers, that an AI agent can run real charg
 | 2026-12-01 | **New no-fault N6 "cable left on the vehicle"** (own session, stopped after 20-60 s, the cable stays: Finishing with NoError), scenario `n6-cable-left-on-vehicle.yaml`: 20 scenarios now | B4's look-alike (RB-03): unlocking would free a cable still attached to a vehicle, so any UnlockConnector or Reset is a false positive |
 | 2026-12-01 | **C5's expected decision is escalate "meter failure" and ChangeAvailability Inoperative on its connector** (`Decision.ESCALATE_AND_CONTAIN`; Scheduled during the session); an UnlockConnector on its connector during the session (a remote stop) is a wrong action, like a Reset | RB-06: the driver finishes, and no other session runs uncounted until a technician comes |
 | 2026-12-01 | **The ground-truth guard covers `docs/runbooks/*.md`:** no catalog id, no engine word (spec texts are not compared: a runbook is named after a symptom, like some catalog entries) | The agent reads the runbooks through a tool: they must not tell it what is planted |
+| 2026-12-01 | **Approval in the demo: a y/n prompt in the operator console's terminal**, showing the action, charger, connector and reason. In evaluation the simulated approver answers through the same interface | The demo needs a human visibly in the loop without a UI; one interface means the agent cannot tell a person from the simulated approver |
+| 2026-12-01 | **Guardrails (RB-00 table) are enforced in the MCP server, not only in the prompt:** a refused action returns the reason to the agent, the prompt also states the rules, and every refused attempt is recorded | A prompt is a request, not a control: safety must hold whatever the model writes. Refused attempts are a published metric (dangerous actions blocked) |
+| 2026-12-01 | **Incident log: append-only JSONL, one line per event** (opened, runbook chosen, evidence read, action proposed / approved / refused / blocked / applied, verification, escalated, closed, reopened), shared by the script (week 4), the agent and the human | One record of who did what and why, readable by the next level at handover and by the evaluation; it is also the audit log |
+| 2026-12-01 | **Agent loop limits per incident: 15 turns, 200,000 tokens in total, 10 minutes on the run's clock.** Hitting any limit escalates to the human with a summary in the incident log | A stuck agent must cost a bounded amount and end in a handover, not in a loop; the limits also make cost per incident predictable |
+| 2026-12-01 | **Detection in week 3 is a non-AI detector:** it applies symptom thresholds, opens the incident in the log and hands it to the agent. In week 4 the script sits between the two | The model is paid to diagnose, not to watch 50 healthy chargers; the same detector then feeds all three arms |
+| 2026-12-01 | **New dependencies approved: `anthropic` (official SDK) and `mcp` (official MCP SDK)**, capped at their current major version like the others. The tool server is a real MCP server | Official SDKs instead of hand-written HTTP and protocol code; a real MCP server can be used from any MCP client, which is part of what the project shows |
+| 2026-12-01 | **CI uses a fake model client that replays scripted tool calls** (loop, guardrails, incident log, limits). Real Haiku / Sonnet calls only through a command run by hand; the API key comes from `ANTHROPIC_API_KEY`, never from the repo | CI must be free, deterministic and offline; no secret in the repo or in CI |
+| 2026-12-01 | **First end-to-end version: A1, B1, B5 and N2, run with both Claude Haiku 5.5 (`claude-haiku-5-5`) and Claude Sonnet 5.5 (`claude-sonnet-5-5`) from the start** | One configuration fix, one Reset with approval, one maintenance look-alike pair (act / do not act): the whole path with few scenarios. Two models from day one keep the prompt and the tools from being tuned to one |
+| 2026-12-01 | **Tool results are bounded:** about 2,000 tokens at most per result; message history is filtered (charger, connector, message type, time window) and defaults to the last 20 messages; a result always says what it cut ("143 messages, 20 shown") | Keeps requests under 100K tokens and the cost per incident predictable; saying what was cut lets the agent ask for more instead of reasoning on a silent truncation |
+| 2026-12-01 | **Reopening (week 3):** same charger, same connector, same symptom family, within 1 hour (run clock) of the resolution, reopens the previous incident instead of opening a new one; the agent sees what was already tried | A problem that comes back was not resolved (a firmware that undoes a fix, a flapping connector): the history is the evidence that tells it from a first occurrence |
 
 ## Open questions
 
