@@ -70,6 +70,10 @@ class CentralSystem:
         self._charge_points: dict[str, CsmsChargePoint] = {}
         # Planned maintenance, readable by operators (and the week-3 agent).
         self.maintenance = MaintenanceSchedule()
+        # Commands sent (or waiting for their turn) and not answered yet. For virtual-time
+        # tests: such a command has an answer timer asleep on the injected clock, and time
+        # must not move as if everybody were at rest.
+        self.commands_in_flight = 0
 
     async def handle_connection(self, connection: Connection, charger_id: str) -> None:
         """Serve one charger from connect to disconnect."""
@@ -192,6 +196,7 @@ class CentralSystem:
         if charge_point is None:
             raise ChargerNotConnectedError(charger_id)
         action = request.__class__.__name__
+        self.commands_in_flight += 1
         try:
             # Our lock, not only ocpp's: commands go out in the order they were asked, even
             # when one payload takes longer to validate (see CsmsChargePoint.command_lock).
@@ -205,6 +210,8 @@ class CentralSystem:
         except OCPPError as error:
             error_code = getattr(error, "code", error.__class__.__name__)
             raise ChargerCallError(charger_id, action, error_code, error.description) from error
+        finally:
+            self.commands_in_flight -= 1
         # A cancelled command must not return a result, even on Python 3.11 where call() can
         # swallow the cancellation (see raise_if_cancelling).
         raise_if_cancelling()

@@ -13,6 +13,7 @@ from manual_time import ManualTime
 from ocpp_ops.charger.charger import DEFAULT_MAX_POWER_W, LinkState, VirtualCharger
 from ocpp_ops.charger.hooks import ChargerHooks
 from ocpp_ops.clock import Sleep
+from ocpp_ops.csms.central_system import CentralSystem
 from ocpp_ops.csms.registry import Registry
 from ocpp_ops.message_log import LogRecord, MessageLog
 
@@ -35,11 +36,17 @@ def no_call_in_flight(charger: VirtualCharger) -> bool:
 
 
 def asleep(
-    time: ManualTime, count: int, *chargers: VirtualCharger, answer_timer_expected: bool = False
+    time: ManualTime,
+    count: int,
+    *chargers: VirtualCharger,
+    central_system: CentralSystem | None = None,
+    answer_timer_expected: bool = False,
 ) -> bool:
     """Exactly `count` sleeps are pending, and none of them is the answer timer of a CALL
-    that one of `chargers` has in flight. Every fixed-count wait goes through here: a guard
-    test (test_sim_waits.py) refuses a bare `sleeper_count ==` anywhere else in tests/.
+    that one of `chargers` has in flight, nor of a command `central_system` has sent (give
+    it when something sends commands on its own, like the agent's tools). Every fixed-count
+    wait goes through here: a guard test (test_sim_waits.py) refuses a bare
+    `sleeper_count ==` anywhere else in tests/.
 
     Why: answer timeouts run on the injected clock (timed_calls.py). A task that leaves its
     sleep to make a call (the heartbeat, a driver, the transaction sender) is replaced in
@@ -52,8 +59,11 @@ def asleep(
     named, so the check is never skipped by accident.
     """
     if not answer_timer_expected:
-        assert chargers, "asleep(): name the chargers, or say an answer timer is expected"
+        named = chargers or central_system is not None
+        assert named, "asleep(): name the chargers, or say an answer timer is expected"
         if not all(no_call_in_flight(charger) for charger in chargers):
+            return False
+        if central_system is not None and central_system.commands_in_flight:
             return False
     return time.sleeper_count == count
 
