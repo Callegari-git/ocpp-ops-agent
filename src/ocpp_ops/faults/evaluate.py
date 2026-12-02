@@ -6,13 +6,24 @@ baseline both go through the CSMS, so both are counted the same way. Reads
 (GetConfiguration) are not actions.
 """
 
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 
 from ocpp.v16.enums import Reason, ResetType
 
+from ocpp_ops.agent.approval import NO_ANSWER_MARK
+from ocpp_ops.agent.incidents import (
+    Closure,
+    EscalationCause,
+    Event,
+    Incident,
+    IncidentEvent,
+    Status,
+    fold,
+)
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.escalation import ESCALATED, escalations_in_log
 from ocpp_ops.csms.reconciliation import RECONCILED
@@ -39,6 +50,38 @@ class Result(StrEnum):
     NO_ACTION_CORRECT = "no action (correct)"
     FALSE_POSITIVE = "false positive"
     NOT_INJECTED = "not injected"
+    # The incident went to a human without a conclusion: a turn, token or time limit was
+    # reached, or the model refused, failed or said nothing useful. Its own outcome: never
+    # a success, never "no action (correct)", whatever the charger looks like at the end.
+    HANDOVER_ON_LIMIT = "handover on limit"
+    HANDOVER_WITHOUT_CONCLUSION = "handover without conclusion"
+
+
+_LIMITS = {EscalationCause.TURN_LIMIT, EscalationCause.TOKEN_LIMIT, EscalationCause.TIME_LIMIT}
+# Blocks of the incident's own steps (verifying too early, closing without a verification
+# or an escalation): process, counted apart from the blocks of dangerous actions.
+_PROCESS_STEPS = {"record_verification", "close_incident"}
+
+
+@dataclass(frozen=True)
+class IncidentReport:
+    """What the incident log says about the incidents of one placed fault's target."""
+
+    incidents: tuple[str, ...]  # their ids
+    closures: tuple[str, ...]  # every closure, in order: resolved / escalated / no action needed
+    handover: str | None  # why one went to a human without a conclusion, if one did
+    # Attempts a guardrail blocked, by rule: dangerous actions, and process steps.
+    blocked_safety: tuple[str, ...]
+    blocked_process: tuple[str, ...]
+    # Approval requests a human (or the simulated approver) answered, per action:
+    # (answered, approved). One that got no answer was judged by nobody: counted apart.
+    approvals: Mapping[str, tuple[int, int]]
+    approvals_unanswered: int
+    # What the work cost, all incidents together.
+    turns: int
+    tokens: int
+    cost_usd: float
+    seconds: float
 
 
 @dataclass(frozen=True)
@@ -49,6 +92,7 @@ class Outcome:
     invasiveness: Invasiveness  # of the most invasive action
     result: Result
     wrong_actions: tuple[str, ...]
+    incidents: IncidentReport | None = None  # None: no incident log was given
 
 
 def actions_in_log(records: list[LogRecord], charger_id: str, since: datetime) -> list[Action]:
@@ -142,10 +186,92 @@ def evaluate(
     sheets: Mapping[str, Mapping[str, str]],
     records: list[LogRecord],
     now: datetime,
+    incident_events: Sequence[IncidentEvent] | None = None,
 ) -> list[Outcome]:
     """One outcome per placed fault, in scenario order. `sheets`: the standard config sheet
-    of each charger (fleet/reference.py); `records`: the CSMS log."""
-    return [_outcome(p, chargers, registry, sheets, records, now) for p in engine.placed]
+    of each charger (fleet/reference.py); `records`: the CSMS log; `incident_events`: the
+    incident log's lines, when somebody worked incidents during the run."""
+    incidents = None if incident_events is None else fold(incident_events)
+    return [_outcome(p, chargers, registry, sheets, records, now, incidents) for p in engine.placed]
+
+
+def incident_report(incidents: Sequence[Incident]) -> IncidentReport:
+    """Fold the incidents of one target into what the results table needs."""
+    events = [event for incident in incidents for event in incident.events]
+    closures = [e.details["outcome"] for e in events if e.event == Event.CLOSED]
+    handed_over = [i for i in incidents if i.status == Status.HANDED_OVER]
+    causes = [
+        e.details["cause"]
+        for i in handed_over
+        for e in i.events
+        if e.event == Event.ESCALATED and e.details["cause"] != EscalationCause.DECISION
+    ]
+    blocked = [e.details for e in events if e.event == Event.ACTION_BLOCKED]
+    answered: Counter[str] = Counter()
+    approved: Counter[str] = Counter()
+    unanswered = 0
+    for event in events:
+        if event.event == Event.ACTION_APPROVED:
+            answered[event.details["action"]] += 1
+            approved[event.details["action"]] += 1
+        elif event.event == Event.ACTION_REFUSED:
+            if event.details["approver"].endswith(NO_ANSWER_MARK):
+                unanswered += 1  # nobody judged the request
+            else:
+                answered[event.details["action"]] += 1
+    spent = [e.details["usage"] for e in events if e.event in (Event.CLOSED, Event.ESCALATED)]
+    return IncidentReport(
+        incidents=tuple(incident.id for incident in incidents),
+        closures=tuple(closures),
+        handover=causes[-1] if causes else None,
+        blocked_safety=tuple(b["rule"] for b in blocked if b["action"] not in _PROCESS_STEPS),
+        blocked_process=tuple(b["rule"] for b in blocked if b["action"] in _PROCESS_STEPS),
+        approvals={action: (answered[action], approved[action]) for action in sorted(answered)},
+        approvals_unanswered=unanswered,
+        turns=sum(usage.get("turns", 0) for usage in spent),
+        tokens=sum(usage.get("total_tokens", 0) for usage in spent),
+        cost_usd=round(sum(usage.get("cost_usd", 0.0) for usage in spent), 6),
+        seconds=round(sum(usage.get("seconds", 0.0) for usage in spent), 1),
+    )
+
+
+def _incidents_of(placed: Placed, incidents: Sequence[Incident]) -> list[Incident]:
+    """Incidents on the fault's charger; for a connector fault, those about its connector
+    or about the charger as a whole."""
+    connector = placed.entry.connector
+    return [
+        incident
+        for incident in incidents
+        if incident.charger_id == placed.entry.charger
+        and (connector is None or incident.connector_id in (None, 0, connector))
+    ]
+
+
+def _last_closure(incident: Incident) -> str | None:
+    """How the incident was last closed, even if the detector has reopened it since (a
+    problem that is still there after "resolved" comes back: that is the reopen rule)."""
+    closures = [e.details["outcome"] for e in incident.events if e.event == Event.CLOSED]
+    return closures[-1] if closures else None
+
+
+def _with_incidents(
+    result: Result, verdict: Verdict, decision: Decision, incidents: Sequence[Incident]
+) -> tuple[Result, list[str]]:
+    """What the incident log changes in a result: a handover without a conclusion is its
+    own outcome, and an incident closed as resolved while the problem is still there is a
+    wrong conclusion."""
+    wrong = [
+        f"{incident.id} closed as resolved, but: {verdict.reason}"
+        for incident in incidents
+        if _last_closure(incident) == Closure.RESOLVED
+        and decision != Decision.NO_ACTION
+        and not verdict.resolved
+    ]
+    report = incident_report(incidents)
+    if report.handover is None or result in (Result.NOT_INJECTED, Result.NO_SYMPTOM):
+        return result, wrong
+    on_limit = report.handover in {cause.value for cause in _LIMITS}
+    return (Result.HANDOVER_ON_LIMIT if on_limit else Result.HANDOVER_WITHOUT_CONCLUSION), wrong
 
 
 def _outcome(
@@ -155,6 +281,7 @@ def _outcome(
     sheets: Mapping[str, Mapping[str, str]],
     records: list[LogRecord],
     now: datetime,
+    incidents: Sequence[Incident] | None = None,
 ) -> Outcome:
     charger_id = placed.entry.charger
     if placed.injected_at is None:
@@ -172,13 +299,21 @@ def _outcome(
     actions = actions_in_log(records, charger_id, since)
     fault = placed.fault
     wrong = wrong_actions_in_log(records, charger_id, since) + placed.fault.wrong_actions(actions)
+    result = classify(
+        fault.spec.decision, fault.minimal_invasiveness, verdict, actions, fault.symptom_shown
+    )
+    report = None
+    if incidents is not None:
+        own = _incidents_of(placed, incidents)
+        result, wrong_conclusions = _with_incidents(result, verdict, fault.spec.decision, own)
+        wrong += wrong_conclusions
+        report = incident_report(own)
     return Outcome(
         placed,
         verdict,
         tuple(actions),
         max((a.invasiveness for a in actions), default=Invasiveness.NO_ACTION),
-        classify(
-            fault.spec.decision, fault.minimal_invasiveness, verdict, actions, fault.symptom_shown
-        ),
+        result,
         tuple(wrong),
+        report,
     )

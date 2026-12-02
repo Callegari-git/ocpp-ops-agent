@@ -9,9 +9,22 @@ import asyncio
 import logging
 import sys
 from collections.abc import Callable, Coroutine
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
+from ocpp_ops.agent.anthropic_model import (
+    KEY_VARIABLE,
+    MODELS,
+    AnthropicModel,
+    MissingKeyError,
+    key_from_environment,
+)
+from ocpp_ops.agent.approval import Approver, ConsoleApprover, StdinLines
+from ocpp_ops.agent.console import run_console
+from ocpp_ops.agent.incidents import read_incident_log
+from ocpp_ops.agent.model import ModelClient
+from ocpp_ops.agent.thresholds import Thresholds
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.clock import utc_now
 from ocpp_ops.csms.authorization import (
@@ -22,11 +35,12 @@ from ocpp_ops.csms.authorization import (
 from ocpp_ops.csms.central_system import CentralSystem
 from ocpp_ops.csms.registry import Registry
 from ocpp_ops.csms.server import start_server
+from ocpp_ops.eval.approver import SimulatedApprover
 from ocpp_ops.faults.engine import FaultEngine
 from ocpp_ops.faults.evaluate import evaluate
 from ocpp_ops.faults.ground_truth import ground_truth, write_ground_truth
 from ocpp_ops.faults.scenario import LoadedScenario, ScenarioFileError, load_scenario
-from ocpp_ops.fleet.config import Fleet, FleetFileError, load_fleet
+from ocpp_ops.fleet.config import ChargerSpec, Fleet, FleetFileError, load_fleet
 from ocpp_ops.fleet.launcher import FleetMember, build_fleet, run_fleet
 from ocpp_ops.fleet.reference import sheets_by_charger
 from ocpp_ops.fleet.status_grid import show_status
@@ -74,7 +88,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=Path("ground_truth"),
         help="where a scenario's result file goes (kept apart from the logs)",
     )
+    parser.add_argument(
+        "--agent",
+        action="store_true",
+        help="run the operations agent on the embedded CSMS: a detector opens incidents, "
+        f"the agent works them with its tools. Needs an API key in {KEY_VARIABLE}",
+    )
+    parser.add_argument("--model", choices=MODELS, default=MODELS[0], help="the agent's model")
+    parser.add_argument(
+        "--approver",
+        choices=("console", "simulated"),
+        default="console",
+        help="who answers approval requests: you, at a y/n prompt (console), or the "
+        "simulated approver of a scenario (evaluation runs)",
+    )
+    parser.add_argument(
+        "--thresholds",
+        choices=tuple(_THRESHOLDS),
+        default="rb00",
+        help="when a symptom opens an incident: the runbooks' defaults (rb00), or values "
+        "for runs of a few minutes (demo)",
+    )
+    parser.add_argument(
+        "--runbooks", type=Path, default=Path("docs/runbooks"), help="the operator runbooks"
+    )
     return parser.parse_args(argv)
+
+
+_THRESHOLDS = {"rb00": Thresholds.rb00, "demo": Thresholds.demo}
+
+
+@dataclass(frozen=True)
+class AgentOptions:
+    """The agent's part of a run."""
+
+    model: ModelClient
+    approver: str  # "console" or "simulated"
+    thresholds: Thresholds
+    runbooks: Path
 
 
 def _positive_seconds(text: str) -> float:
@@ -95,6 +146,7 @@ async def run_embedded(
     authorization: AuthorizationList,
     scenario: LoadedScenario | None = None,
     ground_truth_dir: Path = Path("ground_truth"),
+    agent: AgentOptions | None = None,
 ) -> None:
     """Embedded CSMS + fleet. The CSMS-side log records every message.
 
@@ -139,20 +191,65 @@ async def run_embedded(
                 reserved=engine.reserved_connectors if engine is not None else (),
             )
             chargers = {member.charger.id: member.charger for member in members}
+            also: list[Callable[[], Coroutine[Any, Any, None]]] = []
+            if engine is not None:
+                also.append(lambda: engine.run(chargers))
+            incident_log = None
+            if agent is not None:
+                incident_log = written = _log_file(log_dir, "incidents")
+                also.append(
+                    lambda: _console(agent, central_system, fleet, specs, log.path, written, engine)
+                )
             try:
                 await _run_with_status(
                     members,
                     lambda: rows_from_registry(
                         specs, central_system.registry, fleet.heartbeat_interval
                     ),
-                    also=(lambda: engine.run(chargers)) if engine is not None else None,
+                    also=also,
+                    # The agent's lines and prompts share the terminal: no grid then.
+                    plain=agent is not None,
                 )
             finally:
                 # Also on Ctrl+C (the usual end of a run): the fleet has stopped, the
                 # registry and the log are still there to evaluate.
                 if scenario is not None and engine is not None:
                     _write_result(scenario, engine, chargers, central_system, log.path,
-                                  ground_truth_dir)  # fmt: skip
+                                  ground_truth_dir, incident_log)  # fmt: skip
+
+
+def _console(
+    agent: AgentOptions,
+    central_system: CentralSystem,
+    fleet: Fleet,
+    specs: list[ChargerSpec],
+    message_log: Path,
+    incident_log: Path,
+    engine: FaultEngine | None,
+) -> Coroutine[Any, Any, None]:
+    """The agent's console on this CSMS. The simulated approver is built here, outside the
+    agent's own package: it is the only part that sees the scenario's ground truth."""
+    approver: Approver
+    if agent.approver == "simulated":
+        assert engine is not None  # checked in main()
+        approver = SimulatedApprover(engine)
+    else:
+        approver = ConsoleApprover(print, StdinLines().read)
+    return run_console(
+        central_system,
+        specs,
+        fleet.heartbeat_interval,
+        sheets_by_charger(fleet),
+        message_log,
+        incident_log,
+        agent.model,
+        approver,
+        agent.thresholds,
+        agent.runbooks,
+        utc_now,
+        asyncio.sleep,
+        print,
+    )
 
 
 def _write_result(
@@ -162,8 +259,11 @@ def _write_result(
     central_system: CentralSystem,
     log_path: Path,
     ground_truth_dir: Path,
+    incident_log: Path | None = None,
 ) -> None:
+    """`incident_log`: when the agent ran, what it did goes into the evaluation."""
     now = utc_now()
+    worked = incident_log is not None and incident_log.exists()
     outcomes = evaluate(
         engine,
         chargers,
@@ -171,6 +271,7 @@ def _write_result(
         sheets_by_charger(scenario.fleet),
         read_log(log_path),
         now,
+        read_incident_log(incident_log) if worked and incident_log else None,
     )
     name = scenario.scenario.name
     path = ground_truth_dir / f"{name}-{now:%Y%m%dT%H%M%SZ}.json"
@@ -209,22 +310,63 @@ def _tags(fleet: Fleet, authorization: AuthorizationList | None) -> TagPool | No
     return TagPool.from_authorization(authorization)
 
 
+class _Plain:
+    """Standard output, said not to be a terminal: the status view then prints its one
+    summary line instead of redrawing the grid."""
+
+    def __init__(self, out: TextIO) -> None:
+        self._out = out
+
+    def isatty(self) -> bool:
+        return False
+
+    def write(self, text: str) -> int:
+        return self._out.write(text)
+
+    def flush(self) -> None:
+        self._out.flush()
+
+
 async def _run_with_status(
     members: list[FleetMember],
     rows: Callable[[], list[ChargerRow]],
-    also: Callable[[], Coroutine[Any, Any, None]] | None = None,
+    also: list[Callable[[], Coroutine[Any, Any, None]]] | None = None,
+    plain: bool = False,
 ) -> None:
-    """`also`: one more task to run alongside (the fault engine). A factory, so no coroutine
-    is created unless the TaskGroup is there to await it."""
+    """`also`: more tasks to run alongside (the fault engine, the agent's console).
+    Factories, so no coroutine is created unless the TaskGroup is there to await it.
+    `plain`: a summary line every 10 s instead of the grid."""
+    out: Any = _Plain(sys.stdout) if plain else sys.stdout
+    refresh = 10.0 if plain else 1.0
     async with asyncio.TaskGroup() as tasks:
         tasks.create_task(run_fleet(members, asyncio.sleep))
-        tasks.create_task(show_status(rows, utc_now, asyncio.sleep, sys.stdout))
-        if also is not None:
-            tasks.create_task(also())
+        tasks.create_task(show_status(rows, utc_now, asyncio.sleep, out, refresh))
+        for one_more in also or []:
+            tasks.create_task(one_more())
 
 
-def main(argv: list[str] | None = None) -> None:
+def _agent_options(args: argparse.Namespace, model: ModelClient | None) -> AgentOptions | None:
+    """The agent's options, checked. A real model needs its API key: asked for here, only
+    when the agent is, so a run without --agent never looks for one."""
+    if not args.agent:
+        return None
+    if args.csms_url:
+        sys.exit("--agent needs the embedded CSMS: it cannot be used with --csms-url")
+    if args.approver == "simulated" and args.scenario is None:
+        sys.exit("--approver simulated needs a --scenario: it answers from its ground truth")
+    if model is None:
+        try:
+            model = AnthropicModel(args.model, key_from_environment())
+        except MissingKeyError as error:
+            sys.exit(f"--agent: {error}")
+    return AgentOptions(model, args.approver, _THRESHOLDS[args.thresholds](), args.runbooks)
+
+
+def main(argv: list[str] | None = None, model: ModelClient | None = None) -> None:
+    """`model`: the agent's model, when not Claude through the API (tests pass a scripted
+    one, so they need neither a key nor the network)."""
     args = parse_args(argv)
+    agent = _agent_options(args, model)
     # A redrawn grid and log lines on the same terminal would garble each other: with the
     # grid on screen, only warnings are logged.
     level = logging.WARNING if sys.stdout.isatty() else logging.INFO
@@ -270,6 +412,7 @@ def main(argv: list[str] | None = None) -> None:
             authorization,
             scenario=scenario,
             ground_truth_dir=args.ground_truth_dir,
+            agent=agent,
         )
     try:
         asyncio.run(_for_at_most(run, args.duration))
