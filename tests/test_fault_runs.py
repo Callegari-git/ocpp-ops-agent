@@ -5,7 +5,6 @@ visible as ground truth on what the agent will see. Plus the `--scenario` CLI.
 import asyncio
 import io
 import json
-import re
 import signal
 import sys
 from collections import defaultdict
@@ -29,6 +28,7 @@ from fakes import (
     running_csms,
     wait_until,
 )
+from ground_truth_guard import ENGINE_WORDS, FAULT_IDS
 from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.escalation import EscalationFamily
@@ -616,12 +616,9 @@ async def test_a_run_out_of_budget_fails_with_a_diagnosis(tmp_path: Path) -> Non
 
 # --- Ground truth stays hidden -------------------------------------------------------------------
 
-# Our own identifiers, matched as whole words: OCPP's own vocabulary (status "Faulted",
-# errorCode "ConnectorLockFailure") must not trip it.
-_FAULT_IDS = re.compile(rf"(?<![A-Za-z0-9])({'|'.join(FAULTS)})(?![A-Za-z0-9])")
-_ENGINE_WORDS = re.compile(
-    r"\b(faults?|inject(ed|ion)?|scenarios?|ground[ _]truth|FaultEngine|quiet)\b", re.IGNORECASE
-)
+# The patterns live in ground_truth_guard.py, shared with the agent's own guard tests.
+_FAULT_IDS = FAULT_IDS
+_ENGINE_WORDS = ENGINE_WORDS
 
 
 def _spec_texts() -> list[str]:
