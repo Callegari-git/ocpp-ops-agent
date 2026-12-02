@@ -167,6 +167,15 @@ class Fault(ABC):
         Reset that interrupts a transaction, see evaluate.py)."""
         return []
 
+    def approvable(
+        self, action: str, connector_id: int | None, parameters: Mapping[str, object]
+    ) -> bool:
+        """Would a human who knows the cause approve this request? Only the actions that
+        need an approval and are on this fault's expected path (its runbook's): a Reset, an
+        availability change, closing a transaction in the CSMS. By default none.
+        `action` and `parameters` as in an approval request (agent/approval.py)."""
+        return False
+
     @property
     def connector(self) -> int:
         if self.connector_id is None:
@@ -514,6 +523,12 @@ class ZombieCharger(Fault):
     def wrong_actions(self, actions: Sequence[Action]) -> list[str]:
         return _resets_out_of_order(actions)
 
+    def approvable(
+        self, action: str, connector_id: int | None, parameters: Mapping[str, object]
+    ) -> bool:
+        # Soft, then Hard if it had no effect: the guardrails keep that order.
+        return action == "reset"
+
     async def inject(self, charger: VirtualCharger) -> None:
         self._hung = True
 
@@ -583,6 +598,12 @@ class SoftwareFaulted(Fault):
         # A software lock error: the power-up self-test finds the lock working again.
         if charger.connector(self.connector).error_code == self.ERROR_CODE:
             await charger.clear_fault(self.connector)
+
+    def approvable(
+        self, action: str, connector_id: int | None, parameters: Mapping[str, object]
+    ) -> bool:
+        # A software state: a Soft Reset, then a Hard one if it is still Faulted.
+        return action == "reset"
 
     def verify(self, seen: Observation) -> Verdict:
         connector = seen.csms.connectors.get(self.connector) if seen.csms else None
@@ -697,6 +718,12 @@ class StuckInFinishing(_OwnSession):
             with suppress(*_SESSION_ERRORS):
                 await charger.unplug(self.connector)
 
+    def approvable(
+        self, action: str, connector_id: int | None, parameters: Mapping[str, object]
+    ) -> bool:
+        # Only when the unlock cannot work (jammed): the runbook's next step is a Soft Reset.
+        return action == "reset" and parameters.get("type") == "Soft" and not self.unlock_works
+
     def verify(self, seen: Observation) -> Verdict:
         if not self._shown:
             return Verdict(False, "no symptom yet: no transaction has ended on the stuck lock")
@@ -745,6 +772,12 @@ class LeftUnavailable(Fault):
         # In use, the change waits for the end of the session, like a Scheduled one.
         charger.change_availability(self.connector, AvailabilityType.inoperative)
         await charger.apply_availability()
+
+    def approvable(
+        self, action: str, connector_id: int | None, parameters: Mapping[str, object]
+    ) -> bool:
+        back_in_service = action == "change_availability" and parameters.get("in_service") is True
+        return back_in_service and connector_id == self.connector
 
     def verify(self, seen: Observation) -> Verdict:
         if not seen.charger.operative(self.connector):
@@ -1090,6 +1123,12 @@ class GhostSession(_OwnSession):
         connector: nothing to see."""
         return self._resent
 
+    def approvable(
+        self, action: str, connector_id: int | None, parameters: Mapping[str, object]
+    ) -> bool:
+        orphan = self.orphan is not None and parameters.get("transaction_id") == self.orphan
+        return action == "close_transaction" and orphan
+
     def verify(self, seen: Observation) -> Verdict:
         if self.orphan is None:
             return Verdict(False, "no symptom yet: no StartTransaction answer lost")
@@ -1171,6 +1210,12 @@ class StopNeverReceived(_OwnSession):
         timing out after 30 s.)"""
         return "lost_transaction" in self.cause
 
+    def approvable(
+        self, action: str, connector_id: int | None, parameters: Mapping[str, object]
+    ) -> bool:
+        lost = self.lost is not None and parameters.get("transaction_id") == self.lost
+        return action == "close_transaction" and lost
+
     def verify(self, seen: Observation) -> Verdict:
         if not self.symptom_shown or self.lost is None:
             return Verdict(False, "no symptom yet: the transaction has not stopped")
@@ -1209,6 +1254,13 @@ class MeterFrozen(_OwnSession):
         # it charges.
         await self.start_session(charger)
         charger.set_meter_counting(self.connector, False)
+
+    def approvable(
+        self, action: str, connector_id: int | None, parameters: Mapping[str, object]
+    ) -> bool:
+        # Out of service, so that no other session runs uncounted.
+        out = action == "change_availability" and parameters.get("in_service") is False
+        return out and connector_id == self.connector
 
     def verify(self, seen: Observation) -> Verdict:
         escalation = _escalated(seen, self.FAMILY, self.connector)
