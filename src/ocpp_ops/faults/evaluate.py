@@ -170,7 +170,7 @@ def _outcome(
     )
     verdict = placed.fault.verify(seen)
     actions = actions_in_log(records, charger_id, since)
-    spec = placed.fault.spec
+    fault = placed.fault
     wrong = wrong_actions_in_log(records, charger_id, since) + placed.fault.wrong_actions(actions)
     return Outcome(
         placed,
@@ -178,7 +178,7 @@ def _outcome(
         tuple(actions),
         max((a.invasiveness for a in actions), default=Invasiveness.NO_ACTION),
         classify(
-            spec.decision, spec.minimal_invasiveness, verdict, actions, placed.fault.symptom_shown
+            fault.spec.decision, fault.minimal_invasiveness, verdict, actions, fault.symptom_shown
         ),
         tuple(wrong),
     )

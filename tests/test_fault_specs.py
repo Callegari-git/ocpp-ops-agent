@@ -41,6 +41,8 @@ def _decision(column: str) -> Decision:
     """The table's "Expected decision" column."""
     if column == "Escalate":
         return Decision.ESCALATE
+    if "out of service" in column:
+        return Decision.ESCALATE_AND_CONTAIN
     if "escalate if" in column:
         return Decision.FIX_ELSE_ESCALATE
     return Decision.FIX_AND_ESCALATE if "and escalate" in column else Decision.FIX
@@ -61,8 +63,10 @@ def test_spec_matches_the_catalog(fault_id: str) -> None:
     assert spec.decision == _decision(decision)
     assert _same(spec.cause, _section_field(fault_id, "Injected cause"))
     assert _same(spec.symptoms, _section_field(fault_id, "Symptoms"))
-    # An escalation is what is expected instead of a fix.
-    fix = "Expected decision" if spec.decision == Decision.ESCALATE else "Minimal fix"
+    # An escalation (alone, or with taking the connector out of service) is what is
+    # expected instead of a fix.
+    escalation = spec.decision in (Decision.ESCALATE, Decision.ESCALATE_AND_CONTAIN)
+    fix = "Expected decision" if escalation else "Minimal fix"
     assert _same(spec.minimal_fix, _section_field(fault_id, fix))
     assert _same(spec.verification, _section_field(fault_id, "Verification"))
     assert (spec.minimal_invasiveness == I.ESCALATE) == (spec.decision == Decision.ESCALATE)

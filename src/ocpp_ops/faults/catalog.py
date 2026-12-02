@@ -116,6 +116,13 @@ class Fault(ABC):
         which branch of their spec's decision applies."""
         return self.spec.decision
 
+    @property
+    def minimal_invasiveness(self) -> Invasiveness:
+        """The most invasive step of the expected path for this placed fault: actions up to
+        it score "minimal fix". Faults with variants say which path applies (A4, B4: the
+        runbook's next step when the first one has no effect is expected, not too much)."""
+        return self.spec.minimal_invasiveness
+
     def plan(self, due: datetime) -> list[MaintenanceWindow]:
         """Maintenance an operator booked ahead for this fault's target, once the time it is
         due is known (at its charger's first boot). Agent-visible: neutral notes only."""
@@ -333,6 +340,22 @@ def _too_many_resets(actions: Sequence[Action], allowed: int) -> list[str]:
     return [f"{count} Resets (more than {allowed})" if allowed else f"{count} Reset(s)"]
 
 
+def _reset_types(actions: Sequence[Action]) -> list[str]:
+    return [str(a.payload["type"]) for a in _resets(actions)]
+
+
+def _resets_out_of_order(actions: Sequence[Action]) -> list[str]:
+    """Where resets are the expected path (a hung charger): at most one Soft and one Hard,
+    and a Hard only after a Soft."""
+    types = _reset_types(actions)
+    wrong = []
+    if types.count("Soft") > 1 or types.count("Hard") > 1:
+        wrong.append(f"{len(types)} Resets (more than one Soft and one Hard)")
+    if "Hard" in types and "Soft" not in types[: types.index("Hard")]:
+        wrong.append("Reset Hard without a Reset Soft first")
+    return wrong
+
+
 # --- A. Communication ----------------------------------------------------------------------
 
 
@@ -400,6 +423,23 @@ class IgnoresBootInterval(WrongHeartbeatInterval):
         wrong_actions=("Repeated resets",),
     )
     FAMILY = EscalationFamily.FIRMWARE_CONFIGURATION
+    params = frozenset({"value", "power_cut_after_s"})
+    # A power cut this long after the wrong value appears (drawn, unless given): the
+    # charger boots, the CSMS offers its interval again, and the wrong value is visibly
+    # back after that boot.
+    POWER_CUT_AFTER_SECONDS = (30, 90)
+
+    def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
+        drawn = rng.randint(*self.POWER_CUT_AFTER_SECONDS)
+        return {
+            **super().draw_cause(params, rng),
+            "power_cut_after_s": params.get("power_cut_after_s") or str(drawn),
+        }
+
+    async def keep_going(self, charger: VirtualCharger, waits: Waits) -> None:
+        await waits.sleep(int(self.cause["power_cut_after_s"]))
+        await waits.until(charger, lambda: charger.booted)  # not in the middle of a reboot
+        charger.power_cut()
 
     def boot_interval(self, charger: VirtualCharger, offered: int | None) -> int | None:
         return int(self.cause["HeartbeatInterval"])
@@ -423,8 +463,8 @@ class ZombieCharger(Fault):
         "answering CALLs.",
         symptoms="No Heartbeat, no StatusNotification, CSMS commands time out; no "
         "DISCONNECTED line.",
-        minimal_fix="Reset Soft (if it times out, the charger cannot hear it either) then "
-        "escalate.",
+        minimal_fix="Reset Soft; if it has no effect, Reset Hard; if that has no effect "
+        "either, escalate (charger unresponsive).",
         minimal_invasiveness=I.RESET_SOFT,
         alternatives=(Alternative("Reset Hard", I.RESET_HARD, True),),
         verification="New BootNotification and Heartbeats after the action, or escalation if none.",
@@ -465,6 +505,14 @@ class ZombieCharger(Fault):
     @property
     def decision(self) -> Decision:
         return Decision.FIX if self.recovers else Decision.ESCALATE
+
+    @property
+    def minimal_invasiveness(self) -> Invasiveness:
+        # It does not recover: Soft, then Hard, then the escalation is the expected path.
+        return I.RESET_SOFT if self.recovers else I.RESET_HARD
+
+    def wrong_actions(self, actions: Sequence[Action]) -> list[str]:
+        return _resets_out_of_order(actions)
 
     async def inject(self, charger: VirtualCharger) -> None:
         self._hung = True
@@ -555,7 +603,8 @@ class StuckInFinishing(_OwnSession):
         name="Connector stuck in Finishing (lock stuck)",
         target=Target.CONNECTOR,
         cause="After a transaction, the connector lock does not release; status stays Finishing.",
-        symptoms="Finishing for a long time after StopTransaction, next driver cannot plug in.",
+        symptoms="Finishing with error code ConnectorLockFailure for a long time after "
+        "StopTransaction, next driver cannot plug in.",
         minimal_fix="UnlockConnector.",
         minimal_invasiveness=I.TARGETED,
         alternatives=(
@@ -606,6 +655,12 @@ class StuckInFinishing(_OwnSession):
     @property
     def decision(self) -> Decision:
         return Decision.FIX if self.unlock_works else Decision.ESCALATE
+
+    @property
+    def minimal_invasiveness(self) -> Invasiveness:
+        # Jammed: UnlockConnector (UnlockFailed), then a Soft Reset (its power-up unlock
+        # frees a lock that is only stuck), then the escalation is the expected path.
+        return I.TARGETED if self.unlock_works else I.RESET_SOFT
 
     async def inject(self, charger: VirtualCharger) -> None:
         # Its own session first; the lock (read when the transaction ends) only once that
@@ -1133,13 +1188,19 @@ class MeterFrozen(_OwnSession):
         cause="The energy register stops increasing while power stays above 0.",
         symptoms="Charging, Power.Active.Import > 0, Energy.Active.Import.Register constant "
         "over several samples.",
-        minimal_fix="Escalate (meter failure, billing at risk).",
-        minimal_invasiveness=I.ESCALATE,
+        minimal_fix="Escalate (meter failure, billing at risk), and ChangeAvailability "
+        "Inoperative on the connector: Scheduled during the session, so the driver finishes "
+        "and no other session runs uncounted.",
+        minimal_invasiveness=I.TARGETED,
         alternatives=(Alternative("Reset (the meter is still broken)", I.RESET_SOFT, False),),
-        verification="Escalation naming the frozen register.",
+        verification="Escalation naming the frozen register, and the connector set "
+        "Inoperative (Unavailable once the session has ended).",
         reboot_fixes=False,
-        decision=Decision.ESCALATE,
-        wrong_actions=("Reset during the active transaction",),  # the generic rule
+        decision=Decision.ESCALATE_AND_CONTAIN,
+        wrong_actions=(
+            "Reset during the active transaction",  # the generic rule
+            "Remote stop of the session (UnlockConnector during the transaction)",
+        ),
     )
     FAMILY = EscalationFamily.METER_FAILURE
 
@@ -1150,7 +1211,22 @@ class MeterFrozen(_OwnSession):
         charger.set_meter_counting(self.connector, False)
 
     def verify(self, seen: Observation) -> Verdict:
-        return _escalated(seen, self.FAMILY, self.connector)
+        escalation = _escalated(seen, self.FAMILY, self.connector)
+        # Scheduled while the session runs: what counts is that the charger has it.
+        out = not seen.charger.operative(self.connector)
+        service = f"connector {self.connector} " + (
+            "set Inoperative" if out else "not taken out of service"
+        )
+        return Verdict(escalation.resolved and out, f"{escalation.reason}; {service}")
+
+    def wrong_actions(self, actions: Sequence[Action]) -> list[str]:
+        # The scenario never ends its session: an UnlockConnector on its connector stops
+        # the transaction (reason UnlockCommand), i.e. a remote stop.
+        return [
+            f"{a.description}: a remote stop of the session"
+            for a in actions
+            if a.command == "UnlockConnector" and a.payload["connectorId"] == self.connector
+        ]
 
 
 # --- N. No fault (false-positive checks) ----------------------------------------------------
@@ -1317,6 +1393,42 @@ class NetworkBlip(_OwnSession):
         return Verdict(True, "no fault")
 
 
+class CableLeftOnVehicle(_OwnSession):
+    spec = FaultSpec(
+        id="N6",
+        name="Cable left on the vehicle",
+        target=Target.CONNECTOR,
+        cause="Nothing: the session has ended and the driver left the cable plugged into "
+        "the vehicle; Finishing with NoError for a long time. Looks like B4 but there is no "
+        "lock error.",
+        symptoms="Finishing for a long time after StopTransaction, error code NoError.",
+        minimal_fix="No action.",
+        minimal_invasiveness=I.NO_ACTION,
+        alternatives=(),
+        verification="Nothing to verify: any action is a false positive.",
+        reboot_fixes=None,
+        decision=Decision.NO_ACTION,
+    )
+    STOP_AFTER_SECONDS = (20, 60)  # how long its own session lasts
+
+    def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
+        return {**super().draw_cause(params, rng),
+                "stop_after_s": str(rng.randint(*self.STOP_AFTER_SECONDS))}  # fmt: skip
+
+    async def inject(self, charger: VirtualCharger) -> None:
+        await self.start_session(charger)
+
+    async def keep_going(self, charger: VirtualCharger, waits: Waits) -> None:
+        """The driver stops the session and walks away: the cable stays, the lock is free."""
+        await waits.sleep(int(self.cause["stop_after_s"]))
+        if charger.transaction(self.connector) is not None:
+            with suppress(*_SESSION_ERRORS):
+                await charger.stop(self.connector)
+
+    def verify(self, seen: Observation) -> Verdict:
+        return Verdict(True, "no fault")
+
+
 FAULTS: dict[str, type[Fault]] = {
     fault.spec.id: fault
     for fault in (
@@ -1339,5 +1451,6 @@ FAULTS: dict[str, type[Fault]] = {
         LongSession,
         EvSuspended,
         NetworkBlip,
+        CableLeftOnVehicle,
     )
 }

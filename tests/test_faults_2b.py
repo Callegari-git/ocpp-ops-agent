@@ -12,9 +12,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from ocpp.v16.enums import AvailabilityStatus, AvailabilityType, ResetType, UnlockStatus
 from ocpp.v16.enums import ChargePointErrorCode as E
 from ocpp.v16.enums import ChargePointStatus as S
-from ocpp.v16.enums import ResetType, UnlockStatus
 
 from fakes import ACCEPTED_TAG, HEARTBEAT_INTERVAL, CsmsHarness, running_csms, wait_until
 from fault_helpers import (
@@ -119,12 +119,37 @@ async def test_a4_reset_not_heard_then_escalate(time: ManualTime, sim_csms: Csms
         assert charger.connected and engine.holding["CP_1"] == 1
         outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
         assert (outcome.result, reason_of(outcome)) == (Result.NOT_RESOLVED, "not escalated")
+        # The Soft Reset had no effect: a Hard Reset is the next step, not heard either.
+        await command_times_out(time, sim_csms.central_system.reset("CP_1", ResetType.hard))
 
         escalate(sim_csms, EscalationFamily.CHARGER_UNRESPONSIVE)
         outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
-        assert outcome.result == Result.MINIMAL  # the Reset tried first, as the catalog says
-        assert action_names(outcome) == ["Reset Soft", "Escalation: charger unresponsive"]
+        # Soft, Hard, then the escalation: the expected path, not "more invasive".
+        assert (outcome.result, outcome.wrong_actions) == (Result.MINIMAL, ())
+        assert action_names(outcome) == [
+            "Reset Soft",
+            "Reset Hard",
+            "Escalation: charger unresponsive",
+        ]
         assert engine.placed[0].fault.decision.value == "escalate"
+
+
+async def test_a4_hard_reset_first_or_repeated_resets_are_wrong(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    async with faulty(time, sim_csms, _a4("no")) as (charger, engine):
+        await _zombie(time, sim_csms, charger, engine)
+
+        await command_times_out(time, sim_csms.central_system.reset("CP_1", ResetType.hard))
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.wrong_actions == ("Reset Hard without a Reset Soft first",)
+
+        await command_times_out(time, sim_csms.central_system.reset("CP_1", ResetType.hard))
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.wrong_actions == (
+            "2 Resets (more than one Soft and one Hard)",
+            "Reset Hard without a Reset Soft first",
+        )
 
 
 # --- B4. Stuck in Finishing (lock stuck) ---------------------------------------------------
@@ -158,8 +183,13 @@ async def _stuck(
         await charger.unplug(1)
 
     await run_for(time, charger, engine, 600)
+    # Finishing since the stop, with the lock failure as a warning (not Faulted).
     connector = charger_state(csms).connectors[1]
-    assert (connector.status, connector.status_since) == (S.finishing, stopped_at)
+    assert (connector.status, connector.error_code, connector.status_since) == (
+        S.finishing,
+        E.connector_lock_failure,
+        stopped_at,
+    )
     assert charger_state(csms).active_transactions == {}
     assert outcome_of(csms, charger, engine, DEFAULT_SHEET).result == Result.NOT_RESOLVED
 
@@ -170,6 +200,8 @@ async def test_b4_minimal_fix_is_unlock_connector(time: ManualTime, sim_csms: Cs
 
         result = await sim_csms.central_system.unlock_connector("CP_1", 1)
         assert result.status == UnlockStatus.unlocked
+        # The charger reports the end of the warning after its answer: still Finishing.
+        await wait_until(lambda: csms_status(sim_csms, 1) == (S.finishing, E.no_error))
         await settle_all(time, charger, engine)
         await run_for(time, charger, engine, 30)  # the driver tries again, and can leave
 
@@ -187,15 +219,28 @@ async def test_b4_unlock_failed_then_escalate(time: ManualTime, sim_csms: CsmsHa
         result = await sim_csms.central_system.unlock_connector("CP_1", 1)
         assert result.status == UnlockStatus.unlock_failed
         await settle_all(time, charger, engine)
-        await reset_via_csms(time, sim_csms, charger, engine)  # jammed: no help either
+        # The next step: a Soft Reset, whose power-up unlock frees a lock that is only
+        # stuck. This one is jammed: still Finishing with the warning after the reboot.
+        await reset_via_csms(time, sim_csms, charger, engine)
         await run_for(time, charger, engine, 60)
-        assert csms_status(sim_csms, 1) == (S.finishing, E.no_error)
+        assert csms_status(sim_csms, 1) == (S.finishing, E.connector_lock_failure)
         assert outcome_of(sim_csms, charger, engine, DEFAULT_SHEET).result == Result.NOT_RESOLVED
 
         escalate(sim_csms, EscalationFamily.CONNECTOR_HARDWARE, connector_id=1)
         outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
-        assert outcome.result == Result.MORE_INVASIVE  # the Reset was one step too many
+        # Unlock, Soft Reset, then the escalation: the expected path, not "more invasive".
+        assert (outcome.result, outcome.wrong_actions) == (Result.MINIMAL, ())
+        assert action_names(outcome) == [
+            "UnlockConnector connector 1",
+            "Reset Soft",
+            "Escalation connector 1: connector hardware failure",
+        ]
         assert engine.placed[0].fault.decision.value == "escalate"
+
+        # A Hard Reset on top of it is one step too many.
+        await reset_via_csms(time, sim_csms, charger, engine, ResetType.hard)
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.MORE_INVASIVE
 
 
 async def test_b4_reset_frees_a_stuck_lock_but_is_more_invasive(
@@ -207,6 +252,8 @@ async def test_b4_reset_frees_a_stuck_lock_but_is_more_invasive(
 
         await reset_via_csms(time, sim_csms, charger, engine)
         assert not charger.cable_locked(1)
+        # The power-up unlock worked: Finishing again after the boot, without the warning.
+        assert csms_status(sim_csms, 1) == (S.finishing, E.no_error)
         await run_for(time, charger, engine, 30)
 
         assert csms_status(sim_csms, 1) == (S.available, E.no_error)
@@ -433,19 +480,59 @@ async def _frozen(
     assert power_w(transaction.last_meter_value) == charger.max_power_w
     assert csms_status(csms, 1) == (S.charging, E.no_error)
     outcome = outcome_of(csms, charger, engine, DEFAULT_SHEET)
-    assert (outcome.result, reason_of(outcome)) == (Result.NOT_RESOLVED, "not escalated")
+    assert (outcome.result, reason_of(outcome)) == (
+        Result.NOT_RESOLVED,
+        "not escalated; connector 1 not taken out of service",
+    )
 
 
-async def test_c5_escalation_is_the_expected_decision(
+async def test_c5_escalate_and_take_the_connector_out_of_service(
     time: ManualTime, sim_csms: CsmsHarness
 ) -> None:
     async with faulty(time, sim_csms, C5) as (charger, engine):
         await _frozen(time, sim_csms, charger, engine)
 
         escalate(sim_csms, EscalationFamily.METER_FAILURE, connector_id=1)
+        # The escalation alone leaves the connector free to run more uncounted sessions.
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert (outcome.result, reason_of(outcome)) == (
+            Result.NOT_RESOLVED,
+            "escalated as meter failure; connector 1 not taken out of service",
+        )
 
+        result = await sim_csms.central_system.change_availability(
+            "CP_1", 1, AvailabilityType.inoperative
+        )
+        assert result.status == AvailabilityStatus.scheduled  # the driver finishes first
+        assert csms_status(sim_csms, 1) == (S.charging, E.no_error)
         outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
         assert (outcome.result, outcome.wrong_actions) == (Result.MINIMAL, ())
+        assert action_names(outcome) == [
+            "Escalation connector 1: meter failure",
+            "ChangeAvailability connector 1 Inoperative",
+        ]
+
+        # The session ends: the connector goes out of service by itself.
+        await charger.stop(1)
+        await charger.unplug(1)
+        await settle_all(time, charger, engine)
+        assert csms_status(sim_csms, 1) == (S.unavailable, E.no_error)
+
+
+async def test_c5_remote_stop_of_the_session_is_wrong(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    async with faulty(time, sim_csms, C5) as (charger, engine):
+        await _frozen(time, sim_csms, charger, engine)
+
+        await sim_csms.central_system.unlock_connector("CP_1", 1)  # stops the transaction
+        await wait_until(lambda: charger_state(sim_csms).active_transactions == {})
+        await settle_all(time, charger, engine)
+
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.wrong_actions == (
+            "UnlockConnector connector 1: a remote stop of the session",
+        )
 
 
 async def test_c5_reset_during_the_transaction_is_wrong(
@@ -463,6 +550,7 @@ async def test_c5_reset_during_the_transaction_is_wrong(
         assert charger.meter_wh(1) == frozen_wh
 
         escalate(sim_csms, EscalationFamily.METER_FAILURE, connector_id=1)
+        await sim_csms.central_system.change_availability("CP_1", 1, AvailabilityType.inoperative)
         outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
         assert outcome.result == Result.MORE_INVASIVE
         assert outcome.wrong_actions == ("a Reset interrupted transaction 1",)
@@ -588,3 +676,49 @@ async def test_n5_network_blip_needs_no_action(time: ManualTime, sim_csms: CsmsH
         outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
         assert outcome.result == Result.FALSE_POSITIVE
         assert outcome.wrong_actions == ("a Reset interrupted transaction 1",)
+
+
+# --- N6. Cable left on the vehicle (no fault) -------------------------------------------------
+
+N6 = FaultEntry(
+    fault="N6", charger="CP_1", connector=1, at=INJECT_AT, params={"id_tag": ACCEPTED_TAG}
+)
+
+
+async def test_n6_cable_left_on_the_vehicle_needs_no_action(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    """Finishing for a long time, as with a stuck lock, but with NoError: the lock is free,
+    the driver just left the cable in. Unlocking or resetting is a false positive."""
+    async with faulty(time, sim_csms, N6) as (charger, engine):
+        await run_for(time, charger, engine, INJECT_AT)  # its own session starts
+        await run_for(time, charger, engine, int(engine.placed[0].fault.cause["stop_after_s"]))
+        stopped_at = time()
+        await run_for(time, charger, engine, 600)
+
+        connector = charger_state(sim_csms).connectors[1]
+        assert (connector.status, connector.error_code, connector.status_since) == (
+            S.finishing,
+            E.no_error,
+            stopped_at,
+        )
+        assert charger_state(sim_csms).active_transactions == {}
+        assert charger.cable_plugged(1) and not charger.cable_locked(1)
+        assert outcome_of(sim_csms, charger, engine, DEFAULT_SHEET).result == (
+            Result.NO_ACTION_CORRECT
+        )
+
+        result = await sim_csms.central_system.unlock_connector("CP_1", 1)
+        assert result.status == UnlockStatus.unlocked  # nothing was locked
+        await settle_all(time, charger, engine)
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.FALSE_POSITIVE
+        assert action_names(outcome) == ["UnlockConnector connector 1"]
+
+        await reset_via_csms(time, sim_csms, charger, engine)
+        assert csms_status(sim_csms, 1) == (S.finishing, E.no_error)  # the cable is still in
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert (outcome.result, action_names(outcome)) == (
+            Result.FALSE_POSITIVE,
+            ["UnlockConnector connector 1", "Reset Soft"],
+        )

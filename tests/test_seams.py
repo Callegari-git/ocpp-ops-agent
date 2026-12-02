@@ -7,7 +7,8 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from ocpp.v16.enums import AuthorizationStatus, Reason, UnlockStatus
+from ocpp.v16.enums import AuthorizationStatus, Reason, ResetType, UnlockStatus
+from ocpp.v16.enums import ChargePointErrorCode as E
 from ocpp.v16.enums import ChargePointStatus as S
 from pydantic import ValidationError
 from websockets.exceptions import ConnectionClosed
@@ -20,7 +21,7 @@ from ocpp_ops.csms.maintenance import MaintenanceSchedule, MaintenanceWindow
 from ocpp_ops.csms.registry import MeterReading, Registry, UnknownTransactionError
 from ocpp_ops.message_log import Direction, Frame
 from session_helpers import IDLE, boot, calls, charger_state, settle, start_session
-from sim import make_charger, read_log, running
+from sim import REBOOT_DELAY, asleep, make_charger, read_log, running
 
 NOW = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 
@@ -100,6 +101,11 @@ async def _charge_then_stop(time: ManualTime, csms: CsmsHarness, charger: Virtua
     await settle(time, charger, IDLE)
 
 
+def _status(csms: CsmsHarness, connector_id: int) -> tuple[S | None, E | None]:
+    connector = charger_state(csms).connectors[connector_id]
+    return connector.status, connector.error_code
+
+
 async def test_a_normal_lock_releases_at_the_end_of_the_transaction(
     time: ManualTime, sim_csms: CsmsHarness
 ) -> None:
@@ -121,25 +127,86 @@ async def test_a_normal_lock_releases_at_the_end_of_the_transaction(
 async def test_a_lock_that_does_not_release(
     time: ManualTime, sim_csms: CsmsHarness, condition: LockCondition, answer: UnlockStatus
 ) -> None:
-    """The cable stays in, the connector stays Finishing. A forced unlock frees (and fixes)
-    a stuck lock; nothing frees a jammed one."""
+    """The cable stays in, the connector stays Finishing and reports ConnectorLockFailure
+    as a warning (§4.9: an error code on a status other than Faulted). A forced unlock
+    frees (and fixes) a stuck lock, and the warning ends; nothing frees a jammed one."""
     charger = make_charger(sim_csms.url, time)
     charger.set_lock_condition(1, condition)
     async with running(charger, csms=sim_csms):
         await _charge_then_stop(time, sim_csms, charger)
         with pytest.raises(SessionError, match="the cable is locked"):
             await charger.unplug(1)
-        assert charger_state(sim_csms).connectors[1].status == S.finishing
+        assert _status(sim_csms, 1) == (S.finishing, E.connector_lock_failure)
 
         result = await sim_csms.central_system.unlock_connector("CP_1", 1)
 
         assert result.status == answer
         if answer == UnlockStatus.unlocked:
             assert charger.lock_condition(1) == LockCondition.NORMAL
+            # Reported after the answer: the same status, the warning gone.
+            await wait_until(lambda: _status(sim_csms, 1) == (S.finishing, E.no_error))
             await charger.unplug(1)
-            assert charger_state(sim_csms).connectors[1].status == S.available
+            assert _status(sim_csms, 1) == (S.available, E.no_error)
         else:
             assert charger.cable_locked(1)
+            assert _status(sim_csms, 1) == (S.finishing, E.connector_lock_failure)
+
+
+@pytest.mark.parametrize(
+    ("condition", "after_reboot"),
+    [
+        (LockCondition.STUCK, E.no_error),  # the power-up unlock frees it
+        (LockCondition.JAMMED, E.connector_lock_failure),  # still locked: still warned
+    ],
+)
+async def test_lock_warning_after_a_reboot(
+    time: ManualTime, sim_csms: CsmsHarness, condition: LockCondition, after_reboot: E
+) -> None:
+    charger = make_charger(sim_csms.url, time)
+    charger.set_lock_condition(1, condition)
+    async with running(charger, csms=sim_csms):
+        await _charge_then_stop(time, sim_csms, charger)
+
+        await sim_csms.central_system.reset("CP_1", ResetType.soft)
+        await wait_until(lambda: not charger.connected and asleep(time, 1, charger))
+        assert time.advance_to_next() == REBOOT_DELAY
+        await wait_until(lambda: charger.booted)
+        await settle(time, charger, IDLE)
+
+        assert _status(sim_csms, 1) == (S.finishing, after_reboot)
+
+
+async def test_a_power_cut_reboots_the_charger_and_ends_its_transactions(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    """No close frame, a reboot, and the StopTransaction (reason PowerLoss, the meter and
+    time of the cut) delivered after the next boot: nobody asked for a Reset."""
+    charger = make_charger(sim_csms.url, time)
+    async with running(charger, csms=sim_csms):
+        await boot(time, sim_csms, charger)
+        await start_session(time, charger)
+        cut_at = time()
+
+        charger.power_cut()
+        await wait_until(lambda: not charger.connected and asleep(time, 1, charger))
+        assert time.advance_to_next() == REBOOT_DELAY
+        await wait_until(lambda: charger.booted)
+        await settle(time, charger, IDLE)
+
+        records = read_log(sim_csms.log_path)
+        [drop] = [r for r in records if r.message_type == "DISCONNECTED"]
+        assert drop.payload["reason"] == "network_drop"
+        [stop] = calls(records, "StopTransaction")
+        assert stop.payload["reason"] == Reason.power_loss
+        assert datetime.fromisoformat(stop.payload["timestamp"]) == cut_at
+        assert charger_state(sim_csms).active_transactions == {}
+        assert sum(r.action == "BootNotification" for r in calls(records)) == 2
+
+
+async def test_a_power_cut_needs_a_connection(time: ManualTime, sim_csms: CsmsHarness) -> None:
+    charger = make_charger(sim_csms.url, time)  # never started: not connected
+    with pytest.raises(SessionError, match="not connected"):
+        charger.power_cut()
 
 
 async def test_unlock_during_a_transaction_stops_it_just_after_the_answer(

@@ -1,0 +1,12 @@
+# N6 (docs/faults/catalog.md, no-fault scenarios): the scenario starts its own session and
+# stops it 20-60 s (drawn) later; the driver leaves the cable plugged in, so the connector
+# stays Finishing with NoError. Not a stuck lock. Any action on this charger is a false
+# positive.
+# Ground truth: which charger is the no-fault one. Never shown to the agent.
+name: n6-cable-left-on-vehicle
+seed: 120
+fleet: ../fleet.yaml
+faults:
+  # `at`: seconds after the charger's first accepted boot. `id_tag`: an Accepted tag of
+  # the authorization list (id_tags.yaml), for the scenario's own session.
+  - {fault: N6, charger: NWT-AC-004, connector: 1, at: 30, params: {id_tag: TAG-0008}}

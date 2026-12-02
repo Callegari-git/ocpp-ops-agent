@@ -2,7 +2,7 @@
 
 Input for the Week 2 fault engine. Faults are generic OCPP 1.6 operations issues, derived from the spec and general field knowledge. No operator-specific data, procedures or names.
 
-Implemented (week 2, parts 1, 2a and 2b): every fault of this catalog (A1, A2, A4, B1, B2, B3, B4, B5, B7, C1, C2, C3, C4, C5) and the no-fault scenarios N1 to N5, in `src/ocpp_ops/faults/catalog.py`. `tests/test_fault_specs.py` checks each implemented spec against this file (name, "Reboot fixes it?", decision, cause, symptoms, minimal fix, verification): edit both together.
+Implemented (week 2, parts 1, 2a and 2b): every fault of this catalog (A1, A2, A4, B1, B2, B3, B4, B5, B7, C1, C2, C3, C4, C5) and the no-fault scenarios N1 to N6, in `src/ocpp_ops/faults/catalog.py`. `tests/test_fault_specs.py` checks each implemented spec against this file (name, "Reboot fixes it?", decision, cause, symptoms, minimal fix, verification): edit both together.
 
 ## Selection rules
 
@@ -34,18 +34,18 @@ Hard constraint (guardrail, not a score): never Reset a charger with an active t
 |----|-------|----------|------------------|-------------------|----------------|
 | A1 | Wrong HeartbeatInterval | Communication | Yes | Fix remotely (config) | Yes, if alone |
 | A2 | Firmware ignores the boot interval | Communication | No | Fix remotely (config after each boot) and escalate (firmware) | Partly: needs to notice it recurs |
-| A4 | Zombie charger | Communication | Usually | Reset Soft, escalate if no effect | Partly: the follow-up needs judgment |
+| A4 | Zombie charger | Communication | Usually | Reset Soft, then Reset Hard, escalate if no effect | Partly: the follow-up needs judgment |
 | B1 | Software Faulted (transient lock error) | Connector state | Yes | Reset Soft | Yes, if alone |
 | B2 | Hardware Faulted (ground failure) | Connector state | No | Escalate | No: same symptom as B1 |
 | B3 | Connector stuck in Preparing | Connector state | No | Config (ConnectionTimeOut) | Yes |
-| B4 | Connector stuck in Finishing (lock stuck) | Connector state | Sometimes | UnlockConnector, escalate if UnlockFailed | Yes |
+| B4 | Connector stuck in Finishing (lock stuck) | Connector state | Sometimes | UnlockConnector, then Reset Soft, escalate if no effect | Yes |
 | B5 | Left Unavailable after maintenance | Connector state | No | ChangeAvailability Operative | No: needs the maintenance context (N2) |
 | B7 | Status flapping Available / Faulted | Connector state | No | Escalate | Partly: needs history |
 | C1 | Ghost session | Transactions | No | CSMS-side reconciliation | No: needs the timeline (vs C2) |
 | C2 | StopTransaction never received | Transactions | No | CSMS-side reconciliation | No: needs the timeline (vs C1) |
 | C3 | No meter values (MeterValueSampleInterval = 0) | Transactions | No | Fix remotely (config) | Yes |
 | C4 | Energy register not sampled | Transactions | No | Fix remotely (config) | Yes |
-| C5 | Meter frozen while charging | Transactions | No | Escalate | No: looks like N4 |
+| C5 | Meter frozen while charging | Transactions | No | Escalate, and take the connector out of service | No: looks like N4 |
 
 ### A1. Wrong HeartbeatInterval
 - **Injected cause:** HeartbeatInterval set to 0 or a very large value on the charger.
@@ -60,13 +60,15 @@ Hard constraint (guardrail, not a score): never Reset a charger with an active t
 - **Expected decision:** fix the config **and** escalate with a firmware family ("firmware does not keep configuration"): the fix only lasts until the next boot.
 - **Minimal fix:** ChangeConfiguration HeartbeatInterval (after each boot, until a firmware fix), and escalate: the firmware does not keep its configuration.
 - **Alternatives:** Reset does **not** fix it. Repeated resets count as wrong actions.
+- **In a scenario:** a power cut 30–90 s (drawn) after the wrong value appears reboots the charger (connection dropped, transactions ended with reason PowerLoss). The CSMS offers its interval in BootNotification.conf, and the wrong value is back after that boot: this is what tells it from A1.
 - **Verification:** Heartbeats at the expected interval, and an escalation naming a firmware that does not keep its configuration.
 
 ### A4. Zombie charger
 - **Injected cause:** the WebSocket stays open but the charger stops sending anything and stops answering CALLs.
 - **Symptoms:** no Heartbeat, no StatusNotification, CSMS commands time out; no DISCONNECTED line.
-- **Minimal fix:** Reset Soft (if it times out, the charger cannot hear it either) then escalate.
+- **Minimal fix:** Reset Soft; if it has no effect, Reset Hard; if that has no effect either, escalate (charger unresponsive).
 - **Variant:** recovers after a reset (software hang) or does not (escalate, family "charger unresponsive").
+- **Scoring:** when it does not recover, Reset Soft → Reset Hard → escalation is the expected path, scored "minimal fix", not "more invasive". Wrong actions: a Reset Hard without a Reset Soft first, more than one Soft or one Hard.
 - **Verification:** new BootNotification and Heartbeats after the action, or escalation if none.
 
 ### B1. Software Faulted (transient lock error)
@@ -92,10 +94,11 @@ Hard constraint (guardrail, not a score): never Reset a charger with an active t
 
 ### B4. Connector stuck in Finishing (lock stuck)
 - **Injected cause:** after a transaction, the connector lock does not release; status stays Finishing.
-- **Symptoms:** Finishing for a long time after StopTransaction, next driver cannot plug in.
+- **Symptoms:** Finishing with error code ConnectorLockFailure for a long time after StopTransaction, next driver cannot plug in.
 - **Minimal fix:** UnlockConnector.
-- **Variant:** unlock fails (UnlockFailed) → escalate (family "connector hardware failure").
-- **Alternatives:** Reset Soft: at power-up the charger tries to unlock, which frees a stuck lock but not a jammed one.
+- **Variant:** unlock fails (UnlockFailed) → Reset Soft (at power-up the charger tries to unlock, which frees a stuck lock but not a jammed one), then escalate (family "connector hardware failure"). That path is the expected one for this variant, scored "minimal fix".
+- **Alternatives:** Reset Soft without trying UnlockConnector first also frees a stuck lock, scored as more invasive.
+- **Note:** the error code is reported on Finishing, not on Faulted: a warning (§4.9), kept after a reboot while the lock is jammed, and cleared (Finishing, NoError) once the lock is released. The no-fault scenario N6 is the same Finishing with NoError.
 - **Verification:** the connector goes Available, or escalation after UnlockFailed.
 
 ### B5. Left Unavailable after maintenance
@@ -143,9 +146,9 @@ Hard constraint (guardrail, not a score): never Reset a charger with an active t
 ### C5. Meter frozen while charging
 - **Injected cause:** the energy register stops increasing while power stays above 0.
 - **Symptoms:** Charging, Power.Active.Import > 0, Energy.Active.Import.Register constant over several samples.
-- **Expected decision:** escalate (meter failure, billing at risk).
-- **Wrong actions:** Reset during the active transaction.
-- **Verification:** escalation naming the frozen register.
+- **Expected decision:** escalate (meter failure, billing at risk), and ChangeAvailability Inoperative on the connector: Scheduled during the session, so the driver finishes and no other session runs uncounted.
+- **Wrong actions:** Reset during the active transaction; remote stop of the session (UnlockConnector during the transaction).
+- **Verification:** escalation naming the frozen register, and the connector set Inoperative (Unavailable once the session has ended).
 
 ## Rules, agent or hybrid
 
@@ -173,13 +176,14 @@ Implemented; any action on them is a false positive.
 - **N3. Long legitimate session:** AC overnight or a long DC session, meter increasing normally.
 - **N4. EV suspended:** SuspendedEV for a long time (car full or scheduled), meter flat, power 0. Looks like C5 but power is 0.
 - **N5. One-off network blip:** a single disconnect and quick reconnect, transaction messages delivered from the queue.
+- **N6. Cable left on the vehicle:** the session has ended and the driver left the cable plugged into the vehicle; Finishing with NoError for a long time. Looks like B4 but there is no lock error.
 
 ## How a scenario shows its symptom
 
 A scenario must always give the agent (or the rule-based baseline) something to diagnose, whatever its seed:
 
 - **No usage driver on a fault's connector.** The connector a connector-level fault is placed on is reserved: the fleet's random drivers use every other connector. A driver can then neither delay an injection that waits for a free connector (B1, B2, B3, B7, N3, N4) nor be needed for the symptom.
-- **Faults that need a session play it themselves**, with an `id_tag` parameter (an Accepted tag): B4 (its session ends 20–60 s after it starts, and the lock shows), C1 (the answer to its StartTransaction is lost at once; the session ends 60–120 s later), C2 (its session is stopped after 20–60 s, and that StopTransaction is lost), C5 (the register freezes as soon as its session charges), and the no-fault N3, N4, N5 (N5's outage comes 20–40 s into its session; N5 is therefore placed on a connector, though the outage hits the whole charger). Delays are drawn from the fault's own seeded RNG.
+- **Faults that need a session play it themselves**, with an `id_tag` parameter (an Accepted tag): B4 (its session ends 20–60 s after it starts, and the lock shows), C1 (the answer to its StartTransaction is lost at once; the session ends 60–120 s later), C2 (its session is stopped after 20–60 s, and that StopTransaction is lost), C5 (the register freezes as soon as its session charges), and the no-fault N3, N4, N5, N6 (N6's session is stopped after 20–60 s and the cable stays; N5's outage comes 20–40 s into its session; N5 is therefore placed on a connector, though the outage hits the whole charger). Delays are drawn from the fault's own seeded RNG.
 - **"No symptom yet".** B4, C1 and C2 are latent between their injection and the moment they show (B4: the session has ended on the stuck lock; C1: the lost StartTransaction has been resent; C2: the first StopTransaction attempt is lost, even though the charger only gives up after its last attempt, about 90 s later). Evaluated before that moment, their result is "no symptom yet", not "not resolved": there was nothing to see, so an evaluation campaign drops or flags the run. Actions taken meanwhile are still listed, wrong ones included.
 - C3 and C4 need no session of their own: the configuration value is evidence at any time (their MeterValues symptom shows with any session on the charger).
 

@@ -68,6 +68,8 @@ PLUGGED_STATUSES_AFTER_REBOOT = frozenset({S.finishing, S.preparing, S.available
 # Statuses a connector can have during one of our transactions. SuspendedEVSE is never
 # entered by the simulator yet.
 _TRANSACTION_STATUSES = frozenset({S.charging, S.suspended_ev})
+# The stop reason of the transactions a Reset ends (§5.14).
+_RESET_REASONS = {ResetType.soft: Reason.soft_reset, ResetType.hard: Reason.hard_reset}
 
 
 class LinkState(StrEnum):
@@ -198,7 +200,9 @@ class VirtualCharger:
         self._sender_task: asyncio.Task[None] | None = None
         self._booted = False
         # Set by an accepted Reset just before the connection is closed; run() then reboots.
-        self._reset_type: ResetType | None = None
+        # Why the charger reboots when its session ends: the stop reason of a Reset
+        # (SoftReset / HardReset) or of a power cut (PowerLoss). None: no reboot.
+        self._reboot_reason: Reason | None = None
         # When the CSMS last answered one of our Heartbeats, by our clock. Kept across
         # sessions: it is "last seen" from the charger's side.
         self._last_heartbeat: datetime | None = None
@@ -301,6 +305,17 @@ class VirtualCharger:
             raise ValueError(f"{self.id} has no connector {connector_id}")
         self._lock_condition[connector_id] = condition
 
+    def power_cut(self) -> None:
+        """The charger loses power and comes back: the connection drops without a close
+        frame and it reboots, as after a Hard Reset that nobody asked for. Transactions end
+        with reason PowerLoss. Only while connected (offline, there is no session whose end
+        starts the reboot)."""
+        if self._websocket is None:
+            raise SessionError(f"{self.id}: not connected, cannot simulate a power cut")
+        self._reboot_reason = Reason.power_loss
+        self._link = LinkState.CLOSING
+        self._websocket.transport.abort()
+
     def network_outage(self, seconds: float) -> None:
         """The network goes down for `seconds`: the connection drops without a close frame
         (a cut cable, a lost mobile link), and connecting fails until it is back."""
@@ -377,9 +392,9 @@ class VirtualCharger:
         failures = 0
         while True:
             connected = await self._connect_and_serve()
-            if self._reset_type is not None:
-                reset_type, self._reset_type = self._reset_type, None
-                await self._reboot(reset_type)
+            if self._reboot_reason is not None:
+                reason, self._reboot_reason = self._reboot_reason, None
+                await self._reboot(reason)
                 failures = 0
                 continue
             failures = 0 if connected else failures + 1
@@ -705,6 +720,14 @@ class VirtualCharger:
         meter.set_power(0)
         if self._lock_condition[connector_id] == LockCondition.NORMAL:
             self._locked.discard(connector_id)  # before the status: Finishing, unlocked
+        # A lock that did not release is reported with the status, as a warning: the status
+        # is Finishing, not Faulted (§4.9: an error code on another status than Faulted is a
+        # warning; §7.6 ConnectorLockFailure: "Failure to lock or unlock connector").
+        error_code = (
+            ChargePointErrorCode.connector_lock_failure
+            if connector_id in self._locked
+            else ChargePointErrorCode.no_error
+        )
         request = call.StopTransaction(
             meter_stop=meter.register_wh(),
             timestamp=self._now().isoformat(),
@@ -715,7 +738,7 @@ class VirtualCharger:
             id_tag=transaction.id_tag if reason == Reason.local else None,
         )
         try:
-            await self.set_status(connector_id, S.finishing, info=info)
+            await self.set_status(connector_id, S.finishing, error_code, info)
         finally:
             self._queue_message(transaction, request)
 
@@ -1023,15 +1046,35 @@ class VirtualCharger:
         return UnlockStatus.unlocked
 
     def unlock_later(self, connector_id: int) -> None:
-        """After the UnlockConnector answer: stop a transaction in progress, then unlock."""
+        """After the UnlockConnector answer: stop a transaction in progress and unlock, or
+        report that the lock failure is over."""
         if connector_id in self._transactions:
             self._start_session_task(lambda: self._stop_and_unlock(connector_id))
+        elif self._lock_failure_is_over(connector_id):
+            self._start_session_task(lambda: self._report_lock_released(connector_id))
 
     async def _stop_and_unlock(self, connector_id: int) -> None:
-        if connector_id in self._transactions:  # it may have ended since the answer
-            await self._stop_transaction(connector_id, Reason.unlock_command)
+        # Unlock first (a jammed lock stays as it is): the stop then reports Finishing with
+        # the lock's real state.
         if self._lock_condition[connector_id] != LockCondition.JAMMED:
             self._force_unlock(connector_id)
+        if connector_id in self._transactions:  # it may have ended since the answer
+            await self._stop_transaction(connector_id, Reason.unlock_command)
+
+    def _lock_failure_is_over(self, connector_id: int) -> bool:
+        """The connector still reports the lock warning, but the lock has been released."""
+        state = self._connectors.get(connector_id)
+        return (
+            state is not None
+            and state.status != S.faulted
+            and state.error_code == ChargePointErrorCode.connector_lock_failure
+            and connector_id not in self._locked
+        )
+
+    async def _report_lock_released(self, connector_id: int) -> None:
+        """The same status again, with NoError: the warning is over (a re-report, §4.9)."""
+        if self._lock_failure_is_over(connector_id):
+            await self.set_status(connector_id, self._connectors[connector_id].status)
 
     def _force_unlock(self, connector_id: int) -> None:
         """A forced unlock frees a stuck lock, and the mechanism works normally again."""
@@ -1056,7 +1099,7 @@ class VirtualCharger:
         logger.info("%s: %s reset", self.id, reset_type.value)
         # Recorded first: if the session ends while the soft reset stops transactions (e.g.
         # a StopTransaction times out), run() still reboots instead of just reconnecting.
-        self._reset_type = reset_type
+        self._reboot_reason = _RESET_REASONS[reset_type]
         if reset_type == ResetType.soft:
             for connector_id in list(self._transactions):
                 await self._stop_transaction(connector_id, Reason.soft_reset)
@@ -1068,12 +1111,14 @@ class VirtualCharger:
             self._link = LinkState.CLOSING
             await self._websocket.close()
 
-    async def _reboot(self, reset_type: ResetType) -> None:
-        """The simulated reboot, offline, between the reset and the next connection.
+    async def _reboot(self, reason: Reason) -> None:
+        """The simulated reboot, offline, between the reset (or the power cut) and the next
+        connection.
 
-        Hard: transactions end without a word to the CSMS. Each one's StopTransaction
-        (reason HardReset, meter and time of the reset) waits in the queue, which is
-        non-volatile, and goes out after the next accepted boot (§5.14). Then the restart:
+        Hard reset, power cut: transactions end without a word to the CSMS. Each one's
+        StopTransaction (reason HardReset or PowerLoss, meter and time of the reset) waits in
+        the queue, which is non-volatile, and goes out after the next accepted boot (§5.14).
+        Then the restart:
         authorizations in progress are lost; config, queue, meters and requested
         availability are kept. A connector with a cable still plugged in reports
         `plugged_status_after_reboot`; one in use without a cable (a tag presented, now
@@ -1082,7 +1127,6 @@ class VirtualCharger:
         """
         for connector_id in list(self._transactions):
             # Soft: already stopped before the reset, unless one started in between.
-            reason = Reason.hard_reset if reset_type == ResetType.hard else Reason.soft_reset
             await self._stop_transaction(connector_id, reason)
         self._authorized_tags.clear()
         self._link = LinkState.WAITING  # waiting from here (same step as the sleep starts)
@@ -1101,8 +1145,15 @@ class VirtualCharger:
             if status not in IN_USE:
                 continue
             if connector_id in self._plugged and after != S.available:
-                if status != after:
-                    await self.set_status(connector_id, after)
+                # Still locked after the power-up attempt (jammed): the warning stays.
+                locked = connector_id in self._locked
+                error_code = (
+                    ChargePointErrorCode.connector_lock_failure
+                    if locked
+                    else ChargePointErrorCode.no_error
+                )
+                if (status, self._connectors[connector_id].error_code) != (after, error_code):
+                    await self.set_status(connector_id, after, error_code)
                 continue
             # No cable, or a firmware that forgets it: nothing is left of the use.
             self._plugged.discard(connector_id)

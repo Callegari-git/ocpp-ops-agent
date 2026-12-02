@@ -41,7 +41,7 @@ from ocpp_ops.fleet.reference import standard_sheet
 from ocpp_ops.fleet.status_grid import OutOfService, out_of_service
 from ocpp_ops.fleet.status_rows import Severity, attention, rows_from_registry
 from session_helpers import calls, charger_state
-from sim import read_log
+from sim import REBOOT_DELAY, read_log
 
 # --- A1. Wrong HeartbeatInterval -----------------------------------------------------------
 
@@ -342,14 +342,46 @@ async def test_n1_any_action_is_a_false_positive(time: ManualTime, sim_csms: Csm
 
 # --- A2. Firmware ignores the boot interval ------------------------------------------------
 
-A2 = FaultEntry(fault="A2", charger="CP_1", at=INJECT_AT, params={"value": "0"})
+POWER_CUT_AFTER = 60
+A2 = FaultEntry(
+    fault="A2",
+    charger="CP_1",
+    at=INJECT_AT,
+    params={"value": "0", "power_cut_after_s": str(POWER_CUT_AFTER)},
+)
 FIRMWARE = EscalationFamily.FIRMWARE_CONFIGURATION
 
 
 async def _a2_injected(
     time: ManualTime, csms: CsmsHarness, charger: VirtualCharger, engine: FaultEngine
 ) -> None:
-    await _a1_injected(time, csms, charger, engine)  # the same symptom as A1
+    """A1's symptom, then a power cut reboots the charger: the CSMS offers its interval
+    again, and the wrong value is back after that boot."""
+    await run_for(time, charger, engine, INJECT_AT)
+    injected_at = time()
+    assert charger.config.heartbeat_interval == 0
+    await run_for(time, charger, engine, POWER_CUT_AFTER)
+    assert not charger.connected  # the power cut
+    await run_for(time, charger, engine, REBOOT_DELAY)
+    assert charger.booted and charger.config.heartbeat_interval == 0
+
+    since = [r for r in read_log(csms.log_path) if r.timestamp >= injected_at]
+    [drop] = [r for r in since if r.message_type == "DISCONNECTED"]
+    assert drop.payload["reason"] == "network_drop"  # no close frame: the power went
+    [offered] = [
+        r.payload["interval"]
+        for r in since
+        if (r.action, r.message_type) == ("BootNotification", "CALLRESULT")
+    ]
+    assert offered == HEARTBEAT_INTERVAL  # the CSMS asked for its interval, in vain
+    # No Heartbeat after that boot either.
+    await run_for(time, charger, engine, 3 * HEARTBEAT_INTERVAL)
+    rows = rows_from_registry([CP_1], csms.registry, HEARTBEAT_INTERVAL)
+    [issue] = attention(rows, time())
+    assert issue.severity == Severity.STALE_HEARTBEAT
+    outcome = outcome_of(csms, charger, engine, DEFAULT_SHEET)
+    # The power cut is not an operator's action, and nobody's wrong action.
+    assert (outcome.result, outcome.actions, outcome.wrong_actions) == (Result.NOT_RESOLVED, (), ())
 
 
 async def test_a2_comes_back_after_every_boot(time: ManualTime, sim_csms: CsmsHarness) -> None:

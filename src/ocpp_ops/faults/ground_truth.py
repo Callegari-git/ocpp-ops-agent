@@ -39,7 +39,7 @@ def _fault(placed: Placed, outcome: Outcome | None) -> dict[str, Any]:
         "cause": placed.fault.cause,
         "expected_decision": placed.fault.decision.value,
         "minimal_fix": spec.minimal_fix,
-        "minimal_invasiveness": spec.minimal_invasiveness.name,
+        "minimal_invasiveness": placed.fault.minimal_invasiveness.name,
         "reboot_fixes": spec.reboot_fixes,
     }
     if outcome is not None:

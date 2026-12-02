@@ -31,6 +31,9 @@ class Decision(StrEnum):
     # Try the fix; escalate if it does not work. Which one is right depends on the variant
     # (Fault.decision gives it for a placed fault).
     FIX_ELSE_ESCALATE = "fix, else escalate"
+    # Nothing fixes it remotely: escalate, and take the connector out of service so that
+    # it does no more harm until a technician comes.
+    ESCALATE_AND_CONTAIN = "escalate and take out of service"
     NO_ACTION = "no action"
 
 
