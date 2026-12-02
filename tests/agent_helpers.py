@@ -20,6 +20,7 @@ from ocpp_ops.agent.model import ModelClient
 from ocpp_ops.agent.operations import Operations
 from ocpp_ops.agent.prompt import system_prompt
 from ocpp_ops.agent.thresholds import Thresholds
+from ocpp_ops.agent.transcript import Transcript
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.eval.approver import SimulatedApprover
 from ocpp_ops.faults.engine import FaultEngine
@@ -128,11 +129,17 @@ def make_desk(time: ManualTime, csms: CsmsHarness, log: IncidentLog, approver: A
     return Desk(time, csms, log, detector, approver, ops)
 
 
-def make_agent(desk: Desk, model: ModelClient, limits: Limits | None = None) -> Agent:
+def make_agent(
+    desk: Desk,
+    model: ModelClient,
+    limits: Limits | None = None,
+    transcript: Transcript | None = None,
+) -> Agent:
     """The agent over the desk's operations, through a real MCP server."""
     limits = limits or Limits()
     system = system_prompt(RUNBOOKS, Thresholds.demo(), limits.turns, limits.tokens, limits.seconds)
-    return Agent(build_server(desk.ops), model, desk.ops, desk.log, system, desk.time, limits)
+    server = build_server(desk.ops)
+    return Agent(server, model, desk.ops, desk.log, system, desk.time, limits, transcript)
 
 
 async def work_incident(
@@ -152,7 +159,8 @@ async def work_incident(
     desk.charger = charger
     await run_for(time, charger, engine, INJECT_AT + after_injection_s)
     [incident] = desk.detector.check()
-    agent = make_agent(desk, model, limits)
+    transcript = Transcript(tmp_path / "transcript.jsonl")
+    agent = make_agent(desk, model, limits, transcript)
 
     def parked() -> bool:
         return agent.state == State.TOOL and link_at_rest(charger) and engine.injecting == 0
@@ -164,4 +172,6 @@ async def work_incident(
     sent = getattr(model, "everything_it_was_sent", lambda: "")()
     assert ground_truth_in(sent) == []
     assert ground_truth_in(log.path.read_text()) == []
+    transcript.close()
+    assert ground_truth_in(transcript.path.read_text()) == []
     return desk, incident

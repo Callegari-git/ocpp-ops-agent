@@ -33,6 +33,7 @@ from ocpp_ops.agent.incidents import (
 )
 from ocpp_ops.agent.model import ModelClient, ModelError, ModelTurn, Stop, ToolCall, ToolSpec, Usage
 from ocpp_ops.agent.operations import Operations
+from ocpp_ops.agent.transcript import Transcript
 from ocpp_ops.agent.views import incident_history_view
 from ocpp_ops.clock import Clock
 
@@ -61,7 +62,11 @@ class Work:
     incident: Incident
     started: datetime
     approval_wait_before: float
+    # How long the incident waited between its opening (or reopening) and the moment the
+    # agent picked it up. Its own metric: not part of the incident's 10 minutes.
+    queue_wait_s: float = 0.0
     messages: list[dict[str, Any]] = field(default_factory=list)
+    transcribed: int = 0  # messages already written to the transcript
     turns: int = 0
     usage: Usage = field(default_factory=Usage)
     cost_usd: float = 0.0
@@ -86,10 +91,11 @@ class Agent:
         system: str,
         now: Clock,
         limits: Limits | None = None,
+        transcript: Transcript | None = None,
     ) -> None:
         """`operations`: the same object the server's tools call; the loop reads from it
         how long each incident waited for a human, and gives it the usage to put in a
-        closure."""
+        closure. `transcript`: where every model request and reply is written, if given."""
         self._server = server
         self._model = model
         self._operations = operations
@@ -97,6 +103,8 @@ class Agent:
         self._system = system
         self._now = now
         self._limits = limits or Limits()
+        self._transcript = transcript
+        self._described = False  # the transcript's first line (model, prompt, tools)
         self._work: Work | None = None
         self.state = State.IDLE
         operations.usage_of = self._usage_of
@@ -122,9 +130,12 @@ class Agent:
     async def _work_on(self, client: Client, tools: Sequence[ToolSpec], incident: Incident) -> None:
         if incident.status != Status.OPEN:
             return  # closed while it waited in the queue
+        self._describe(tools)
+        now = self._now()
         waited = self._operations.approval_wait_s[incident.id]
-        work = Work(incident, self._now(), waited)
-        work.messages.append({"role": "user", "content": hand_over(incident, self._now())})
+        queued = (now - _last_opening(incident)).total_seconds()
+        work = Work(incident, now, waited, queue_wait_s=queued)
+        work.messages.append({"role": "user", "content": hand_over(incident, now)})
         self._work = work
         try:
             while incident.status == Status.OPEN:
@@ -138,12 +149,18 @@ class Agent:
 
     async def _turn(self, client: Client, tools: Sequence[ToolSpec], work: Work) -> None:
         self.state = State.MODEL
+        # For the transcript: what this request adds to the previous one (the model's own
+        # replies are already there, in the lines of their requests).
+        sent = [m for m in work.messages[work.transcribed :] if m["role"] == "user"]
+        work.transcribed = len(work.messages) + 1  # ... and the reply that follows
         try:
             reply = await self._model.turn(self._system, tools, work.messages)
         except ModelError as error:
+            self._transcribe(work, sent, None, error=str(error))
             self._hand_over(work, EscalationCause.ERROR, f"the model call failed: {error}")
             return
         self._count(work, reply)
+        self._transcribe(work, sent, reply)
         work.messages.append({"role": "assistant", "content": reply.content})
         if reply.stop == Stop.REFUSAL:
             self._hand_over(work, EscalationCause.MODEL_REFUSAL)
@@ -222,12 +239,36 @@ class Agent:
             "total_tokens": work.usage.total_tokens,
             "cost_usd": round(work.cost_usd, 6),
             "seconds": round(self._seconds(work), 1),
+            "queue_wait_s": round(work.queue_wait_s, 1),
         }
 
     def _usage_of(self, incident_id: str) -> Mapping[str, Any]:
         """For the tools: what goes in the closure of the incident in hand."""
         work = self._work
         return self._usage(work) if work and work.incident.id == incident_id else {}
+
+    # --- Transcript ---
+
+    def _describe(self, tools: Sequence[ToolSpec]) -> None:
+        """Once per run: the model, its effort, the system prompt and the tools."""
+        if self._transcript is None or self._described:
+            return
+        self._described = True
+        effort = getattr(self._model, "effort", None)
+        self._transcript.run(self._now(), self._model.name, effort, self._system, tools)
+
+    def _transcribe(
+        self,
+        work: Work,
+        sent: Sequence[Mapping[str, Any]],
+        reply: ModelTurn | None,
+        error: str | None = None,
+    ) -> None:
+        if self._transcript is None:
+            return
+        cost = 0.0 if reply is None else self._model.cost_usd(reply.usage)
+        turn = work.turns if reply is not None else work.turns + 1
+        self._transcript.request(self._now(), work.incident.id, turn, sent, reply, cost, error)
 
     # --- Handing over ---
 
@@ -284,6 +325,12 @@ def hand_over(incident: Incident, now: datetime) -> str:
         ]
     lines += ["", f"Work it with the tools, under incident_id {incident.id}."]
     return "\n".join(str(line) for line in lines)
+
+
+def _last_opening(incident: Incident) -> datetime:
+    """When the incident was opened, or last reopened: when it started to wait for someone."""
+    openings = [e.at for e in incident.events if e.event in (Event.OPENED, Event.REOPENED)]
+    return openings[-1]
 
 
 def _clock(seconds: float) -> str:

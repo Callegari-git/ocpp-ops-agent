@@ -249,6 +249,8 @@ def _console(
         utc_now,
         asyncio.sleep,
         print,
+        # Next to the incident log, with the same time in its name.
+        transcript=incident_log.with_name(incident_log.name.replace("incidents", "transcript")),
     )
 
 

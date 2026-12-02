@@ -111,4 +111,5 @@ def _turn(response: Any) -> ModelTurn:
         output_tokens=used.output_tokens,
     )
     # The blocks themselves go back in the conversation, unchanged (reasoning included).
-    return ModelTurn(blocks, text, calls, _STOPS.get(response.stop_reason or "", Stop.OTHER), usage)
+    reason = response.stop_reason or ""
+    return ModelTurn(blocks, text, calls, _STOPS.get(reason, Stop.OTHER), usage, reason)

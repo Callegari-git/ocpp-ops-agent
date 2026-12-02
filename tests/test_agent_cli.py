@@ -215,6 +215,14 @@ def test_a_scenario_run_with_the_agent_from_the_command_line(
     ]  # fmt: skip
     assert {e.actor for e in events[1:]} == {"agent:scripted"}
 
+    # The model's transcript, next to the incident log: one line for the run, one per turn.
+    [transcript] = (tmp_path / "logs").glob("transcript-*.jsonl")
+    lines = [json.loads(line) for line in transcript.read_text().splitlines()]
+    assert [line["kind"] for line in lines] == ["run", "request", "request", "request", "request"]
+    assert (
+        ground_truth_in(transcript.read_text()) == [] and "agent-cli" not in transcript.read_text()
+    )
+
     printed = capsys.readouterr().out
     assert (
         "INC-0001 A-001/1 opened: connector faulted (connector 1 Faulted (ConnectorLockFailure))"

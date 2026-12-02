@@ -7,7 +7,8 @@ the terminal sees what is seen, decided and done (and answers the approval promp
 """
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 from ocpp_ops.agent.approval import Approver
@@ -19,6 +20,7 @@ from ocpp_ops.agent.model import ModelClient
 from ocpp_ops.agent.operations import Operations
 from ocpp_ops.agent.prompt import system_prompt
 from ocpp_ops.agent.thresholds import Thresholds
+from ocpp_ops.agent.transcript import Transcript
 from ocpp_ops.clock import Clock, Sleep
 from ocpp_ops.csms.central_system import CentralSystem
 from ocpp_ops.fleet.config import ChargerSpec
@@ -39,12 +41,17 @@ async def run_console(
     sleep: Sleep,
     write: Callable[[str], None],
     limits: Limits | None = None,
+    transcript: Path | None = None,
 ) -> None:
     """Detect, hand over, work: until cancelled. `message_log`: the CSMS's JSONL log;
-    `incident_log`: where the incident log is written; `write` prints a line."""
+    `incident_log`: where the incident log is written; `write` prints a line;
+    `transcript`: where the model's requests and replies are written, if given."""
     limits = limits or Limits()
     queue: asyncio.Queue[Incident] = asyncio.Queue()
-    with IncidentLog(incident_log, now, lambda event: write(describe(event))) as incidents:
+    with (
+        IncidentLog(incident_log, now, lambda event: write(describe(event))) as incidents,
+        _transcript(transcript) as written,
+    ):
         detector = Detector(
             list(specs),
             central_system.registry,
@@ -71,10 +78,21 @@ async def run_console(
             actor=f"agent:{model.name}",
         )
         system = system_prompt(runbooks, thresholds, limits.turns, limits.tokens, limits.seconds)
-        agent = Agent(build_server(operations), model, operations, incidents, system, now, limits)
+        agent = Agent(
+            build_server(operations), model, operations, incidents, system, now, limits, written
+        )
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(detector.run())
             tasks.create_task(agent.run(queue))
+
+
+@contextmanager
+def _transcript(path: Path | None) -> Iterator[Transcript | None]:
+    if path is None:
+        yield None
+        return
+    with Transcript(path) as transcript:
+        yield transcript
 
 
 def describe(event: IncidentEvent) -> str:
