@@ -164,8 +164,8 @@ The Week 4 comparison must show where an LLM agent helps and where it does not. 
   - escalations: writing a clear diagnosis for the technician.
 
 Consequences for Week 4:
-1. **A serious rule-based baseline**, written from this catalog, not a straw man. Otherwise an agent win means nothing.
-2. **Held-out faults**: scenarios the rules were not written for (two faults combined, or one from "Kept for later"), since new firmware bugs keep appearing in the field. They test whether the agent generalizes.
+1. **A serious level-1 script**, not a straw man: it applies the operator runbooks (`docs/runbooks/`) with fixed triggers, never this catalog's signatures, is tuned on the 20 development scenarios, then frozen before the first test-set run. Otherwise an agent win means nothing.
+2. **Held-out faults**: scenarios neither the script nor the agent was developed on: two faults combined, or one of the two held-out types, A5 (boot loop) and C6 (charge never starts), which are in none of the 20 development scenarios. New firmware bugs keep appearing in the field: they test whether the agent generalizes.
 3. **A third, hybrid arm**: rules first, the agent only for what the rules cannot classify. Likely the best on cost and reliability, and the closest to what an operator would deploy.
 
 ## No-fault scenarios (false-positive checks)
@@ -189,7 +189,8 @@ A scenario must always give the agent (or the rule-based baseline) something to 
 
 ## Kept for later
 
-- A3 reconnect loop, A5 boot rejected/pending loop, A6 clock drift (needs the charger to sync on boot), B6 reports Available with a cable plugged (needs TriggerMessage), C6 charge never starts after authorization.
+- A3 reconnect loop, A6 clock drift (needs the charger to sync on boot), B6 reports Available with a cable plugged (needs TriggerMessage).
+- **Held out for the week-4 test set** (to be built then; no runbook case, script rule or agent development may be written for them): A5 boot rejected/pending loop, C6 charge never starts after authorization.
 
 ## CSMS capabilities added for this catalog
 
