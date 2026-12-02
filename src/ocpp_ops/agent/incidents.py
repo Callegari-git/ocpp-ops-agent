@@ -51,6 +51,9 @@ class Event(StrEnum):
     ESCALATED = "escalated"
     CLOSED = "closed"
     REOPENED = "reopened"
+    # The symptom of an incident a human already has was seen again (a new episode of an
+    # intermittent problem): added as evidence, nobody is woken up for it.
+    SYMPTOM_SEEN = "symptom_seen"
 
 
 class Closure(StrEnum):
@@ -96,9 +99,16 @@ DETAILS: Mapping[Event, frozenset[str]] = {
     Event.ESCALATED: frozenset({"cause", "family", "diagnosis"}),
     Event.CLOSED: frozenset({"outcome", "summary", "check_again_at", "usage"}),
     Event.REOPENED: frozenset({"reason", "previous_outcome"}),
+    Event.SYMPTOM_SEEN: frozenset({"detail", "evidence"}),
 }
 # Events written through record(): the work between an opening and a closure.
-_WORK = frozenset(DETAILS) - {Event.OPENED, Event.ESCALATED, Event.CLOSED, Event.REOPENED}
+_WORK = frozenset(DETAILS) - {
+    Event.OPENED,
+    Event.ESCALATED,
+    Event.CLOSED,
+    Event.REOPENED,
+    Event.SYMPTOM_SEEN,
+}
 
 
 class IncidentEvent(BaseModel):
@@ -239,6 +249,18 @@ class IncidentLog:
         self._write(incident, Event.REOPENED, actor, reason=reason, previous_outcome=previous)
         return incident
 
+    def note_episode(
+        self, incident_id: str, detail: str, evidence: Mapping[str, Any], actor: str = "detector"
+    ) -> IncidentEvent:
+        """A new episode of a symptom whose incident a human already has (escalated or
+        handed over): one more line of evidence for them. The incident stays as it is."""
+        incident = self.get(incident_id)
+        if incident.status == Status.OPEN:
+            raise IncidentStateError(f"{incident_id} is open: somebody is working it")
+        return self._write(
+            incident, Event.SYMPTOM_SEEN, actor, detail=detail, evidence=dict(evidence)
+        )
+
     def record(self, incident_id: str, event: Event, actor: str, **details: Any) -> IncidentEvent:
         """One event of the work on an open incident (runbook chosen, evidence read, an
         action proposed / approved / refused / blocked / applied, a verification)."""
@@ -334,6 +356,7 @@ class Step(StrEnum):
 
     OPEN = "open"  # a new incident
     REOPEN = "reopen"  # the previous one, with its history
+    NOTE = "note"  # add the episode to the previous one as evidence, wake nobody
     SUPPRESS = "suppress"  # nothing: it is being handled, or was handed over
 
 
@@ -343,10 +366,13 @@ def on_symptom(previous: Incident | None, now: datetime, cleared_since: bool) ->
 
     - Open: somebody is on it.
     - Resolved, and it is there again within the hour: it was not resolved. Reopen.
-    - Escalated or handed over: a human has it. Nothing while the symptom lasts.
+    - Escalated or handed over: a human has it. Nothing while the symptom lasts. A new
+      episode (gone, then back: an intermittent problem) is added to the incident as
+      evidence for an hour, without waking anybody; after that hour, it reopens it.
     - No action needed: nothing while the symptom lasts, until the follow-up asked at the
       closure (check_again_at) is due.
-    - Gone, then back: a recurrence. Within the hour, reopen; later, a new incident.
+    - Resolved or no action needed, gone, then back: a recurrence. Within the hour,
+      reopen; later, a new incident.
     """
     if previous is None:
         return Step.OPEN
@@ -354,6 +380,11 @@ def on_symptom(previous: Incident | None, now: datetime, cleared_since: bool) ->
         return Step.SUPPRESS
     assert previous.closed_at is not None  # closed or handed over
     recent = now - previous.closed_at <= REOPEN_WITHIN
+    with_a_human = previous.status == Status.HANDED_OVER or previous.outcome == Closure.ESCALATED
+    if with_a_human:
+        if not cleared_since:
+            return Step.SUPPRESS
+        return Step.NOTE if recent else Step.REOPEN
     if cleared_since or previous.outcome == Closure.RESOLVED:
         return Step.REOPEN if recent else Step.OPEN
     if previous.check_again_at is not None and now >= previous.check_again_at:

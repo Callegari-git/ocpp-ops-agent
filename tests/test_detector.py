@@ -14,7 +14,7 @@ from ocpp.v16.enums import ChargePointStatus as S
 from fakes import HEARTBEAT_INTERVAL, FakeClock, running_csms, wait_until
 from manual_time import ManualTime
 from ocpp_ops.agent.detector import Detection, Detector, Observed, detect
-from ocpp_ops.agent.incidents import Closure, Incident, IncidentLog, Status, Symptom
+from ocpp_ops.agent.incidents import Closure, Event, Incident, IncidentLog, Status, Symptom
 from ocpp_ops.agent.thresholds import Thresholds
 from ocpp_ops.csms.registry import ENERGY_REGISTER, POWER, MeterReading, Registry, SampledValue
 from ocpp_ops.fleet.config import ChargerSpec, load_fleet
@@ -402,12 +402,27 @@ def test_escalated_nothing_while_it_lasts_then_a_recurrence_reopens(
 
     clock.advance(1800)
     assert detector.check() == []  # a technician has it
-    # It goes away, then comes back within the hour: the same incident again.
-    registry.record_status("CP_1", 2, S.available, E.no_error)
-    assert detector.check() == [] and not detector.present(incident.key)
-    registry.record_status("CP_1", 2, S.faulted, E.ground_failure)
-    assert detector.check() == [incident]
+
+    def episode(minutes_later: float) -> list[Incident]:
+        """It goes away, then comes back."""
+        registry.record_status("CP_1", 2, S.available, E.no_error)
+        assert detector.check() == [] and not detector.present(incident.key)
+        clock.advance(minutes_later * 60)
+        registry.record_status("CP_1", 2, S.faulted, E.ground_failure)
+        return detector.check()
+
+    # Within the hour: each new episode is one more line of evidence on the incident, and
+    # nobody is woken up. While an episode lasts, nothing more is written.
+    assert episode(5) == [] and episode(5) == []
+    clock.advance(60)
+    assert detector.check() == []
+    seen = [e for e in incident.events if e.event == Event.SYMPTOM_SEEN]
+    assert [e.details["detail"] for e in seen] == ["connector 2 Faulted (GroundFailure)"] * 2
+    assert incident.status == Status.CLOSED and raised == [incident]
+    # More than an hour after the escalation, a new episode reopens it.
+    assert episode(20) == [incident]
     assert incident.events[-1].details["previous_outcome"] == "escalated"
+    assert raised == [incident, incident]
 
 
 def test_no_action_needed_is_looked_at_again_when_the_follow_up_is_due(

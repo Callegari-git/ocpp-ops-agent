@@ -370,6 +370,11 @@ class Detector:
         step = on_symptom(previous, now, cleared)
         if step == Step.SUPPRESS:
             return None
+        if step == Step.NOTE and previous is not None:
+            # One line per episode: the next one counts once this one has been seen gone.
+            self._cleared.discard(previous.id)
+            self._log.note_episode(previous.id, detection.detail, detection.evidence)
+            return None
         if step == Step.REOPEN and previous is not None:
             self._cleared.discard(previous.id)
             incident = self._log.reopen(previous.id, detection.detail)
