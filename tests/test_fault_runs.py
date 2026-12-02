@@ -684,6 +684,25 @@ def test_escalation_families_carry_no_ground_truth() -> None:
         assert not _ENGINE_WORDS.search(family.value), family
 
 
+RUNBOOKS = sorted((Path(__file__).parent.parent / "docs" / "runbooks").glob("*.md"))
+
+
+def test_the_runbooks_are_there() -> None:
+    """A glob that finds nothing would make the guard below pass on nothing."""
+    assert len(RUNBOOKS) >= 8, [path.name for path in RUNBOOKS]
+
+
+@pytest.mark.parametrize("runbook", RUNBOOKS, ids=lambda path: path.stem)
+def test_runbooks_carry_no_ground_truth(runbook: Path) -> None:
+    """The agent reads the operator runbooks (docs/runbooks/) through a tool: written by
+    symptom, they must not name a catalog id, nor say that anything is planted. (Spec texts
+    are not compared, unlike for the CSMS surfaces: a runbook is named after a symptom,
+    and so are some catalog entries, e.g. "Connector stuck in Preparing".)"""
+    text = runbook.read_text(encoding="utf-8")
+    assert _FAULT_IDS.findall(text) == []
+    assert _ENGINE_WORDS.findall(text) == []
+
+
 # --- Quiet charger (N1) -------------------------------------------------------------------------
 
 
