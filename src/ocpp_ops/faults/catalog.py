@@ -760,9 +760,21 @@ class LeftUnavailable(Fault):
     # The maintenance it was set Unavailable for, booked from that moment: it ends long
     # before anyone notices the connector is still out (see N2).
     WINDOW_MINUTES = (20, 60)
+    # `window_minutes`: how long the booked maintenance lasts (drawn, unless given). A run
+    # of a few minutes in real time gives a short one, so the window has ended while
+    # somebody is still watching.
+    params = frozenset({"window_minutes"})
+
+    @classmethod
+    def check_params(cls, params: Mapping[str, str]) -> None:
+        super().check_params(params)
+        minutes = params.get("window_minutes", "1")
+        if not minutes.isdigit() or int(minutes) < 1:
+            raise ValueError("B5 window_minutes: a whole number of minutes, at least 1")
 
     def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
-        return {"window_minutes": str(rng.randint(*self.WINDOW_MINUTES))}
+        drawn = rng.randint(*self.WINDOW_MINUTES)
+        return {"window_minutes": params.get("window_minutes") or str(drawn)}
 
     def plan(self, due: datetime) -> list[MaintenanceWindow]:
         return [_maintenance(self, due, int(self.cause["window_minutes"]))]

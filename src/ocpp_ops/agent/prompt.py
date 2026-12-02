@@ -90,8 +90,8 @@ def _thresholds(t: Thresholds) -> str:
         ("Finishing too long", f"more than {t.finishing_s:g} s after the transaction ended"),
         (
             "Unavailable too long",
-            f"more than {t.unavailable_s:g} s, and more than {t.unavailable_s:g} s after the "
-            "end of its maintenance window",
+            f"more than {t.unavailable_s:g} s; with a maintenance window, more than "
+            f"{t.unavailable_after_window_s:g} s after its end",
         ),
         (
             "Transaction without a charging connector",

@@ -28,6 +28,10 @@ class Thresholds(BaseModel):
     # maintenance schedule says: telling planned work from a forgotten connector is the job
     # of whoever works the incident, with the schedule in hand.
     unavailable_s: float = Field(default=600, gt=0)
+    # ... and how long after the end of its maintenance window it counts as left out of
+    # service. Not used by the detector (it does not read the schedule): for whoever works
+    # the incident, who is told the values in force.
+    unavailable_after_window_s: float = Field(default=600, gt=0)
     # An active transaction on a connector that is not charging for longer than this (its
     # StopTransaction may still be on its way).
     orphan_transaction_s: float = Field(default=300, gt=0)
@@ -56,6 +60,7 @@ class Thresholds(BaseModel):
             offline_grace_s=60,
             finishing_s=120,
             unavailable_s=120,
+            unavailable_after_window_s=30,
             orphan_transaction_s=60,
             flapping_window_s=600,
         )
