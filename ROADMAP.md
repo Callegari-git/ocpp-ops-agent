@@ -134,13 +134,32 @@ Show, with public code and measured numbers, that an AI agent can run real charg
 - [ ] Docker setup for one-command demo
 - [ ] Portfolio page
 
+## V2: web operator console (after v1)
+
+**Starts after the v1 release (tag `v1.0.0`).** v1 ships with the terminal console, the results table and the article; nothing below goes into v1.
+
+**Goal:** show the agent at work, not only the chargers. A plain dashboard of chargers is commonplace; the operator console around the agent is what is specific to this project.
+
+- [ ] Database: PostgreSQL for chargers, connectors, transactions, incidents and evaluation runs. The JSONL logs stay the audit source; the database serves the UI's queries
+- [ ] Backend: FastAPI (REST, plus WebSocket or SSE for live updates)
+- [ ] Frontend: React + TypeScript
+  - [ ] Live grid or map of the chargers and connectors
+  - [ ] Incident timeline from the incident log: symptom, runbook chosen, evidence read, actions, guardrails triggered, verification, closure, cost
+  - [ ] Approval in the browser (Approve / Decline): a third implementation of the `Approver` interface, next to the console prompt and the simulated approver
+  - [ ] Week-4 results: the three-arm table, each run can be opened
+- [ ] Public online demo: the simulator runs live with the level-1 script; the agent's incidents are replayed from recorded logs, so a visitor never triggers paid API calls. The live agent stays for local demos
+- [ ] End-to-end tests of the UI (tool chosen then; new dependencies are asked for first, as always)
+- [ ] Article or LinkedIn post at the V2 release
+
+**Workflow from V2 on:** short-lived feature branches from `main` (for example `v2/database`, `v2/api`, `v2/web-console`), one pull request each with a description and screenshots, merged only with green CI. `main` is protected (no direct push).
+
 ---
 
 ## Out of scope (v1)
 
 - OCPP 2.0.1
-- Web UI or dashboard (terminal + results table only)
-- Real database (in-memory / SQLite only)
+- Web UI or dashboard (terminal + results table only; planned for V2, see "V2: web operator console")
+- Real database (in-memory / SQLite only; PostgreSQL in V2)
 - TLS, security profiles, authentication
 - Smart charging, reservations, firmware updates, OCPI
 - Real hardware
@@ -305,6 +324,7 @@ Show, with public code and measured numbers, that an AI agent can run real charg
 | 2026-12-01 | **First end-to-end version: A1, B1, B5 and N2, run with both Claude Haiku 5.5 (`claude-haiku-5-5`) and Claude Sonnet 5.5 (`claude-sonnet-5-5`) from the start** | One configuration fix, one Reset with approval, one maintenance look-alike pair (act / do not act): the whole path with few scenarios. Two models from day one keep the prompt and the tools from being tuned to one |
 | 2026-12-01 | **Tool results are bounded:** about 2,000 tokens at most per result; message history is filtered (charger, connector, message type, time window) and defaults to the last 20 messages; a result always says what it cut ("143 messages, 20 shown") | Keeps requests under 100K tokens and the cost per incident predictable; saying what was cut lets the agent ask for more instead of reasoning on a silent truncation |
 | 2026-12-01 | **Reopening (week 3):** same charger, same connector, same symptom family, within 1 hour (run clock) of the resolution, reopens the previous incident instead of opening a new one; the agent sees what was already tried | A problem that comes back was not resolved (a firmware that undoes a fix, a flapping connector): the history is the evidence that tells it from a first occurrence |
+| 2026-12-01 | **V2 = a web operator console, after the v1 release:** PostgreSQL, FastAPI, React + TypeScript; incident timeline, approval in the browser (a third `Approver`), results explorer; a public demo that replays recorded agent incidents. Developed on feature branches merged through pull requests with required CI | v1 shows the agent, the evaluation and async Python, not the usual web stack. A dashboard of chargers alone is commonplace; the console around the agent is not. A public demo must never spend API credits for its visitors |
 
 ## Open questions
 
