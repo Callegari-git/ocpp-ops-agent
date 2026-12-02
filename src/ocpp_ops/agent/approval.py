@@ -22,6 +22,9 @@ from ocpp_ops.clock import Sleep
 
 # How long a request waits for its answer before the requester is told there was none.
 APPROVAL_TIMEOUT_S = 300.0
+# How the incident log marks the approver of a request that got no answer: nobody judged
+# it, so it is left out of the share of correct approval requests.
+NO_ANSWER_MARK = "(no answer)"
 
 
 class Answer(StrEnum):

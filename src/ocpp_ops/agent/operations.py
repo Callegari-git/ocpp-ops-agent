@@ -27,6 +27,7 @@ from ocpp.v16.enums import AvailabilityType, ResetType
 
 from ocpp_ops.agent.approval import (
     APPROVAL_TIMEOUT_S,
+    NO_ANSWER_MARK,
     Answer,
     ApprovalRequest,
     Approver,
@@ -143,11 +144,14 @@ class Operations:
         self._now = now
         self._sleep = sleep
         self._runbooks = runbooks
-        self._actor = actor
+        self.actor = actor
         self._approval_timeout_s = approval_timeout_s
         self._reboot_wait_s = reboot_wait_s
         # Seconds each incident spent waiting for a human: not counted in its time limit.
         self.approval_wait_s: dict[str, float] = defaultdict(float)
+        # What the work on an incident has cost so far (turns, tokens...), for its closure.
+        # Whoever works the incidents sets it (the agent loop); nothing by default.
+        self.usage_of: Callable[[str], Mapping[str, Any]] = lambda incident_id: {}
 
     # --- Reads: free, bounded, on record ---
 
@@ -348,7 +352,8 @@ class Operations:
         again = None
         if check_again_in_minutes is not None:
             again = timedelta(minutes=max(1.0, min(float(check_again_in_minutes), 24 * 60)))
-        self._incidents.close(incident.id, self._actor, closure, summary, again)
+        usage = self.usage_of(incident.id)
+        self._incidents.close(incident.id, self.actor, closure, summary, again, usage)
         return {"outcome": "closed", "as": closure.value}
 
     # --- Actions: guardrails, approval, the CSMS, the record ---
@@ -474,7 +479,7 @@ class Operations:
 
         async def send() -> str:
             self._csms.escalate(charger_id, chosen, diagnosis, connector_id)
-            self._incidents.escalate(incident.id, self._actor, chosen.value, diagnosis)
+            self._incidents.escalate(incident.id, self.actor, chosen.value, diagnosis)
             return "recorded"
 
         parameters = {"family": chosen.value, "connector_id": connector_id}
@@ -573,7 +578,7 @@ class Operations:
 
     def _refused(self, incident: Incident, name: str, answer: Answer) -> View:
         if answer == Answer.NO_ANSWER:
-            approver = f"{self._approver.name} (no answer)"
+            approver = f"{self._approver.name} {NO_ANSWER_MARK}"
             self._record(incident, Event.ACTION_REFUSED, action=name, approver=approver)
             waited = f"{self._approval_timeout_s:g} s"
             return {
@@ -672,7 +677,7 @@ class Operations:
         return incident
 
     def _record(self, incident: Incident, event: Event, **details: Any) -> IncidentEvent:
-        return self._incidents.record(incident.id, event, self._actor, **details)
+        return self._incidents.record(incident.id, event, self.actor, **details)
 
 
 # --- Reading an incident's record -------------------------------------------------------------

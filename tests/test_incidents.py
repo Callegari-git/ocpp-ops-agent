@@ -22,6 +22,7 @@ from ocpp_ops.agent.incidents import (
     Status,
     Step,
     Symptom,
+    fold,
     on_symptom,
     read_incident_log,
 )
@@ -159,16 +160,21 @@ def test_an_escalation_is_closed_as_escalated_a_handover_is_not_a_closure(
         "cause": "decision",
         "family": "connector hardware failure",
         "diagnosis": "GroundFailure for 20 min",
+        "usage": {},
     }
 
     limited = _open(log, ("CP_2", None, Symptom.HEARTBEAT))
-    log.hand_over(limited.id, "system", EscalationCause.TURN_LIMIT, "15 turns, no conclusion")
+    spent = {"turns": 15, "tokens": 120_000}
+    log.hand_over(
+        limited.id, "system", EscalationCause.TURN_LIMIT, "15 turns, no conclusion", spent
+    )
     assert (limited.status, limited.outcome) == (Status.HANDED_OVER, None)
     assert [e.event for e in limited.events] == [Event.OPENED, Event.ESCALATED]  # no "closed"
     assert limited.events[-1].details == {
         "cause": "turn limit",
         "family": None,
         "diagnosis": "15 turns, no conclusion",
+        "usage": spent,
     }
     with pytest.raises(IncidentStateError, match="goes through escalate"):
         log.hand_over(decided.id, "system", EscalationCause.DECISION, "x")
@@ -205,6 +211,32 @@ def test_an_episode_is_added_to_an_incident_a_human_has(log: IncidentLog) -> Non
         "detail": "connector 2 Faulted (GroundFailure)",
         "evidence": {"status": "Faulted"},
     }
+
+
+def test_the_file_folds_back_into_the_same_incidents(log: IncidentLog, clock: FakeClock) -> None:
+    """The evaluation reads the file, not the run's memory: both must tell the same story."""
+    resolved = _open(log)
+    clock.advance(30)
+    log.close(resolved.id, AGENT, Closure.RESOLVED, "fixed")
+    log.reopen(resolved.id, "back")
+    planned = _open(log, ("CP_2", 1, Symptom.UNAVAILABLE))
+    log.close(planned.id, AGENT, Closure.NO_ACTION_NEEDED, "planned", timedelta(minutes=30))
+    escalated = _open(log, ("CP_3", 2, Symptom.FAULTED))
+    log.escalate(escalated.id, AGENT, "connector hardware failure", "GroundFailure")
+    log.close(escalated.id, AGENT, Closure.ESCALATED, "technician")
+    log.note_episode(escalated.id, "again", {})
+    limited = _open(log, ("CP_4", None, Symptom.HEARTBEAT))
+    log.hand_over(limited.id, "system", EscalationCause.TOKEN_LIMIT, "out of budget")
+
+    assert fold(read_incident_log(log.path)) == log.incidents()
+
+
+def test_a_listener_hears_every_event(tmp_path: Path, clock: FakeClock) -> None:
+    heard: list[str] = []
+    with IncidentLog(tmp_path / "heard.jsonl", clock, lambda e: heard.append(e.event.value)) as log:
+        incident = _open(log)
+        log.close(incident.id, AGENT, Closure.NO_ACTION_NEEDED, "nothing wrong")
+    assert heard == ["opened", "closed"]
 
 
 def test_record_is_for_the_work_events_only(log: IncidentLog) -> None:

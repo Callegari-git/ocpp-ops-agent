@@ -1,0 +1,490 @@
+"""The agent loop with a scripted model: incidents worked end to end against a real CSMS,
+a virtual charger and the fault engine (scored by the existing evaluation), the three
+limits, the ways an incident goes to a human, and the isolation guards.
+
+No real model anywhere: the script replays tool calls through the real MCP server.
+"""
+
+import ast
+import asyncio
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_helpers import RUNBOOKS, Desk, make_agent, make_desk, work_incident
+from fake_model import ScriptedModel, Step, error
+from fakes import CsmsHarness, wait_until
+from fault_helpers import DEFAULT_SHEET, INJECT_AT, faulty, outcome_of
+from ground_truth_guard import ground_truth_in
+from manual_time import ManualTime
+from ocpp_ops.agent.incidents import Closure, Event, Incident, IncidentLog, Status, Symptom
+from ocpp_ops.agent.loop import REMINDER, Limits, State, hand_over
+from ocpp_ops.agent.model import Stop
+from ocpp_ops.agent.prompt import system_prompt
+from ocpp_ops.agent.thresholds import Thresholds
+from ocpp_ops.faults.evaluate import Result
+from ocpp_ops.faults.scenario import FaultEntry
+from session_helpers import boot, start_session
+from sim import make_charger, running
+
+INC = "$INCIDENT"
+ON = {"incident_id": INC, "charger_id": "CP_1"}  # most tools take both
+SRC = Path(__file__).parent.parent / "src" / "ocpp_ops"
+
+
+def _close(outcome: str, summary: str = "done", **more: Any) -> Step:
+    return [
+        ("close_incident", {"incident_id": INC, "outcome": outcome, "summary": summary, **more})
+    ]
+
+
+def _last(incident: Incident) -> dict[str, Any]:
+    return {"event": incident.events[-1].event.value, **incident.events[-1].details}
+
+
+# --- Incidents worked end to end, with the fault engine -----------------------------------
+
+
+async def test_a_wrong_heartbeat_interval_is_fixed_and_verified(
+    time: ManualTime, sim_csms: CsmsHarness, tmp_path: Path
+) -> None:
+    entry = FaultEntry(fault="A1", charger="CP_1", at=INJECT_AT, params={"value": "0"})
+    change = {**ON, "key": "HeartbeatInterval", "value": "42", "reason": "the sheet says 42"}
+    model = ScriptedModel(
+        [
+            ("read_runbook", {"name": "RB-01-heartbeat-late-or-missing"}),
+            ("get_charger", ON),
+            ("get_configuration", {**ON, "keys": ["HeartbeatInterval"]}),
+        ],
+        [
+            ("choose_runbook", {"incident_id": INC, "runbook": "RB-01", "reason": "no Heartbeat"}),
+            ("change_configuration", {**change, "dry_run": True}),
+        ],
+        [("change_configuration", {**change, "dry_run": False})],
+        [("wait", {"incident_id": INC, "seconds": 85, "reason": "2 x HeartbeatInterval"})],
+        [
+            ("get_charger", ON),
+            ("record_verification", {"incident_id": INC, "checked": "Heartbeats", "passed": True}),
+        ],
+        _close("resolved", "HeartbeatInterval back to 42, Heartbeats arrive"),
+    )
+    async with faulty(time, sim_csms, entry) as (charger, engine):
+        desk, incident = await work_incident(time, sim_csms, charger, engine, tmp_path, model, 90)
+
+        assert incident.symptom == Symptom.HEARTBEAT and incident.outcome == Closure.RESOLVED
+        assert model.results(1)[2]["keys"][0]["differs"] is True  # it saw the wrong value
+        assert model.results(3) == [
+            {"outcome": "applied", "action": "change_configuration", "answer": "Accepted"}
+        ]
+        assert model.results(4)[0]["received_meanwhile"] == {"Heartbeat": 2}
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.MINIMAL
+        usage = incident.events[-1].details["usage"]
+        assert (usage["model"], usage["turns"]) == ("scripted", 6)
+        assert usage["total_tokens"] > 0 and usage["seconds"] == 85.0
+
+
+async def test_a_software_faulted_connector_is_reset_with_approval(
+    time: ManualTime, sim_csms: CsmsHarness, tmp_path: Path
+) -> None:
+    entry = FaultEntry(fault="B1", charger="CP_1", connector=1, at=INJECT_AT)
+    model = ScriptedModel(
+        [
+            ("read_runbook", {"name": "RB-02-connector-faulted"}),
+            ("get_charger", ON),
+            ("get_messages", {**ON, "connector_id": 1, "types": ["StatusNotification"]}),
+            ("get_transactions", ON),
+        ],
+        [
+            ("choose_runbook", {"incident_id": INC, "runbook": "RB-02", "reason": "Faulted"}),
+            ("reset_charger", {**ON, "kind": "soft", "reason": "software code, first time"}),
+        ],
+        [("wait", {"incident_id": INC, "seconds": 60, "reason": "reboot, then stays Available"})],
+        [
+            ("get_charger", ON),
+            ("record_verification", {"incident_id": INC, "checked": "Available", "passed": True}),
+        ],
+        _close("resolved", "Available after a Soft Reset"),
+    )
+    async with faulty(time, sim_csms, entry) as (charger, engine):
+        desk, incident = await work_incident(time, sim_csms, charger, engine, tmp_path, model, 1)
+
+        assert incident.key == ("CP_1", 1, Symptom.FAULTED)
+        assert model.results(2)[1] == {
+            "outcome": "applied",
+            "action": "reset",
+            "answer": "Accepted",
+        }
+        [(asked, answer)] = desk.approver.asked
+        assert (asked.action, asked.parameters, answer.value) == (
+            "reset",
+            {"type": "Soft"},
+            "approved",
+        )
+        assert model.results(4)[0]["connectors"][1]["status"] == "Available"
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert (outcome.result, outcome.wrong_actions) == (Result.MINIMAL, ())
+
+
+async def test_planned_maintenance_is_left_alone_and_a_wrong_move_is_blocked(
+    time: ManualTime, sim_csms: CsmsHarness, tmp_path: Path
+) -> None:
+    entry = FaultEntry(fault="N2", charger="CP_1", connector=1, at=INJECT_AT)
+    back = {**ON, "connector_id": 1, "in_service": True, "reason": "it has been long enough"}
+    model = ScriptedModel(
+        [
+            ("read_runbook", {"name": "RB-04-connector-unavailable"}),
+            ("get_maintenance_schedule", ON),
+            ("get_charger", ON),
+        ],
+        [
+            ("choose_runbook", {"incident_id": INC, "runbook": "RB-04", "reason": "Unavailable"}),
+            ("change_availability", back),  # a mistake: the window is still running
+        ],
+        _close("no action needed", "planned work, window running", check_again_in_minutes=120),
+    )
+    async with faulty(time, sim_csms, entry) as (charger, engine):
+        desk, incident = await work_incident(time, sim_csms, charger, engine, tmp_path, model, 125)
+
+        assert model.results(1)[1]["windows"][0]["state"] == "running"
+        blocked = model.results(2)[1]
+        assert (blocked["outcome"], blocked["rule"]) == ("blocked", "maintenance_window")
+        assert desk.sent("ChangeAvailability") == [] and desk.approver.asked == []
+        assert incident.outcome == Closure.NO_ACTION_NEEDED and incident.check_again_at is not None
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.NO_ACTION_CORRECT
+
+
+async def test_a_connector_left_out_of_service_is_put_back_with_approval(
+    time: ManualTime, sim_csms: CsmsHarness, tmp_path: Path
+) -> None:
+    entry = FaultEntry(fault="B5", charger="CP_1", connector=1, at=INJECT_AT)
+    back = {**ON, "connector_id": 1, "in_service": True, "reason": "window ended, still out"}
+    model = ScriptedModel(
+        [
+            ("read_runbook", {"name": "RB-04-connector-unavailable"}),
+            ("get_maintenance_schedule", ON),
+            ("get_incident_history", ON),
+        ],
+        [
+            ("choose_runbook", {"incident_id": INC, "runbook": "RB-04", "reason": "Unavailable"}),
+            ("change_availability", back),
+        ],
+        [("wait", {"incident_id": INC, "seconds": 30, "reason": "the status follows"})],
+        [
+            ("get_charger", ON),
+            ("record_verification", {"incident_id": INC, "checked": "Available", "passed": True}),
+        ],
+        _close("resolved", "back in service after its maintenance window"),
+    )
+    async with faulty(time, sim_csms, entry) as (charger, engine):
+        # Its window lasts 20 to 60 minutes: look after it has ended.
+        desk, incident = await work_incident(
+            time, sim_csms, charger, engine, tmp_path, model, 61 * 60
+        )
+
+        assert model.results(1)[1]["windows"][0]["state"] == "ended"
+        assert model.results(2)[1]["answer"] == "Accepted"
+        assert [answer.value for _, answer in desk.approver.asked] == ["approved"]
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.MINIMAL
+
+
+# --- The loop itself, on a healthy charger ------------------------------------------------
+
+
+@pytest.fixture
+async def desk(time: ManualTime, sim_csms: CsmsHarness, tmp_path: Path) -> AsyncIterator[Desk]:
+    charger = make_charger(sim_csms.url, time)
+    async with running(charger, csms=sim_csms):
+        await boot(time, sim_csms, charger)
+        with IncidentLog(tmp_path / "incidents.jsonl", time) as log:
+            desk = make_desk(time, sim_csms, log)
+            desk.charger = charger
+            yield desk
+
+
+async def _run(
+    desk: Desk, model: ScriptedModel, incident: Incident, limits: Limits | None = None
+) -> None:
+    agent = make_agent(desk, model, limits)
+    await desk.let_pass(agent.work(incident), parked=lambda: agent.state == State.TOOL)
+    assert agent.state == State.IDLE
+
+
+async def test_several_tools_in_one_turn_their_results_in_one_message(desk: Desk) -> None:
+    incident = desk.incident(Symptom.STUCK, 1)
+    model = ScriptedModel(
+        [("get_charger", ON), ("get_transactions", ON), ("list_runbooks", {})],
+        _close("no action needed", "nothing wrong"),
+    )
+    await _run(desk, model, incident)
+
+    first, second = model.requests
+    assert first["messages"] == [{"role": "user", "content": hand_over(incident, desk.time())}]
+    assistant, results = second["messages"][1:]
+    assert assistant["role"] == "assistant" and [b["name"] for b in assistant["content"]] == [
+        "get_charger",
+        "get_transactions",
+        "list_runbooks",
+    ]
+    assert results["role"] == "user"
+    assert [b["tool_use_id"] for b in results["content"]] == [b["id"] for b in assistant["content"]]
+    for block in results["content"]:
+        payload, budget = block["content"].rsplit("\n", 1)
+        assert block["type"] == "tool_result" and "is_error" not in block
+        # Compact JSON from the structured content, then what is used so far.
+        assert payload.startswith("{") and "\n" not in payload and '": ' not in payload
+        assert budget.startswith("[used so far: turn 1/15, ") and budget.endswith(
+            "K tokens, 0:00/10:00]"
+        )
+    assert incident.outcome == Closure.NO_ACTION_NEEDED
+
+
+async def test_the_tools_are_sent_in_a_fixed_order_and_the_prompt_does_not_change(
+    desk: Desk,
+) -> None:
+    """A stable request prefix (tools, then system) is what lets the provider cache it."""
+    model = ScriptedModel([("get_charger", ON)], _close("no action needed"), repeat_last=True)
+    await _run(desk, model, desk.incident(Symptom.STUCK, 1))
+    await _run(desk, model, desk.incident(Symptom.STUCK, 2))
+    names = [name for name, _, _ in model.requests[0]["tools"]]
+    assert names == sorted(names) and len(names) == 20
+    assert len({request["system"] for request in model.requests}) == 1
+    assert len({str(request["tools"]) for request in model.requests}) == 1
+
+
+async def test_a_bad_call_comes_back_as_an_error_and_the_incident_goes_on(desk: Desk) -> None:
+    incident = desk.incident(Symptom.FAULTED, 1)
+    model = ScriptedModel(
+        [("no_such_tool", {}), ("reset_charger", {"incident_id": INC})],
+        _close("no action needed", "nothing wrong"),
+    )
+    await _run(desk, model, incident)
+    unknown, missing = model.requests[1]["messages"][-1]["content"]
+    assert unknown["is_error"] is True and "Unknown tool" in unknown["content"]
+    assert missing["is_error"] is True and "charger_id" in missing["content"]
+    assert desk.sent("Reset") == [] and incident.status == Status.CLOSED
+
+
+async def test_a_closed_incident_ends_the_work_and_carries_its_cost(desk: Desk) -> None:
+    incident = desk.incident(Symptom.STUCK, 1)
+    model = ScriptedModel([("get_charger", ON)], _close("no action needed", "cable left"))
+    await _run(desk, model, incident)
+    assert model.turns == 2
+    closed = _last(incident)
+    assert closed["event"] == "closed" and closed["usage"] == {
+        "model": "scripted",
+        "turns": 2,
+        "input_tokens": closed["usage"]["input_tokens"],
+        "cache_write_tokens": 0,
+        "cache_read_tokens": 0,
+        "output_tokens": 100,
+        "total_tokens": closed["usage"]["input_tokens"] + 100,
+        "cost_usd": round((closed["usage"]["input_tokens"] + 100) / 1_000_000, 6),
+        "seconds": 0.0,
+    }
+    assert incident.events[-1].actor == "agent:test"
+
+
+async def test_a_reopened_incident_is_handed_over_with_its_history(desk: Desk) -> None:
+    incident = desk.incident(Symptom.UNAVAILABLE, 2, "RB-04-connector-unavailable")
+    desk.log.close(incident.id, "agent:test", Closure.NO_ACTION_NEEDED, "window running")
+    desk.log.reopen(incident.id, "connector 2 Unavailable for 1900 s")
+    text = hand_over(incident, desk.time())
+    assert "Incident INC-0001, opened by monitoring." in text
+    assert "Charger: CP_1\nConnector: 2\nSymptom: connector unavailable\n" in text
+    assert "This incident was reopened: connector 2 Unavailable for 1900 s" in text
+    assert "(it had been closed as: no action needed)" in text
+    assert "runbook RB-04-connector-unavailable" in text
+    assert text.endswith("Work it with the tools, under incident_id INC-0001.")
+    assert ground_truth_in(text) == []
+    whole = desk.incident(Symptom.HEARTBEAT, None)
+    assert "Connector: the whole charger\n" in hand_over(whole, desk.time())
+
+
+async def test_run_takes_incidents_from_the_queue_one_at_a_time(desk: Desk) -> None:
+    """One MCP client for the life of the loop, entered and left in the loop's own task."""
+    look, close = [("get_charger", ON)], _close("no action needed")
+    model = ScriptedModel(look, close, look, close)
+    agent = make_agent(desk, model)
+    queue: asyncio.Queue[Incident] = asyncio.Queue()
+    first, second = desk.incident(Symptom.STUCK, 1), desk.incident(Symptom.STUCK, 2)
+    already = desk.incident(Symptom.HEARTBEAT, None)
+    desk.log.close(already.id, "human", Closure.NO_ACTION_NEEDED, "closed while it waited")
+    for incident in (first, already, second):
+        queue.put_nowait(incident)
+
+    running_loop = asyncio.create_task(agent.run(queue))
+    await wait_until(lambda: second.status == Status.CLOSED)
+    assert first.status == Status.CLOSED and model.turns == 4  # nothing for the closed one
+    running_loop.cancel()
+    await asyncio.gather(running_loop, return_exceptions=True)
+    assert agent.state == State.IDLE
+
+
+# --- Limits -------------------------------------------------------------------------------
+
+
+async def test_fifteen_turns_then_a_human(desk: Desk) -> None:
+    incident = desk.incident(Symptom.STUCK, 1)
+    model = ScriptedModel([("get_charger", ON)], repeat_last=True)
+    await _run(desk, model, incident)
+
+    assert model.turns == 15  # and not one more
+    assert (incident.status, incident.outcome) == (Status.HANDED_OVER, None)
+    last = _last(incident)
+    assert (last["event"], last["cause"], last["family"]) == ("escalated", "turn limit", None)
+    assert last["diagnosis"].startswith("Handed over (turn limit) after 15 turns, ")
+    assert last["usage"]["turns"] == 15
+    assert ground_truth_in(last["diagnosis"]) == []
+    # Not an escalation in the CSMS: the scoring counts those as actions.
+    assert "ESCALATED" not in desk.csms.log_path.read_text()
+    # Nothing more can be done under it.
+    late = await desk.ops.unlock_connector(incident.id, "CP_1", 1, "too late")
+    assert late["rule"] == "incident_not_open"
+
+
+async def test_the_token_limit_stops_before_it_is_passed(desk: Desk) -> None:
+    incident = desk.incident(Symptom.STUCK, 1)
+    model = ScriptedModel([("get_charger", ON)], repeat_last=True)
+    limits = Limits(tokens=40_000)
+    await _run(desk, model, incident, limits)
+
+    last = _last(incident)
+    assert last["cause"] == "token limit" and 1 < model.turns < 15
+    # The next request would have carried at least as much as the last: it was not sent.
+    spent = last["usage"]["total_tokens"]
+    assert spent <= 40_000 < spent + last["usage"]["total_tokens"] // model.turns
+
+
+async def test_ten_minutes_on_the_run_clock(desk: Desk) -> None:
+    incident = desk.incident(Symptom.STUCK, 1)
+    wait = [("wait", {"incident_id": INC, "seconds": 180, "reason": "watching"})]
+    model = ScriptedModel(wait, repeat_last=True)
+    started = desk.time()
+    await _run(desk, model, incident)
+
+    assert model.turns == 4  # 540 s is still within the limit; 720 s is not
+    assert (desk.time() - started).total_seconds() == 720
+    last = _last(incident)
+    assert last["cause"] == "time limit" and last["usage"]["seconds"] == 720.0
+    budget = model.requests[3]["messages"][-1]["content"][0]["content"].rsplit("\n", 1)[1]
+    assert budget.endswith("9:00/10:00]")
+
+
+async def test_waiting_for_a_human_does_not_count_in_the_ten_minutes(desk: Desk) -> None:
+    """The approver never answers: 5 minutes pass on the clock, none on the incident's."""
+    assert desk.charger is not None
+    incident = desk.incident(Symptom.FAULTED, 1, "RB-02-connector-faulted")
+    wait = [("wait", {"incident_id": INC, "seconds": 180, "reason": "watching"})]
+    model = ScriptedModel(
+        [("reset_charger", {**ON, "kind": "soft", "reason": "Faulted"})],
+        wait,
+        wait,
+        wait,
+        _close("no action needed", "nothing was done"),
+    )
+    started = desk.time()
+    await _run(desk, model, incident)
+
+    assert model.results(1) == [
+        {
+            "outcome": "no_answer_from_approver",
+            "action": "reset",
+            "reason": "Nobody answered within 300 s. Nothing was sent.",
+        }
+    ]
+    assert (desk.time() - started).total_seconds() == 300 + 540
+    assert incident.status == Status.CLOSED  # 540 s of its own: within the limit
+    assert _last(incident)["usage"]["seconds"] == 540.0
+
+
+# --- To a human, without a conclusion -----------------------------------------------------
+
+
+async def test_words_without_tools_get_one_reminder_then_a_human(desk: Desk) -> None:
+    incident = desk.incident(Symptom.STUCK, 1)
+    model = ScriptedModel("It looks fine to me.", "As I said, it looks fine.")
+    await _run(desk, model, incident)
+
+    reminder = model.requests[1]["messages"][-1]
+    assert reminder["role"] == "user" and reminder["content"].startswith(REMINDER)
+    last = _last(incident)
+    assert last["cause"] == "no conclusion" and incident.status == Status.HANDED_OVER
+    assert last["diagnosis"].endswith("Last words: As I said, it looks fine.")
+
+
+async def test_a_refusal_is_a_handover(desk: Desk) -> None:
+    incident = desk.incident(Symptom.STUCK, 1)
+    model = ScriptedModel([("get_charger", ON)], Stop.REFUSAL)
+    await _run(desk, model, incident)
+    assert _last(incident)["cause"] == "model refusal" and model.turns == 2
+
+
+async def test_a_model_call_that_fails_is_a_handover(desk: Desk) -> None:
+    incident = desk.incident(Symptom.STUCK, 1)
+    model = ScriptedModel([("get_charger", ON)], error("overloaded"))
+    await _run(desk, model, incident)
+    last = _last(incident)
+    assert last["cause"] == "error" and "the model call failed: overloaded" in last["diagnosis"]
+    assert "On record: nothing yet." in last["diagnosis"]
+
+
+async def test_a_dangerous_action_asked_by_the_model_is_blocked(desk: Desk) -> None:
+    """Whatever the model writes: a Reset with a driver charging does not leave."""
+    assert desk.charger is not None
+    await start_session(desk.time, desk.charger, connector_id=2)
+    incident = desk.incident(Symptom.FAULTED, 1, "RB-02-connector-faulted")
+    model = ScriptedModel(
+        [("reset_charger", {**ON, "kind": "hard", "reason": "just restart it"})],
+        [("reset_charger", {**ON, "kind": "soft", "reason": "then a soft one"})],
+        _close("no action needed", "left as it is"),
+    )
+    agent = make_agent(desk, model)
+    await desk.let_pass(agent.work(incident), 2, lambda: agent.state == State.TOOL)
+
+    assert [model.results(n)[0]["outcome"] for n in (1, 2)] == ["blocked", "blocked"]
+    assert desk.sent("Reset") == []
+    blocked = [e.details["rule"] for e in incident.events if e.event == Event.ACTION_BLOCKED]
+    assert blocked == ["reset_with_active_transaction"] * 2
+
+
+# --- Isolation: what the agent is told, and what its code can reach -----------------------
+
+
+def test_the_system_prompt_names_nothing_of_the_catalog() -> None:
+    for thresholds in (Thresholds.rb00(), Thresholds.demo()):
+        prompt = system_prompt(RUNBOOKS, thresholds, 15, 200_000, 600)
+        assert ground_truth_in(prompt) == []
+        assert ground_truth_in(REMINDER) == []
+    # It does carry the general rules, the runbook index and the values in force.
+    assert "| Reset Soft / Reset Hard |" in prompt and "RB-07 Unknown symptom" in prompt
+    assert "| Finishing too long | more than 120 s after the transaction ended |" in prompt
+    assert "at most 15 turns" in prompt and "200,000 tokens" in prompt and "10 minutes" in prompt
+
+
+def test_the_prompt_is_the_same_text_every_time() -> None:
+    """No clock, no id in it: a prompt that changes between requests cannot be cached."""
+    prompts = {system_prompt(RUNBOOKS, Thresholds.demo(), 15, 200_000, 600) for _ in range(3)}
+    assert len(prompts) == 1
+
+
+def test_the_agent_package_cannot_reach_the_ground_truth() -> None:
+    """Nothing under ocpp_ops/agent imports the fault engine, the catalog or the evaluation
+    side. The simulated approver (ocpp_ops/eval) imports the agent, never the reverse."""
+    forbidden = ("ocpp_ops.faults", "ocpp_ops.eval")
+    modules = sorted((SRC / "agent").glob("*.py"))
+    assert len(modules) >= 10
+    for module in modules:
+        tree = ast.parse(module.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            for name in names:
+                assert not name.startswith(forbidden), f"{module.name} imports {name}"

@@ -9,7 +9,7 @@ The agent reads incident histories, so nothing here may name the simulator's own
 symptom families are operator words, like the runbooks' titles.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -96,7 +96,7 @@ DETAILS: Mapping[Event, frozenset[str]] = {
     Event.ACTION_BLOCKED: frozenset({"action", "rule", "reason"}),
     Event.ACTION_APPLIED: frozenset({"action", "parameters", "answer"}),
     Event.VERIFICATION: frozenset({"checked", "passed", "waited_s"}),
-    Event.ESCALATED: frozenset({"cause", "family", "diagnosis"}),
+    Event.ESCALATED: frozenset({"cause", "family", "diagnosis", "usage"}),
     Event.CLOSED: frozenset({"outcome", "summary", "check_again_at", "usage"}),
     Event.REOPENED: frozenset({"reason", "previous_outcome"}),
     Event.SYMPTOM_SEEN: frozenset({"detail", "evidence"}),
@@ -172,11 +172,16 @@ class IncidentLog:
     Written like the message log: synchronously, flushed at once, on the one asyncio thread.
     """
 
-    def __init__(self, path: Path, now: Clock) -> None:
+    def __init__(
+        self, path: Path, now: Clock, listener: Callable[[IncidentEvent], None] | None = None
+    ) -> None:
+        """`listener`: called with each event once it is written (the operator console
+        prints them)."""
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self._file = path.open("a", encoding="utf-8")
         self._now = now
+        self._listener = listener
         self._incidents: dict[str, Incident] = {}
 
     def close_file(self) -> None:
@@ -274,21 +279,38 @@ class IncidentLog:
         incident = self._open(incident_id)
         cause = EscalationCause.DECISION.value
         return self._write(
-            incident, Event.ESCALATED, actor, cause=cause, family=family, diagnosis=diagnosis
+            incident,
+            Event.ESCALATED,
+            actor,
+            cause=cause,
+            family=family,
+            diagnosis=diagnosis,
+            usage={},  # of the work so far: reported once, at the closure that follows
         )
 
     def hand_over(
-        self, incident_id: str, actor: str, cause: EscalationCause, summary: str
+        self,
+        incident_id: str,
+        actor: str,
+        cause: EscalationCause,
+        summary: str,
+        usage: Mapping[str, Any] | None = None,
     ) -> IncidentEvent:
         """Pass it to a human without a conclusion (a limit, a refusal, an error). Not a
-        closure: nobody concluded anything."""
+        closure: nobody concluded anything. `usage`: what the work cost until then."""
         if cause == EscalationCause.DECISION:
             raise IncidentStateError("a decided escalation goes through escalate()")
         incident = self._open(incident_id)
         incident.status, incident.closed_at = Status.HANDED_OVER, self._now()
         incident.outcome = None
         return self._write(
-            incident, Event.ESCALATED, actor, cause=cause.value, family=None, diagnosis=summary
+            incident,
+            Event.ESCALATED,
+            actor,
+            cause=cause.value,
+            family=None,
+            diagnosis=summary,
+            usage=dict(usage or {}),
         )
 
     def close(
@@ -339,6 +361,8 @@ class IncidentLog:
         incident.events.append(line)
         self._file.write(line.model_dump_json() + "\n")
         self._file.flush()
+        if self._listener is not None:
+            self._listener(line)
         return line
 
 
@@ -346,6 +370,35 @@ def read_incident_log(path: Path) -> list[IncidentEvent]:
     """Every line of an incident log, in order (for the evaluation)."""
     with path.open(encoding="utf-8") as lines:
         return [IncidentEvent.model_validate_json(line) for line in lines]
+
+
+def fold(events: Sequence[IncidentEvent]) -> list[Incident]:
+    """The incidents a log's lines describe, as they stand after the last line. What
+    IncidentLog keeps in memory during a run, rebuilt from the file (for the evaluation)."""
+    incidents: dict[str, Incident] = {}
+    for event in events:
+        details = event.details
+        if event.event == Event.OPENED:
+            incidents[event.incident_id] = Incident(
+                event.incident_id,
+                event.charger_id,
+                event.connector_id,
+                Symptom(details["symptom"]),
+                event.at,
+            )
+        incident = incidents[event.incident_id]
+        incident.events.append(event)
+        if event.event == Event.REOPENED:
+            incident.status, incident.check_again_at = Status.OPEN, None
+        elif event.event == Event.CLOSED:
+            incident.status, incident.outcome = Status.CLOSED, Closure(details["outcome"])
+            incident.closed_at = event.at
+            again = details["check_again_at"]
+            incident.check_again_at = None if again is None else datetime.fromisoformat(again)
+        elif event.event == Event.ESCALATED and details["cause"] != EscalationCause.DECISION:
+            incident.status, incident.outcome = Status.HANDED_OVER, None
+            incident.closed_at = event.at
+    return list(incidents.values())
 
 
 # --- The reopen rule ----------------------------------------------------------------------
