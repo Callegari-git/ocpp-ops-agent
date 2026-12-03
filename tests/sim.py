@@ -9,7 +9,12 @@ from pathlib import Path
 from ocpp.v16.enums import ChargePointStatus
 
 from fakes import CsmsHarness, wait_until
-from ocpp_ops.charger.charger import DEFAULT_MAX_POWER_W, LinkState, VirtualCharger
+from ocpp_ops.charger.charger import (
+    DEFAULT_MAX_POWER_W,
+    KEEPALIVE_PING_SECONDS,
+    LinkState,
+    VirtualCharger,
+)
 from ocpp_ops.charger.hooks import ChargerHooks
 from ocpp_ops.clock import Sleep
 from ocpp_ops.csms.central_system import CentralSystem
@@ -115,6 +120,7 @@ def make_charger(
     hooks: ChargerHooks | None = None,
     initial_config: dict[str, str] | None = None,
     call_timeout: float = 2.0,
+    ping_interval: float | None = KEEPALIVE_PING_SECONDS,
 ) -> VirtualCharger:
     return VirtualCharger(
         charger_id,
@@ -126,6 +132,7 @@ def make_charger(
         log=log,
         reboot_delay=REBOOT_DELAY,
         call_timeout=call_timeout,
+        ping_interval=ping_interval,
         max_power_w=max_power_w,
         plugged_status_after_reboot=plugged_status_after_reboot,
         hooks=hooks,

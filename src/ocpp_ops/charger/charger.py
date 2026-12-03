@@ -3,7 +3,6 @@
 import asyncio
 import logging
 import random
-import uuid
 from collections.abc import Callable, Collection, Coroutine, Mapping
 from contextlib import suppress
 from datetime import datetime, timedelta
@@ -50,6 +49,7 @@ from ocpp_ops.charger.transactions import (
 )
 from ocpp_ops.clock import Clock, Sleep
 from ocpp_ops.message_log import Connection, LoggingConnection, MessageLog, describe_close
+from ocpp_ops.timed_calls import seeded_message_id
 
 logger = logging.getLogger(__name__)
 S = ChargePointStatus
@@ -57,6 +57,8 @@ S = ChargePointStatus
 OCPP16 = Subprotocol("ocpp1.6")
 # OCPP 1.6 §4.2: if a Pending/Rejected answer has interval 0, the charger picks its own wait.
 BOOT_RETRY_FALLBACK_SECONDS = 60
+# The websockets library's default: a keepalive ping every 20 s of real time.
+KEEPALIVE_PING_SECONDS = 20.0
 BACKOFF_INITIAL_SECONDS = 1.0
 BACKOFF_MAX_SECONDS = 60.0
 # Each connector of an AC charger on a 3-phase 16 A supply: 3 x 230 V x 16 A ~ 11 kW.
@@ -141,6 +143,7 @@ class VirtualCharger:
         log: MessageLog | None = None,
         reboot_delay: float = 5.0,
         call_timeout: float = 30.0,
+        ping_interval: float | None = KEEPALIVE_PING_SECONDS,
         max_power_w: int = DEFAULT_MAX_POWER_W,
         plugged_status_after_reboot: ChargePointStatus = S.finishing,
         initial_config: Mapping[str, str] | None = None,
@@ -160,6 +163,10 @@ class VirtualCharger:
         self._log = log
         self._reboot_delay = reboot_delay
         self._call_timeout = call_timeout
+        # WebSocket keepalive: a ping every so many seconds of *real* time (the websockets
+        # library's own timer, not the injected clock). None: no pings, for runs on
+        # virtual time, where a real-time timer has no meaning.
+        self._ping_interval = ping_interval
         self._hooks = hooks  # see charger/hooks.py
         # Connector 0 is the charge point as a whole; 1..N are the physical connectors.
         self._connectors = {i: ConnectorState() for i in range(number_of_connectors + 1)}
@@ -410,7 +417,12 @@ class VirtualCharger:
             return False
         try:
             # proxy=None: otherwise websockets picks up the system's proxy settings.
-            async with connect(self._endpoint, subprotocols=[OCPP16], proxy=None) as websocket:
+            async with connect(
+                self._endpoint,
+                subprotocols=[OCPP16],
+                proxy=None,
+                ping_interval=self._ping_interval,
+            ) as websocket:
                 try:
                     await self._serve(websocket)
                 except asyncio.CancelledError:
@@ -575,8 +587,8 @@ class VirtualCharger:
         )
 
     def _new_message_id(self) -> str:
-        """A uuid4-shaped id drawn from the seeded RNG, so the same seed gives the same ids."""
-        return str(uuid.UUID(int=self._rng.getrandbits(128), version=4))
+        """An id drawn from the charger's seeded RNG, so the same seed gives the same ids."""
+        return seeded_message_id(self._rng)
 
     # --- Charging sessions: what a driver and an EV do at the charger ---
     #
