@@ -15,6 +15,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from ground_truth_guard import strings
 from ocpp_ops.agent.model import ModelError, ModelTurn, Stop, ToolCall, ToolSpec, Usage
 
 Step = list[tuple[str, dict[str, Any]]] | str | Stop | Exception
@@ -23,12 +24,20 @@ Step = list[tuple[str, dict[str, Any]]] | str | Stop | Exception
 class ScriptedModel:
     name = "scripted"
 
-    def __init__(self, *steps: Step, output_tokens: int = 50, repeat_last: bool = False) -> None:
+    def __init__(
+        self,
+        *steps: Step,
+        output_tokens: int = 50,
+        repeat_last: bool = False,
+        cached: bool = False,
+    ) -> None:
         """`repeat_last`: when the script runs out, play its last step again (for the
-        tests of the limits). Otherwise running out is a test error."""
+        tests of the limits). Otherwise running out is a test error. `cached`: the whole
+        prompt of every request is reported as read from the cache."""
         self._steps = list(steps)
         self._output_tokens = output_tokens
         self._repeat_last = repeat_last
+        self._cached = cached
         self._played = 0
         self.requests: list[dict[str, Any]] = []
 
@@ -45,8 +54,11 @@ class ScriptedModel:
         step = self._next()
         if isinstance(step, Exception):
             raise step
+        prompt = _tokens(system, tools, messages)
         usage = Usage(
-            input_tokens=_tokens(system, tools, messages), output_tokens=self._output_tokens
+            input_tokens=0 if self._cached else prompt,
+            cache_read_tokens=prompt if self._cached else 0,
+            output_tokens=self._output_tokens,
         )
         if step == Stop.REFUSAL:
             return ModelTurn([], "", (), Stop.REFUSAL, usage)
@@ -91,8 +103,10 @@ class ScriptedModel:
         return [json.loads(block["content"].rsplit("\n", 1)[0]) for block in message["content"]]
 
     def everything_it_was_sent(self) -> str:
-        """As text: the system prompt, the tools, every message."""
-        return json.dumps(self.requests, default=str)
+        """As text: the system prompt, the tools, every message. The strings themselves,
+        one per line, not their JSON form: a guard looks for whole words, and in JSON a
+        word after an escaped newline is glued to the escape's letter."""
+        return "\n".join(strings(json.loads(json.dumps(self.requests, default=str))))
 
 
 def _tokens(system: str, tools: Sequence[ToolSpec], messages: Sequence[Mapping[str, Any]]) -> int:

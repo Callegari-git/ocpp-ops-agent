@@ -9,7 +9,7 @@ from typing import Any
 
 from fakes import HEARTBEAT_INTERVAL, CsmsHarness, wait_until
 from fault_helpers import CP_1, DEFAULT_SHEET, INJECT_AT, expected_timers, run_for
-from ground_truth_guard import ground_truth_in
+from ground_truth_guard import ground_truth_in, ground_truth_in_jsonl
 from manual_time import ManualTime
 from ocpp_ops.agent.approval import Answer, ApprovalRequest
 from ocpp_ops.agent.detector import Detector
@@ -171,7 +171,7 @@ async def work_incident(
     # Nothing the model was sent names what was planted, and nothing on the record does.
     sent = getattr(model, "everything_it_was_sent", lambda: "")()
     assert ground_truth_in(sent) == []
-    assert ground_truth_in(log.path.read_text()) == []
+    assert ground_truth_in_jsonl(log.path.read_text()) == []
     transcript.close()
-    assert ground_truth_in(transcript.path.read_text()) == []
+    assert ground_truth_in_jsonl(transcript.path.read_text()) == []
     return desk, incident
