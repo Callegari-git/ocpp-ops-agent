@@ -1,10 +1,26 @@
 name: CI
 
+# Pushes to main, and pull requests. Not every push: a push to a pull request's branch
+# would run the workflow twice (once as a push, once as a pull request).
 on:
   push:
+    branches: [main]
   pull_request:
 
+# A new push to a pull request cancels the run it replaces (same workflow, same ref).
+# A run on main is never cancelled: its group is its own run id, since even without
+# cancel-in-progress a group keeps one waiting run at most and drops the older one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# The workflow only reads the repository.
+permissions:
+  contents: read
+
 jobs:
+  # The ruleset on main requires "test (3.11)", "test (3.12)" and "test (3.13)" by name:
+  # renaming this job or changing the matrix needs the ruleset changed with it.
   test:
     runs-on: ubuntu-latest
     # Second safety net behind pytest-timeout: the whole job normally takes ~2 min.
@@ -14,8 +30,10 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      # Actions are pinned to a commit: a tag can be moved, a commit cannot. The comment
+      # is the tag that commit had; Dependabot updates both (.github/dependabot.yml).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
