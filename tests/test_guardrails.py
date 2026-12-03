@@ -20,6 +20,7 @@ from ocpp_ops.agent.guardrails import (
     NO_RESET_CODES,
     RESET_RUNBOOKS,
     SAFETY_CODES,
+    SESSION_STATUSES,
     TEMPERATURE_CODES,
     Action,
     Allowed,
@@ -57,6 +58,7 @@ def _facts(**changes: Any) -> Facts:
         "incident_open": True,
         "runbook": "RB-02",
         "symptom_present": True,
+        "connected": True,
         "connectors": {0: AVAILABLE, 1: AVAILABLE, 2: AVAILABLE},
         "sheet": SHEET,
         "configuration": CONFIG,
@@ -251,6 +253,41 @@ def test_no_reset_under_a_runbook_that_has_none(runbook: str | None) -> None:
     _blocked(decide(_reset(), _facts(runbook=runbook)), "reset_outside_runbook")
 
 
+@pytest.mark.parametrize("status", sorted(SESSION_STATUSES))
+def test_no_reset_while_a_connector_is_in_a_session_the_csms_has_no_transaction_for(
+    status: S,
+) -> None:
+    """A session started offline, or whose StartTransaction has not arrived yet: the
+    connector's status is all the CSMS has."""
+    facts = _facts(connectors={0: AVAILABLE, 1: AVAILABLE, 2: (status, E.no_error)})
+    assert facts.active_transactions == {}
+    for kind in ResetType:
+        blocked = _blocked(decide(_reset(kind), facts), "reset_with_connector_charging")
+        assert blocked.reason.startswith(f"Connector 2 is {status.value}: a session is running")
+    # Before and after a session (a cable, no energy), a Reset is still possible: RB-03's
+    # Reset is for a connector stuck in Finishing.
+    for idle in (S.preparing, S.finishing, S.unavailable):
+        waiting = _facts(connectors={0: AVAILABLE, 1: (idle, E.no_error), 2: AVAILABLE})
+        assert decide(_reset(), waiting) == NeedsApproval()
+
+
+def test_no_reset_to_a_charger_that_is_not_connected() -> None:
+    for kind in ResetType:
+        offline = _facts(connected=False, resets=[_soft_done(ResetAnswer.NO_ANSWER)])
+        rule = "reset_already_tried" if kind == ResetType.soft else "reset_charger_not_connected"
+        _blocked(decide(_reset(kind), offline), rule)
+    blocked = _blocked(decide(_reset(), _facts(connected=False)), "reset_charger_not_connected")
+    assert blocked.allowed_when == "the charger is connected again"
+    # Rebooting after an accepted Soft Reset: "wait for it" says more than "not connected".
+    rebooting = _facts(connected=False, resets=[_soft_done(seconds_ago=5)])
+    _blocked(decide(_reset(ResetType.hard), rebooting), "soft_reset_in_progress")
+    # Only a Reset: an escalation is made about a charger that is gone.
+    gone = Action(
+        Kind.ESCALATE, "CP_1", family=EscalationFamily.OTHER, diagnosis="offline since 12:00"
+    )
+    assert decide(gone, _facts(connected=False)) == Allowed()
+
+
 @pytest.mark.parametrize("runbook", sorted(RESET_RUNBOOKS))
 def test_a_reset_under_a_runbook_that_has_one(runbook: str) -> None:
     assert decide(_reset(), _facts(runbook=runbook)) == NeedsApproval()
@@ -350,6 +387,9 @@ def test_the_reset_runbooks_are_those_with_a_reset_among_their_actions() -> None
     for runbook in RESET_RUNBOOKS:
         assert runbook in reset_row
     assert "safety-related or temperature code" in reset_row
+    for status in SESSION_STATUSES:
+        assert status.value in reset_row
+    assert "not connected" in reset_row
 
 
 def test_the_codes_that_forbid_a_reset_are_rb_02_s_lists() -> None:

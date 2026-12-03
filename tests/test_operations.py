@@ -488,24 +488,36 @@ async def test_no_action_needed_means_no_action_and_can_ask_for_a_follow_up(desk
 
 async def test_a_command_to_a_charger_that_is_offline_is_not_sent(desk: Desk) -> None:
     assert desk.charger is not None
+    incident = desk.incident(Symptom.STUCK, 1, "RB-03-connector-stuck")
+    charger = desk.charger
+    drop_connection(charger)
+    await wait_until(lambda: not charger.connected and asleep(desk.time, 1, charger))
+
+    result = await desk.ops.unlock_connector(incident.id, "CP_1", 1, "the cable is held")
+    assert result == {
+        "outcome": "not_sent",
+        "action": "unlock_connector",
+        "answer": "not sent: the charger is not connected",
+    }
+    assert incident.events[-1].details["answer"] == "not sent: the charger is not connected"
+    configuration = await desk.ops.get_configuration(incident.id, "CP_1")
+    assert configuration["outcome"] == "not_sent"
+
+
+async def test_no_reset_to_a_charger_that_is_offline(desk: Desk) -> None:
+    """Blocked before anybody is asked: it could not leave, and what the CSMS knows of the
+    charger's sessions may be out of date."""
+    assert desk.charger is not None
     incident = desk.incident(Symptom.HEARTBEAT, None, "RB-01-heartbeat-late-or-missing")
     charger = desk.charger
     drop_connection(charger)
     await wait_until(lambda: not charger.connected and asleep(desk.time, 1, charger))
 
-    desk.approver.answers = [YES, YES]
+    desk.approver.answers = [YES]
     result = await desk.ops.reset_charger(incident.id, "CP_1", "soft", "it stopped talking")
-    assert result == {
-        "outcome": "not_sent",
-        "action": "reset",
-        "answer": "not sent: the charger is not connected",
-    }
-    assert incident.events[-1].details["answer"] == "not sent: the charger is not connected"
-    # It never left: it does not count as the incident's Soft Reset.
-    again = await desk.ops.reset_charger(incident.id, "CP_1", "soft", "once it is back")
-    assert again["outcome"] == "not_sent"
-    configuration = await desk.ops.get_configuration(incident.id, "CP_1")
-    assert configuration["outcome"] == "not_sent"
+    assert (result["outcome"], result["rule"]) == ("blocked", "reset_charger_not_connected")
+    assert desk.sent("Reset") == [] and desk.approver.requests == []
+    assert desk.events(incident)[-2:] == ["action_proposed", "action_blocked"]
 
 
 async def test_a_command_that_gets_no_answer(
