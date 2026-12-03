@@ -14,7 +14,14 @@ from ocpp_ops.agent.anthropic_model import (
     MissingKeyError,
     key_from_environment,
 )
-from ocpp_ops.agent.model import ModelError, Stop, ToolSpec, Usage
+from ocpp_ops.agent.model import (
+    CACHE_READ_WEIGHT,
+    CACHE_WRITE_WEIGHT,
+    ModelError,
+    Stop,
+    ToolSpec,
+    Usage,
+)
 from ocpp_ops.agent.prices import PRICES, cost_usd
 
 HAIKU, SONNET = "claude-haiku-5-5", "claude-sonnet-5-5"
@@ -114,6 +121,8 @@ async def test_a_reply_is_read_and_its_blocks_kept_as_they_came() -> None:
     assert turn.stop == Stop.TOOL_USE
     assert turn.usage == Usage(120, 3000, 7000, 40)
     assert (turn.usage.prompt_tokens, turn.usage.total_tokens) == (10_120, 10_160)
+    # Toward the token limit: 120 + 40 at 1, 3000 written at 1.25, 7000 read at 0.1.
+    assert turn.usage.billed_tokens == 160 + 3750 + 700
     # The very objects the SDK returned, the reasoning block and its signature included:
     # they go back in the conversation unchanged.
     assert list(turn.content) == list(reply.content)
@@ -161,6 +170,17 @@ def test_what_a_request_costs() -> None:
     assert AnthropicModel(SONNET, "key", client=_Client(_reply())).cost_usd(usage) == cost_usd(
         SONNET, usage
     )
+
+
+def test_the_token_limit_s_weights_against_the_price_ratios() -> None:
+    """One set of weights for both models: exact for a cache write, and for a cache read
+    never below what it really costs (Haiku 0.1 x input, Sonnet 0.05 x)."""
+    for model in (HAIKU, SONNET):
+        price = PRICES[model]
+        assert price.cache_write / price.input == pytest.approx(CACHE_WRITE_WEIGHT)
+        assert price.cache_read / price.input <= CACHE_READ_WEIGHT + 1e-9
+    assert PRICES[HAIKU].cache_read / PRICES[HAIKU].input == pytest.approx(CACHE_READ_WEIGHT)
+    assert PRICES[SONNET].cache_read / PRICES[SONNET].input == pytest.approx(0.05)
 
 
 def test_haiku_s_long_prompt_tier_is_per_request_and_counts_cached_tokens() -> None:

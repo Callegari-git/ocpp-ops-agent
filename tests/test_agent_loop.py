@@ -8,6 +8,7 @@ No real model anywhere: the script replays tool calls through the real MCP serve
 import ast
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator
 from datetime import timedelta
 from pathlib import Path
@@ -288,6 +289,7 @@ async def test_a_closed_incident_ends_the_work_and_carries_its_cost(desk: Desk) 
         "cache_read_tokens": 0,
         "output_tokens": 100,
         "total_tokens": closed["usage"]["input_tokens"] + 100,
+        "billed_tokens": closed["usage"]["input_tokens"] + 100,  # nothing cached: the same
         "cost_usd": round((closed["usage"]["input_tokens"] + 100) / 1_000_000, 6),
         "seconds": 0.0,
         "queue_wait_s": 0.0,
@@ -502,8 +504,29 @@ async def test_the_token_limit_stops_before_it_is_passed(desk: Desk) -> None:
     last = _last(incident)
     assert last["cause"] == "token limit" and 1 < model.turns < 15
     # The next request would have carried at least as much as the last: it was not sent.
-    spent = last["usage"]["total_tokens"]
-    assert spent <= 40_000 < spent + last["usage"]["total_tokens"] // model.turns
+    spent = last["usage"]["billed_tokens"]
+    assert spent <= 40_000 < spent + spent // model.turns
+    assert spent == last["usage"]["total_tokens"]  # nothing cached: billed weight is 1
+
+
+async def test_the_token_limit_counts_cache_reads_at_a_tenth(desk: Desk) -> None:
+    """The same incident as above, every prompt read from the cache: the raw count passes
+    the limit, the billed weight does not, and it is the turn limit that ends it."""
+    incident = desk.incident(Symptom.STUCK, 1)
+    model = ScriptedModel([("get_charger", ON)], repeat_last=True, cached=True)
+    await _run(desk, model, incident, Limits(tokens=40_000))
+
+    last = _last(incident)
+    assert last["cause"] == "turn limit" and model.turns == 15
+    usage = last["usage"]
+    assert usage["total_tokens"] > 40_000 > usage["billed_tokens"]
+    assert usage["billed_tokens"] == (
+        round(0.1 * usage["cache_read_tokens"]) + usage["output_tokens"]
+    )
+    # The budget line the model reads counts the same way as the limit.
+    budget = model.requests[-1]["messages"][-1]["content"][-1]["content"].rsplit("\n", 1)[1]
+    [shown] = re.findall(r"turn 14/15, (\d+)K/40K tokens", budget)
+    assert int(shown) <= usage["billed_tokens"] / 1000 < 40
 
 
 async def test_ten_minutes_on_the_run_clock(desk: Desk) -> None:

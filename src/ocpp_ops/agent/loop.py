@@ -4,8 +4,9 @@ A turn is one request to the model. The model answers with tool calls; the loop 
 through the MCP client, in order, and sends all their results back in one message. Nothing
 else: every rule (guardrails, approval, verification before closing) is in the tools.
 
-The loop adds the limits. An incident gets at most 15 turns, 200,000 tokens and 10 minutes
-on the run's clock (time spent waiting for a human's approval does not count). At a limit
+The loop adds the limits. An incident gets at most 15 turns, 200,000 tokens at their
+billed weight (a cache read counts 0.1, a cache write 1.25) and 10 minutes on the run's
+clock (time spent waiting for a human's approval does not count). At a limit
 it stops and hands the incident to a human with a summary: a stuck agent costs a bounded
 amount, and ends in a handover, not in a loop.
 
@@ -43,7 +44,7 @@ class Limits:
     """Per incident."""
 
     turns: int = 15
-    tokens: int = 200_000  # all input (cached or not) plus output, over every request
+    tokens: int = 200_000  # at billed weight (Usage.billed_tokens), over every request
     seconds: float = 600.0  # on the run's clock, approval waits excluded
 
 
@@ -200,7 +201,7 @@ class Agent:
         work.turns += 1
         work.usage += reply.usage
         work.cost_usd += self._model.cost_usd(reply.usage)
-        work.last_request_tokens = reply.usage.total_tokens
+        work.last_request_tokens = reply.usage.billed_tokens
         work.last_text = reply.text or work.last_text
 
     def _seconds(self, work: Work) -> float:
@@ -213,7 +214,7 @@ class Agent:
         if work.turns >= self._limits.turns:
             return EscalationCause.TURN_LIMIT
         # The next request carries at least what the last one did, plus its reply.
-        if work.usage.total_tokens + work.last_request_tokens > self._limits.tokens:
+        if work.usage.billed_tokens + work.last_request_tokens > self._limits.tokens:
             return EscalationCause.TOKEN_LIMIT
         if self._seconds(work) >= self._limits.seconds:
             return EscalationCause.TIME_LIMIT
@@ -224,7 +225,7 @@ class Agent:
         used, limit = self._seconds(work), self._limits.seconds
         return (
             f"[used so far: turn {work.turns}/{self._limits.turns}, "
-            f"{work.usage.total_tokens / 1000:.0f}K/{self._limits.tokens / 1000:.0f}K tokens, "
+            f"{work.usage.billed_tokens / 1000:.0f}K/{self._limits.tokens / 1000:.0f}K tokens, "
             f"{_clock(used)}/{_clock(limit)}]"
         )
 
@@ -236,7 +237,8 @@ class Agent:
             "cache_write_tokens": work.usage.cache_write_tokens,
             "cache_read_tokens": work.usage.cache_read_tokens,
             "output_tokens": work.usage.output_tokens,
-            "total_tokens": work.usage.total_tokens,
+            "total_tokens": work.usage.total_tokens,  # raw: every token counted once
+            "billed_tokens": work.usage.billed_tokens,  # what the token limit counts
             "cost_usd": round(work.cost_usd, 6),
             "seconds": round(self._seconds(work), 1),
             "queue_wait_s": round(work.queue_wait_s, 1),
@@ -280,7 +282,8 @@ class Agent:
         steps = "; ".join(view["steps"]) or "nothing yet"
         parts = [
             f"Handed over ({cause.value}) after {work.turns} turns, "
-            f"{work.usage.total_tokens:,} tokens, {_clock(self._seconds(work))}.",
+            f"{work.usage.total_tokens:,} tokens ({work.usage.billed_tokens:,} at billed "
+            f"weight), {_clock(self._seconds(work))}.",
             detail,
             f"On record: {steps}.",
             f"Last words: {work.last_text[:400]}" if work.last_text else "",

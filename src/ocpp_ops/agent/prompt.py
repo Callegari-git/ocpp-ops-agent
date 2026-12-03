@@ -49,10 +49,11 @@ _LIMITS = """\
 ## Limits
 
 An incident gets at most {turns} turns (one turn is one reply of yours, with all its tool \
-calls), {tokens:,} tokens, and {minutes:g} minutes; time spent waiting for a human's approval \
-does not count. Every tool result ends with what is used so far. Independent reads can go in \
-the same turn. When a limit is reached, the incident goes to a human with what is on record: \
-close it yourself before that.
+calls), {tokens:,} tokens (counted as they are billed: a token read from the cache counts \
+0.1, one written to it 1.25), and {minutes:g} minutes; time spent waiting for a human's \
+approval does not count. Every tool result ends with what is used so far. Independent reads \
+can go in the same turn. When a limit is reached, the incident goes to a human with what is \
+on record: close it yourself before that.
 """
 
 

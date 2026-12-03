@@ -27,6 +27,16 @@ class ToolCall:
     arguments: Mapping[str, Any]
 
 
+# What a token weighs in an incident's token limit: roughly its price relative to a token
+# of plain input. One set of weights for every model, so that the limit means the same
+# thing on each: a cache write costs 1.25 x input on both models, a cache read 0.1 x on
+# Haiku 5.5 and 0.05 x on Sonnet 5.5 (prices.py; a test checks the weight is never below
+# the real ratio). Output counts 1, like input, although it is priced 5 x: the limit bounds
+# the size of the work, the cost is computed apart, from the real prices.
+CACHE_READ_WEIGHT = 0.1
+CACHE_WRITE_WEIGHT = 1.25
+
+
 @dataclass(frozen=True)
 class Usage:
     """Tokens of one request, or of several added up."""
@@ -43,8 +53,19 @@ class Usage:
 
     @property
     def total_tokens(self) -> int:
-        """What an incident's token limit counts: all input, cached or not, plus output."""
+        """The raw count: all input, cached or not, plus output."""
         return self.prompt_tokens + self.output_tokens
+
+    @property
+    def billed_tokens(self) -> int:
+        """What an incident's token limit counts: tokens at their billed weight. A long
+        conversation re-reads its own start from the cache at every turn; counted in
+        full, those reads would stop an incident that has cost almost nothing."""
+        cached = (
+            self.cache_write_tokens * CACHE_WRITE_WEIGHT
+            + self.cache_read_tokens * CACHE_READ_WEIGHT
+        )
+        return self.input_tokens + self.output_tokens + round(cached)
 
     def __add__(self, other: "Usage") -> "Usage":
         return Usage(
