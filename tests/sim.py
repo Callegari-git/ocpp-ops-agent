@@ -12,13 +12,11 @@ from fakes import CsmsHarness, wait_until
 from ocpp_ops.charger.charger import (
     DEFAULT_MAX_POWER_W,
     KEEPALIVE_PING_SECONDS,
-    LinkState,
     VirtualCharger,
 )
 from ocpp_ops.charger.hooks import ChargerHooks
 from ocpp_ops.clock import Sleep
 from ocpp_ops.csms.central_system import CentralSystem
-from ocpp_ops.csms.registry import Registry
 from ocpp_ops.message_log import LogRecord, MessageLog
 from ocpp_ops.virtual_time import ManualTime
 
@@ -71,25 +69,6 @@ def asleep(
         if central_system is not None and central_system.commands_in_flight:
             return False
     return time.sleeper_count == count
-
-
-def link_at_rest(charger: VirtualCharger) -> bool:
-    """Waiting (asleep) or online: not connecting, booting or tearing a session down."""
-    return charger.link_state in (LinkState.WAITING, LinkState.ONLINE)
-
-
-def csms_agrees(charger: VirtualCharger, registry: Registry) -> bool:
-    """The CSMS sees the charger connected exactly when it is: the CSMS has also finished
-    with a connection the charger closed (its DISCONNECTED line is written)."""
-    state = registry.get(charger.id)
-    return (state.connected if state is not None else False) == charger.connected
-
-
-def call_at_rest(charger: VirtualCharger, dropped: set[str], holding: int) -> bool:
-    """The charger's CALL in flight, if any, is not an answer on its way: its frame (or
-    its answer) was dropped by a fault, or a fault holds a frame of the charger."""
-    pending = charger.pending_call
-    return pending is None or pending in dropped or holding > 0
 
 
 def lost_call_timers(charger: VirtualCharger, dropped: set[str]) -> int:

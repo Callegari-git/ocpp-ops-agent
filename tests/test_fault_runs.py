@@ -31,6 +31,7 @@ from fakes import (
 from ground_truth_guard import ENGINE_WORDS, FAULT_IDS
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.escalation import EscalationFamily
+from ocpp_ops.eval.rest import call_at_rest, csms_agrees, link_at_rest
 from ocpp_ops.faults.catalog import FAULTS, MAINTENANCE_NOTE, WrongHeartbeatInterval
 from ocpp_ops.faults.engine import FaultEngine
 from ocpp_ops.faults.evaluate import Result, evaluate
@@ -46,10 +47,7 @@ from sim import (
     asleep,
     assert_closed_cleanly,
     blocked_by_lost_call,
-    call_at_rest,
     connection_timers,
-    csms_agrees,
-    link_at_rest,
     lost_call_timers,
     read_log,
 )

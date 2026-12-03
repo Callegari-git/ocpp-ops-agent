@@ -96,6 +96,10 @@ class CentralSystem:
         # tests: such a command has an answer timer asleep on the injected clock, and time
         # must not move as if everybody were at rest.
         self.commands_in_flight = 0
+        # The message id of the command each charger has not answered yet (one at a time
+        # per charger). For runs on virtual time, which must tell an answer that is on its
+        # way from one that will never come (a fault dropped the command).
+        self.pending_commands: dict[str, str] = {}
 
     async def handle_connection(self, connection: Connection, charger_id: str) -> None:
         """Serve one charger from connect to disconnect."""
@@ -234,9 +238,11 @@ class CentralSystem:
             async with charge_point.command_lock:
                 # A CALLERROR raises; the wait for the answer runs on our clock.
                 # The id is drawn once the lock is ours: ids follow the sending order.
-                response = await charge_point.timed_call(
-                    request, unique_id=self._new_command_id(charger_id)
-                )
+                command_id = self.pending_commands[charger_id] = self._new_command_id(charger_id)
+                try:
+                    response = await charge_point.timed_call(request, unique_id=command_id)
+                finally:
+                    del self.pending_commands[charger_id]
         except TimeoutError as error:
             raise CommandTimeoutError(charger_id, action, self._call_timeout) from error
         except ConnectionClosed as error:

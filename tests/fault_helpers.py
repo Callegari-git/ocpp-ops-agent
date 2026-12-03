@@ -18,6 +18,7 @@ from fakes import ACCEPTED_TAG, CALL_TIMEOUT, HEARTBEAT_INTERVAL, CsmsHarness, w
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.commands import CommandTimeoutError
 from ocpp_ops.csms.escalation import EscalationFamily
+from ocpp_ops.eval.rest import call_at_rest, link_at_rest
 from ocpp_ops.faults.engine import FaultEngine
 from ocpp_ops.faults.evaluate import Outcome, evaluate
 from ocpp_ops.faults.scenario import FaultEntry
@@ -29,9 +30,7 @@ from sim import (
     REBOOT_DELAY,
     asleep,
     blocked_by_lost_call,
-    call_at_rest,
     connection_timers,
-    link_at_rest,
     lost_call_timers,
     make_charger,
     read_log,

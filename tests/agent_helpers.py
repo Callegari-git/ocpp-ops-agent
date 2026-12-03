@@ -22,11 +22,12 @@ from ocpp_ops.agent.thresholds import Thresholds
 from ocpp_ops.agent.transcript import Transcript
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.eval.approver import SimulatedApprover
+from ocpp_ops.eval.rest import link_at_rest
 from ocpp_ops.faults.engine import FaultEngine
 from ocpp_ops.message_log import LogRecord
 from ocpp_ops.virtual_time import ManualTime
 from session_helpers import IDLE
-from sim import asleep, link_at_rest, read_log
+from sim import asleep, read_log
 
 RUNBOOKS = Path(__file__).parent.parent / "docs" / "runbooks"
 YES, NO = Answer.APPROVED, Answer.DECLINED

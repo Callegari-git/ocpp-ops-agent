@@ -106,9 +106,15 @@ def _operation(
     @wraps(method)
     async def run(self: "Operations", *args: P.args, **kwargs: P.kwargs) -> View:
         try:
-            return await method(self, *args, **kwargs)
+            view = await method(self, *args, **kwargs)
         except _Stop as stop:
-            return stop.view
+            view = stop.view
+        if self._settle:
+            # On virtual time, a sleep of 0 s only ends once the run is at rest again:
+            # what the charger does after its answer (a StatusNotification, a reboot) is
+            # then on record before the next tool reads anything.
+            await self._clock_sleep(0)
+        return view
 
     return run
 
@@ -130,9 +136,13 @@ class Operations:
         actor: str,
         approval_timeout_s: float = APPROVAL_TIMEOUT_S,
         reboot_wait_s: float = 180.0,
+        settle: bool = False,
     ) -> None:
         """`sheets`: each charger's standard sheet. `message_log`: the CSMS's JSONL log.
-        `actor`: who works the incidents ("agent:<model>", "script"), for the log."""
+        `actor`: who works the incidents ("agent:<model>", "script"), for the log.
+        `settle`: for runs on virtual time. Every operation then ends with a sleep of 0 s
+        on the clock, so the next one never depends on how fast the machine delivered what
+        the charger sent meanwhile. Off in real time, where nothing waits for it."""
         self._csms = central_system
         self._specs = list(specs)
         self._heartbeat_interval = heartbeat_interval
@@ -147,11 +157,24 @@ class Operations:
         self.actor = actor
         self._approval_timeout_s = approval_timeout_s
         self._reboot_wait_s = reboot_wait_s
+        self._settle = settle
+        # Operations waiting on the clock right now (a wait, an approval's timeout). An
+        # explicit state, for a run on virtual time: a tool in progress with this at 0 is
+        # waiting for an answer, not for time to pass.
+        self.asleep = 0
         # Seconds each incident spent waiting for a human: not counted in its time limit.
         self.approval_wait_s: dict[str, float] = defaultdict(float)
         # What the work on an incident has cost so far (turns, tokens...), for its closure.
         # Whoever works the incidents sets it (the agent loop); nothing by default.
         self.usage_of: Callable[[str], Mapping[str, Any]] = lambda incident_id: {}
+
+    async def _clock_sleep(self, seconds: float) -> None:
+        """Every wait of the operations on the clock goes through here (see `asleep`)."""
+        self.asleep += 1
+        try:
+            await self._sleep(seconds)
+        finally:
+            self.asleep -= 1
 
     # --- Reads: free, bounded, on record ---
 
@@ -266,7 +289,7 @@ class Operations:
         incident = self._incident(incident_id)
         seconds = max(1.0, min(float(seconds), MAX_WAIT_S))
         started = self._now()
-        await self._sleep(seconds)
+        await self._clock_sleep(seconds)
         meanwhile = [
             record.action or record.message_type
             for record in read_log(self._message_log)
@@ -572,7 +595,7 @@ class Operations:
             reason,
         )
         asked_at = self._now()
-        answer = await ask(self._approver, request, self._sleep, self._approval_timeout_s)
+        answer = await ask(self._approver, request, self._clock_sleep, self._approval_timeout_s)
         self.approval_wait_s[incident.id] += (self._now() - asked_at).total_seconds()
         return answer
 
