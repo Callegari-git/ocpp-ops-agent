@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from fake_model import ScriptedModel
-from ground_truth_guard import ground_truth_in
+from ground_truth_guard import ground_truth_in, ground_truth_in_jsonl
 from ocpp_ops.agent.console import describe
 from ocpp_ops.agent.incidents import Event, IncidentEvent, read_incident_log
 from ocpp_ops.fleet.__main__ import main, parse_args
@@ -219,9 +219,8 @@ def test_a_scenario_run_with_the_agent_from_the_command_line(
     [transcript] = (tmp_path / "logs").glob("transcript-*.jsonl")
     lines = [json.loads(line) for line in transcript.read_text().splitlines()]
     assert [line["kind"] for line in lines] == ["run", "request", "request", "request", "request"]
-    assert (
-        ground_truth_in(transcript.read_text()) == [] and "agent-cli" not in transcript.read_text()
-    )
+    assert ground_truth_in_jsonl(transcript.read_text()) == []
+    assert "agent-cli" not in transcript.read_text()
 
     printed = capsys.readouterr().out
     assert (

@@ -7,7 +7,9 @@ must be left alone (N2). The approver is the simulated one; thresholds are the d
 
 Results go to one folder per model and run, e2e/<model>/<time>/<scenario>/ (git-ignored):
 the CSMS log, the incident log and the model transcript under logs/, the result file under
-truth/, the run's own output in run.out. A summary table is printed at the end.
+truth/, the run's own output in run.out. A summary table is printed at the end, and under
+it the isolation check: each run's transcript is read back, and nothing the model was sent
+may name what was planted (no catalog id, no engine word, no scenario name).
 
 These runs call the API and cost money (cents with Haiku, a dollar or so with Sonnet). The
 key is read from OCPP_OPS_ANTHROPIC_KEY, by the runs themselves: it is never printed, nor
@@ -25,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from ocpp_ops.agent.anthropic_model import MODELS, MissingKeyError, key_from_environment
+from ocpp_ops.eval.isolation import check_transcript, counted
 
 SCENARIOS = (
     "a1-wrong-heartbeat",
@@ -158,6 +161,30 @@ def table(found: Sequence[Row], model: str) -> str:
     return "\n".join([f"Model: {model}", "", render(HEADERS), ruler, *map(render, lines)])
 
 
+def isolation(run_dir: Path) -> tuple[str, bool]:
+    """Each run's transcript against the isolation guard: the lines to show, and whether
+    every model request was clean. What the model wrote itself is shown apart: its own
+    words are not a leak, but they are worth a look."""
+    lines = ["Isolation check (what the model was sent, read back from each transcript):"]
+    clean = True
+    for name in SCENARIOS:
+        files = sorted((run_dir / name / "logs").glob("transcript-*.jsonl"))
+        if not files:
+            lines.append(f"- {name}: no transcript")
+            continue
+        check = check_transcript(files[-1].read_text(encoding="utf-8"), SCENARIOS)
+        line = f"- {name}: {check.requests} request{'' if check.requests == 1 else 's'}, "
+        if check.sent:
+            clean = False
+            line += f"LEAK: {counted(check.sent)}"
+        else:
+            line += "nothing of the ground truth"
+        if check.said:
+            line += f"; in the model's own words (not a leak): {counted(check.said)}"
+        lines.append(line)
+    return "\n".join(lines), clean
+
+
 Launch = Callable[[str, Path, Path, float], Awaitable[dict[str, int]]]
 
 
@@ -175,10 +202,14 @@ def main(argv: list[str] | None = None, launch: Launch = run_all) -> None:
     run_dir = args.out / args.model / f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
     print(f"{len(SCENARIOS)} runs of {args.duration:g} s with {args.model}, in {run_dir}/ ...")
     exit_codes = asyncio.run(launch(args.model, run_dir, args.scenarios, args.duration))
-    summary = table(rows(run_dir, exit_codes), args.model)
+    checked, clean = isolation(run_dir)
+    summary = table(rows(run_dir, exit_codes), args.model) + "\n\n" + checked
     (run_dir / "summary.md").write_text(summary + "\n", encoding="utf-8")
     print(summary)
     print(f"\nLogs, transcripts and result files: {run_dir}/")
+    if not clean:
+        # A run whose model was told what was planted measures nothing.
+        sys.exit("make e2e: the isolation check failed, these results must not be used")
 
 
 if __name__ == "__main__":
