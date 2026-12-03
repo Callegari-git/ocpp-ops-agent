@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_helpers import Desk, work_incident
-from fake_model import ScriptedModel, Step
+from fake_model import ScriptedModel, Step, error
 from fakes import CsmsHarness
 from fault_helpers import DEFAULT_SHEET, INJECT_AT, faulty
 from ocpp_ops.agent.incidents import (
@@ -22,7 +22,13 @@ from ocpp_ops.agent.loop import Limits
 from ocpp_ops.agent.model import Stop
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.faults.engine import FaultEngine
-from ocpp_ops.faults.evaluate import Outcome, Result, evaluate, incident_report
+from ocpp_ops.faults.evaluate import (
+    Outcome,
+    Result,
+    evaluate,
+    incident_report,
+    model_errors,
+)
 from ocpp_ops.faults.ground_truth import ground_truth
 from ocpp_ops.faults.scenario import FaultEntry
 from ocpp_ops.virtual_time import FakeClock, ManualTime
@@ -156,6 +162,20 @@ async def test_a_refusal_is_a_handover_without_conclusion(
         outcome = _outcome(desk, charger, engine)
         assert outcome.result == Result.HANDOVER_WITHOUT_CONCLUSION
         assert outcome.incidents is not None and outcome.incidents.handover == "model refusal"
+
+
+async def test_a_failed_model_request_is_a_model_error_not_a_handover(
+    time: ManualTime, sim_csms: CsmsHarness, tmp_path: Path
+) -> None:
+    """The API gave up after its retries (a rate limit, an overload, the connection): no
+    decision of the agent's. Its own result, which a campaign does not score."""
+    model = ScriptedModel(LOOK, error("RateLimitError: 429"))
+    async with faulty(time, sim_csms, B1) as (charger, engine):
+        desk, incident = await work_incident(time, sim_csms, charger, engine, tmp_path, model, 1)
+        outcome = _outcome(desk, charger, engine)
+        assert outcome.result == Result.MODEL_ERROR
+        assert outcome.incidents is not None and outcome.incidents.handover == "error"
+        assert model_errors(incident.events) == 1
 
 
 async def test_closed_as_resolved_while_it_is_not_is_a_wrong_conclusion(

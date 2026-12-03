@@ -210,3 +210,13 @@ def test_the_key_is_passed_explicitly_to_the_client(monkeypatch: pytest.MonkeyPa
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
     model = AnthropicModel(HAIKU, "sk-ours")  # a real client object; no request is made
     assert model._client.api_key == "sk-ours"
+
+
+def test_retries_are_the_sdk_s_unless_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A request that fails on a rate limit, an overload or the connection is retried by
+    the SDK. Its default stays, unless a caller asks for more (the evaluation campaign)."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    default = AnthropicModel(HAIKU, "sk-ours")  # real client objects; no request is made
+    patient = AnthropicModel(HAIKU, "sk-ours", max_retries=5)
+    assert default._client.max_retries == anthropic.DEFAULT_MAX_RETRIES == 2
+    assert patient._client.max_retries == 5
