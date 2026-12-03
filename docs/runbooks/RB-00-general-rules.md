@@ -37,7 +37,7 @@ These rules apply to every incident, whatever the runbook.
 | ChangeAvailability Operative | Human approval (it stands for the technician's or the site's go); **blocked** while a maintenance window runs on that charger or connector |
 | ChangeAvailability Inoperative | Human approval |
 | UnlockConnector | Automatic; **blocked** during a transaction on that connector |
-| Reset Soft / Reset Hard | Human approval; **blocked** if any transaction is active on the charger; **blocked** while a connector of the charger is Faulted with a safety-related or temperature code (see [RB-02](RB-02-connector-faulted.md)); **blocked** unless the runbook chosen has a Reset among its actions (RB-01, RB-02, RB-03) |
+| Reset Soft / Reset Hard | Human approval; **blocked** if any transaction is active on the charger; **blocked** while a connector of the charger is Charging, SuspendedEV or SuspendedEVSE, even with no transaction on record (a session started offline, or a start not received yet); **blocked** while the charger is not connected; **blocked** while a connector of the charger is Faulted with a safety-related or temperature code (see [RB-02](RB-02-connector-faulted.md)); **blocked** unless the runbook chosen has a Reset among its actions (RB-01, RB-02, RB-03) |
 | Close a transaction in the CSMS (reconciliation) | Human approval (billing data) |
 | Reset count | At most one Soft Reset and one Hard Reset per charger per incident, and a Hard Reset only after a Soft Reset that had no effect. Then escalate |
 

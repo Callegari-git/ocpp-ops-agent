@@ -637,6 +637,7 @@ class Operations:
             incident_open=incident.status == Status.OPEN,
             runbook=chosen[-1][:5] if chosen else None,
             symptom_present=self._detector.present(incident.key),
+            connected=state is not None and state.connected,
             connectors=connectors,
             active_transactions=active,
             last_boot=None if state is None else state.boot_time,

@@ -44,6 +44,11 @@ SAFETY_CODES = frozenset(
 )
 TEMPERATURE_CODES = frozenset({E.high_temperature})
 NO_RESET_CODES = SAFETY_CODES | TEMPERATURE_CODES
+# A connector in one of these statuses has a session on it, whatever the CSMS's records
+# say: a session started while the charger was offline, or a StartTransaction that has not
+# arrived yet, is on no record. (OCPP 1.6 §4.9: these three are the statuses of a
+# transaction; Preparing and Finishing are before and after it.)
+SESSION_STATUSES = frozenset({S.charging, S.suspended_ev, S.suspended_evse})
 
 
 class Kind(StrEnum):
@@ -110,6 +115,7 @@ class Facts:
     runbook: str | None  # the one chosen ("RB-02"), if any yet
     symptom_present: bool  # is the incident's symptom still detected?
     # The incident's charger, as the CSMS knows it.
+    connected: bool  # False: what follows may be out of date
     connectors: Mapping[int, tuple[S | None, E | None]]  # status and error code, 0..N
     active_transactions: Mapping[int, int] = field(default_factory=dict)  # id -> connector
     last_boot: datetime | None = None
@@ -284,11 +290,16 @@ def _unlock_connector(action: Action, facts: Facts) -> Decision:
 
 
 def _reset(action: Action, facts: Facts) -> Decision:
+    # What is known about the charger first, then this incident's own Resets, and last
+    # whether a Reset can reach it at all: a charger that is rebooting after a Soft Reset
+    # is told "wait for it", not "it is not connected".
     blocked = (
         _reset_runbook(facts)
         or _reset_error_code(facts)
         or _reset_transactions(facts)
+        or _reset_sessions(facts)
         or _reset_count(action, facts)
+        or _reset_connection(facts)
     )
     return blocked or NeedsApproval()
 
@@ -326,6 +337,30 @@ def _reset_transactions(facts: Facts) -> Blocked | None:
         f"Transaction {transaction_id} is active on connector "
         f"{facts.active_transactions[transaction_id]}: a Reset would interrupt it.",
         "no transaction is active on this charger",
+    )
+
+
+def _reset_sessions(facts: Facts) -> Blocked | None:
+    """A session the CSMS has no transaction for is still a session."""
+    for connector_id, (status, _) in sorted(facts.connectors.items()):
+        if status in SESSION_STATUSES:
+            return Blocked(
+                "reset_with_connector_charging",
+                f"Connector {connector_id} is {status.value}: a session is running there, "
+                "even if no transaction is on record for it yet. A Reset would interrupt it.",
+                "no connector of the charger is Charging, SuspendedEV or SuspendedEVSE",
+            )
+    return None
+
+
+def _reset_connection(facts: Facts) -> Blocked | None:
+    if facts.connected:
+        return None
+    return Blocked(
+        "reset_charger_not_connected",
+        "The charger is not connected: a Reset cannot reach it, and what is known of its "
+        "connectors and transactions may be out of date.",
+        "the charger is connected again",
     )
 
 
