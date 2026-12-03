@@ -102,9 +102,11 @@ def build_console(
     limits: Limits | None = None,
     transcript: Transcript | None = None,
     settle: bool = False,
+    turn_seconds: float = 0.0,
 ) -> Console:
     """The detector, the operations and the agent on one CSMS and one incident log, not
-    started. `settle`: for runs on virtual time (see Operations)."""
+    started. For runs on virtual time: `settle` (see Operations) and `turn_seconds`, what
+    a model turn costs on the clock (see Agent)."""
     limits = limits or Limits()
     queue: asyncio.Queue[Incident] = asyncio.Queue()
     detector = Detector(
@@ -135,7 +137,16 @@ def build_console(
     )
     system = system_prompt(runbooks, thresholds, limits.turns, limits.tokens, limits.seconds)
     agent = Agent(
-        build_server(operations), model, operations, incidents, system, now, limits, transcript
+        build_server(operations),
+        model,
+        operations,
+        incidents,
+        system,
+        now,
+        limits,
+        transcript,
+        sleep,
+        turn_seconds,
     )
     return Console(detector, operations, agent, queue)
 

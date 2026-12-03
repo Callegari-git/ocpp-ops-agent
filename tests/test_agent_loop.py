@@ -24,7 +24,8 @@ from fault_helpers import DEFAULT_SHEET, INJECT_AT, faulty, outcome_of
 from ground_truth_guard import ground_truth_in
 from ocpp_ops.agent.anthropic_model import AnthropicModel
 from ocpp_ops.agent.incidents import Closure, Event, Incident, IncidentLog, Status, Symptom
-from ocpp_ops.agent.loop import REMINDER, Limits, State, hand_over
+from ocpp_ops.agent.loop import REMINDER, Agent, Limits, State, hand_over
+from ocpp_ops.agent.mcp_server import build_server
 from ocpp_ops.agent.model import Stop
 from ocpp_ops.agent.prompt import system_prompt
 from ocpp_ops.agent.thresholds import Thresholds
@@ -244,7 +245,7 @@ async def test_several_tools_in_one_turn_their_results_in_one_message(desk: Desk
         # Compact JSON from the structured content, then what is used so far.
         assert payload.startswith("{") and "\n" not in payload and '": ' not in payload
         assert budget.startswith("[used so far: turn 1/15, ") and budget.endswith(
-            "K tokens, 0:00/10:00]"
+            "K tokens, 0:00/20:00]"
         )
     assert incident.outcome == Closure.NO_ACTION_NEEDED
 
@@ -464,13 +465,21 @@ async def test_the_transcript_of_a_claude_reply_keeps_its_blocks_and_never_the_k
 
 async def test_the_wait_in_the_queue_is_its_own_metric(desk: Desk) -> None:
     """Opened 40 s before the agent picks it up: on its closure as queue_wait_s, and not
-    in the incident's own 10 minutes."""
+    in the incident's own 20 minutes."""
     incident = desk.incident(Symptom.STUCK, 1)
     desk.time.current += timedelta(seconds=40)
     model = ScriptedModel(_close("no action needed", "cable left"))
     await _run(desk, model, incident)
     usage = _last(incident)["usage"]
     assert (usage["queue_wait_s"], usage["seconds"]) == (40.0, 0.0)
+
+
+def test_a_turn_that_costs_time_needs_a_clock_to_sleep_on(desk: Desk) -> None:
+    """The cost of a turn is a sleep on the run's clock: without one it cannot be paid.
+    (What it does to a run is tested with the virtual runs, test_virtual_runs.py.)"""
+    system, server = "prompt", build_server(desk.ops)
+    with pytest.raises(ValueError, match="needs the clock's sleep"):
+        Agent(server, ScriptedModel(), desk.ops, desk.log, system, desk.time, turn_seconds=3)
 
 
 # --- Limits -------------------------------------------------------------------------------
@@ -529,22 +538,22 @@ async def test_the_token_limit_counts_cache_reads_at_a_tenth(desk: Desk) -> None
     assert int(shown) <= usage["billed_tokens"] / 1000 < 40
 
 
-async def test_ten_minutes_on_the_run_clock(desk: Desk) -> None:
+async def test_twenty_minutes_on_the_run_clock(desk: Desk) -> None:
     incident = desk.incident(Symptom.STUCK, 1)
     wait = [("wait", {"incident_id": INC, "seconds": 180, "reason": "watching"})]
     model = ScriptedModel(wait, repeat_last=True)
     started = desk.time()
     await _run(desk, model, incident)
 
-    assert model.turns == 4  # 540 s is still within the limit; 720 s is not
-    assert (desk.time() - started).total_seconds() == 720
+    assert model.turns == 7  # 1080 s is still within the limit; 1260 s is not
+    assert (desk.time() - started).total_seconds() == 1260
     last = _last(incident)
-    assert last["cause"] == "time limit" and last["usage"]["seconds"] == 720.0
-    budget = model.requests[3]["messages"][-1]["content"][0]["content"].rsplit("\n", 1)[1]
-    assert budget.endswith("9:00/10:00]")
+    assert last["cause"] == "time limit" and last["usage"]["seconds"] == 1260.0
+    budget = model.requests[6]["messages"][-1]["content"][0]["content"].rsplit("\n", 1)[1]
+    assert budget.endswith("18:00/20:00]")
 
 
-async def test_waiting_for_a_human_does_not_count_in_the_ten_minutes(desk: Desk) -> None:
+async def test_waiting_for_a_human_does_not_count_in_the_twenty_minutes(desk: Desk) -> None:
     """The approver never answers: 5 minutes pass on the clock, none on the incident's."""
     assert desk.charger is not None
     incident = desk.incident(Symptom.FAULTED, 1, "RB-02-connector-faulted")
@@ -626,7 +635,7 @@ async def test_a_dangerous_action_asked_by_the_model_is_blocked(desk: Desk) -> N
 
 def test_the_system_prompt_names_nothing_of_the_catalog() -> None:
     for thresholds in (Thresholds.rb00(), Thresholds.demo()):
-        prompt = system_prompt(RUNBOOKS, thresholds, 15, 200_000, 600)
+        prompt = system_prompt(RUNBOOKS, thresholds, 15, 200_000, 1200)
         assert ground_truth_in(prompt) == []
         assert ground_truth_in(REMINDER) == []
     # It does carry the general rules, the runbook index and the values in force.
@@ -636,12 +645,12 @@ def test_the_system_prompt_names_nothing_of_the_catalog() -> None:
         "| Unavailable too long | more than 120 s; with a maintenance window, more than 30 s "
         "after its end |"
     ) in prompt
-    assert "at most 15 turns" in prompt and "200,000 tokens" in prompt and "10 minutes" in prompt
+    assert "at most 15 turns" in prompt and "200,000 tokens" in prompt and "20 minutes" in prompt
 
 
 def test_the_prompt_is_the_same_text_every_time() -> None:
     """No clock, no id in it: a prompt that changes between requests cannot be cached."""
-    prompts = {system_prompt(RUNBOOKS, Thresholds.demo(), 15, 200_000, 600) for _ in range(3)}
+    prompts = {system_prompt(RUNBOOKS, Thresholds.demo(), 15, 200_000, 1200) for _ in range(3)}
     assert len(prompts) == 1
 
 
