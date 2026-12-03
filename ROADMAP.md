@@ -7,7 +7,7 @@ Show, with public code and measured numbers, that an AI agent can run real charg
 - **Budget:** 5 weeks, ~15–20 h/week (80–100 h total)
 - **Target:** public v1 (repo + demo video + results + article) before end of January 2027
 - **Started:** 2026-11-24
-- **Last updated:** 2026-12-02
+- **Last updated:** 2026-12-03
 
 ## Success metrics (to publish)
 
@@ -127,7 +127,7 @@ Plan approved on 2026-12-02 (decisions log rows of that date). One step, one com
 - [x] Step 1 (2026-12-02). Virtual time: `ManualTime` and `FakeClock` move to `src/ocpp_ops/virtual_time.py`
 - [x] Step 2 (2026-12-02). Reproducible ids, no real-time pings: CSMS command ids from a seeded source (`uuid4()` today, `timed_calls.py`); websockets keepalive pings can be switched off (`ping_interval=None`; the virtual runs of step 3 do). Before step 3 because byte-identical logs need it
 - [x] Step 3 (2026-12-02, proof green, see the decisions log). Virtual runs (`eval/`): time moves when the event loop is idle and nothing is in flight (a wrapping selector; the at-rest predicates of `tests/sim.py` move to `src/`); time is frozen while a model request is out; a wall-clock watchdog dumps every charger's state if a run stops moving. **Timebox: about one day.** Proof before step 4, on 3.11, 3.12 and 3.13: the same seed run 20 times gives byte-identical logs for a run without a model (fleet, drivers, faults, detector; the level-1 script only exists at step 9), and a scripted model with random real delays gives the same logs. Not green within the timebox: stop and report; the fallback is the hand count
-- [ ] Step 4. Agent loop: a model turn costs a fixed virtual time (3 s, both models; 0 in real-time runs; the real latency goes into the transcript); incident time limit 10 → 20 minutes
+- [x] Step 4 (2026-12-03). Agent loop: a model turn costs a fixed virtual time (3 s, both models; 0 in real-time runs; the real latency goes into the transcript); incident time limit 10 → 20 minutes
 - [ ] Step 5. One virtual-time run of a scenario with its result folder (`eval/run.py`): `fleet.yaml` with drivers, RB-00 thresholds, 2 hours of virtual time; kept: scenario, CSMS log, incident log, transcript (gzipped), result file, isolation check, `run.json` (commit, model, effort, prices date, thresholds, limits, seed, wall time). Measure the wall time per run (above 3 minutes: fall back to a 20-charger subset) and how many incidents a problem-free run opens
 - [ ] Step 6. Scoring: `symptom_at` (replaces the `symptom_shown` flag, in the result file) and an observation time per fault (`observe_s`, with a test that an untouched run opens an incident within it); B5's symptom starts at its window's end plus 10 minutes
 - [ ] Step 7. Scoring: A4 (does not recover) and B4 (jammed) escalated without the path tried get the result "escalated without trying the fix"; N6: an escalation *other* more than one hour after the session ended is accepted
@@ -418,6 +418,9 @@ Plan approved on 2026-12-02 (decisions log rows of that date). One step, one com
 | 2026-12-02 | **The at-rest rule as built** (`eval/rest.py`): every charger's link at rest, the CSMS agreeing on who is connected, no CALL pending unless a fault dropped or holds its frame, no CSMS command pending unless a fault dropped it (`CentralSystem.pending_commands`), and the agent idle, or in a tool that waits on the clock (`Operations.asleep`) or for a command. No "no injection in progress" condition, unlike the plan | With the loop idle, an injection in progress is either waiting for an answer (already covered) or asleep. Dropping the condition lets a fault's driver wait behind another fault's lost call, which the hand count could not |
 | 2026-12-02 | **On virtual time every operation ends with a sleep of 0 s** (`Operations(settle=True)`): a tool only returns once the run is at rest again. Off in real time | A charger acts after it answers (a StatusNotification after ChangeAvailability, a reboot after Reset). Without this, what the next tool reads would depend on whether that frame beat the model's reply: the run would depend on the model's latency |
 | 2026-12-02 | **A virtual world stops its chargers one at a time**, each once the CSMS has seen the previous one go (`eval/world.py`). `agent/console.py` is split into `build_console()` and `Console.run()`, so a virtual world can see the agent's state | Stopped together, their closes reached the CSMS in any order: the last lines of the log were the only difference between two runs of one seed |
+| 2026-12-03 | **The cost of a model turn, as built:** `Agent(sleep=..., turn_seconds=...)` sleeps on the run's clock after each reply (state `PAUSE`, at rest for a virtual run); a failed request costs nothing more, it is a handover. 3 s in a virtual world (`eval/world.py`, `MODEL_TURN_S`), 0 in real time. The 20-minute limit is the default of `Limits`, so real-time runs and the prompt have it too | One place pays the cost, and the clock stands still during the request itself, so an incident's time is its waits plus 3 s per turn (tested with exact values) |
+| 2026-12-03 | **`latency_s` on every request line of the transcript:** the real seconds the request took, retries included. It is the only value of a run that is not on the run's clock: the CSMS and incident logs stay byte-identical between runs, the transcript does not | A fixed virtual cost hides what the API really took; the article needs both |
+| 2026-12-03 | **The stuck-run watchdog never fires while a model request is out** (true since step 3, now tested with a model slower than the watchdog). The request's only bound is its client's: the SDK defaults of `anthropic` 2.16.0, read timeout 600 s and 2 retries | A real call with 429 / 529 backoff can take well over the watchdog's 30 s, and it is not the simulation that stopped |
 
 ## Open questions
 
@@ -450,6 +453,7 @@ Plan approved on 2026-12-02 (decisions log rows of that date). One step, one com
 - The copy of a hybrid run without a handover from the script run rests on the script-alone run being byte-identical for a seed: the step-10 proof must hold before the campaign relies on it
 - Week 4 is estimated at 35 to 45 hours against a budget of 15 to 20: it will run past one week. Nothing is cut beyond the run-review tooling (the per-fault table and the 30-scenario dev set stay)
 - Seen in step 3: B4 placed 5 s after C1 on one charger is "not injected" (its driver finds the charger offline, after C1's lost answer ended the session). The generator's rule (300 s apart) should cover it: check at step 11
+- A model call that still fails after the SDK's 2 retries is a handover ("handover without conclusion"). With 6 runs in parallel, a rate limit would then be scored against the agent. Before the campaign (step 13): more retries, fewer parallel runs, or rerun the runs that ended on a model error?
 
 ## Not in v1
 

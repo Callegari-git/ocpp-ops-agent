@@ -5,13 +5,17 @@ through the MCP client, in order, and sends all their results back in one messag
 else: every rule (guardrails, approval, verification before closing) is in the tools.
 
 The loop adds the limits. An incident gets at most 15 turns, 200,000 tokens at their
-billed weight (a cache read counts 0.1, a cache write 1.25) and 10 minutes on the run's
+billed weight (a cache read counts 0.1, a cache write 1.25) and 20 minutes on the run's
 clock (time spent waiting for a human's approval does not count). At a limit
 it stops and hands the incident to a human with a summary: a stuck agent costs a bounded
 amount, and ends in a handover, not in a loop.
 
 The conversation is append-only: the model's replies go back exactly as they came,
 reasoning blocks included, and earlier messages are never edited.
+
+On a virtual clock (the evaluation campaign), a model turn costs a fixed time: the clock
+stands still while the real request is out, then the loop sleeps `turn_seconds` on it. An
+incident's time then never depends on how fast the API answered that day.
 """
 
 import asyncio
@@ -20,6 +24,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from time import perf_counter
 from typing import Any
 
 from mcp import Client
@@ -36,7 +41,7 @@ from ocpp_ops.agent.model import ModelClient, ModelError, ModelTurn, Stop, ToolC
 from ocpp_ops.agent.operations import Operations
 from ocpp_ops.agent.transcript import Transcript
 from ocpp_ops.agent.views import incident_history_view
-from ocpp_ops.clock import Clock
+from ocpp_ops.clock import Clock, Sleep
 
 
 @dataclass(frozen=True)
@@ -45,7 +50,9 @@ class Limits:
 
     turns: int = 15
     tokens: int = 200_000  # at billed weight (Usage.billed_tokens), over every request
-    seconds: float = 600.0  # on the run's clock, approval waits excluded
+    # On the run's clock, approval waits excluded. Above the longest watch a runbook
+    # asks for (10 minutes): the turn limit is what stops an agent that goes in circles.
+    seconds: float = 1200.0
 
 
 class State(StrEnum):
@@ -53,6 +60,7 @@ class State(StrEnum):
 
     IDLE = "idle"  # no incident in hand
     MODEL = "model"  # waiting for the model's reply
+    PAUSE = "pause"  # asleep on the clock for the fixed time a model turn costs
     TOOL = "tool"  # running a tool (which may wait: a command, an approval, a wait)
 
 
@@ -64,7 +72,7 @@ class Work:
     started: datetime
     approval_wait_before: float
     # How long the incident waited between its opening (or reopening) and the moment the
-    # agent picked it up. Its own metric: not part of the incident's 10 minutes.
+    # agent picked it up. Its own metric: not part of the incident's 20 minutes.
     queue_wait_s: float = 0.0
     messages: list[dict[str, Any]] = field(default_factory=list)
     transcribed: int = 0  # messages already written to the transcript
@@ -93,10 +101,16 @@ class Agent:
         now: Clock,
         limits: Limits | None = None,
         transcript: Transcript | None = None,
+        sleep: Sleep | None = None,
+        turn_seconds: float = 0.0,
     ) -> None:
         """`operations`: the same object the server's tools call; the loop reads from it
         how long each incident waited for a human, and gives it the usage to put in a
-        closure. `transcript`: where every model request and reply is written, if given."""
+        closure. `transcript`: where every model request and reply is written, if given.
+        `turn_seconds`, with `sleep`: what a model turn costs on a virtual clock (see the
+        module's docstring). 0 in real time: the request has already taken its time."""
+        if turn_seconds > 0 and sleep is None:
+            raise ValueError("a turn that costs time needs the clock's sleep")
         self._server = server
         self._model = model
         self._operations = operations
@@ -105,6 +119,8 @@ class Agent:
         self._now = now
         self._limits = limits or Limits()
         self._transcript = transcript
+        self._sleep = sleep
+        self._turn_seconds = turn_seconds
         self._described = False  # the transcript's first line (model, prompt, tools)
         self._work: Work | None = None
         self.state = State.IDLE
@@ -154,14 +170,18 @@ class Agent:
         # replies are already there, in the lines of their requests).
         sent = [m for m in work.messages[work.transcribed :] if m["role"] == "user"]
         work.transcribed = len(work.messages) + 1  # ... and the reply that follows
+        asked = perf_counter()  # real time: how long the request took, for the record only
         try:
             reply = await self._model.turn(self._system, tools, work.messages)
         except ModelError as error:
-            self._transcribe(work, sent, None, error=str(error))
+            self._transcribe(work, sent, None, perf_counter() - asked, error=str(error))
             self._hand_over(work, EscalationCause.ERROR, f"the model call failed: {error}")
             return
         self._count(work, reply)
-        self._transcribe(work, sent, reply)
+        self._transcribe(work, sent, reply, perf_counter() - asked)
+        if self._turn_seconds > 0 and self._sleep is not None:
+            self.state = State.PAUSE
+            await self._sleep(self._turn_seconds)
         work.messages.append({"role": "assistant", "content": reply.content})
         if reply.stop == Stop.REFUSAL:
             self._hand_over(work, EscalationCause.MODEL_REFUSAL)
@@ -264,13 +284,16 @@ class Agent:
         work: Work,
         sent: Sequence[Mapping[str, Any]],
         reply: ModelTurn | None,
+        latency_s: float,
         error: str | None = None,
     ) -> None:
         if self._transcript is None:
             return
         cost = 0.0 if reply is None else self._model.cost_usd(reply.usage)
         turn = work.turns if reply is not None else work.turns + 1
-        self._transcript.request(self._now(), work.incident.id, turn, sent, reply, cost, error)
+        self._transcript.request(
+            self._now(), work.incident.id, turn, sent, reply, cost, latency_s, error
+        )
 
     # --- Handing over ---
 

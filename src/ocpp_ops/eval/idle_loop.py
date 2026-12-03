@@ -131,6 +131,9 @@ class VirtualRun:
         """Idle, not at rest: something real is on its way (a frame, a thread, a reply).
         Wait for it in real time; fail if it has been too long."""
         now = perf_counter()
+        # Waiting outside (a model request, with its retries): the count starts again each
+        # time we look, so it can never run out. That wait's only bound is its own client's
+        # timeout. The limit applies again from the moment the reply is in.
         if self._waiting_outside() or self._not_at_rest_since is None:
             self._not_at_rest_since = now
             return False

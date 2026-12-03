@@ -4,8 +4,9 @@ not as eval/rest.py says, so a VirtualRun (idle_loop.py) can let hours pass in s
 same way each time.
 
 Everything runs as in a real-time run (real WebSockets on localhost, the same classes),
-with three differences: the clock, no keepalive pings (a real-time timer of the websockets
-library), and operations that settle before they return (Operations, `settle`).
+with these differences: the clock, no keepalive pings (a real-time timer of the websockets
+library), operations that settle before they return (Operations, `settle`), and a model
+turn that costs a fixed time on the clock (Agent, `turn_seconds`).
 """
 
 import asyncio
@@ -40,6 +41,9 @@ from ocpp_ops.message_log import MessageLog
 MESSAGE_LOG = "csms.jsonl"
 INCIDENT_LOG = "incidents.jsonl"
 TRANSCRIPT = "transcript.jsonl"
+# What a model turn costs on the virtual clock, whichever model answers. The week-3 runs
+# measured 2 to 3 s per turn with both; the real time of each request is in the transcript.
+MODEL_TURN_S = 3.0
 
 
 @dataclass
@@ -70,6 +74,7 @@ async def virtual_world(
     model: ModelClient | None = None,
     runbooks: Path = Path("docs/runbooks"),
     limits: Limits | None = None,
+    turn_seconds: float = MODEL_TURN_S,
 ) -> AsyncIterator[World]:
     """Start everything on `run`'s clock, and stop it when the block exits (the fleet
     first, so each charger closes while the CSMS is still up).
@@ -145,6 +150,7 @@ async def virtual_world(
                     limits,
                     transcript,
                     settle=True,
+                    turn_seconds=turn_seconds,
                 )
                 detector = console.detector
                 rest.agents.append((console.agent, console.operations))

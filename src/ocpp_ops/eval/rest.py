@@ -49,10 +49,11 @@ def command_at_rest(central_system: CentralSystem, charger_id: str, dropped: set
 
 
 def agent_at_rest(agent: Agent, operations: Operations, central_system: CentralSystem) -> bool:
-    """No incident in hand; or inside a tool that waits on the clock (a wait, an approval's
-    timeout), or for a command's answer (command_at_rest() then says which kind). Waiting
-    for the model is never rest: its reply comes in real time."""
-    if agent.state == State.IDLE:
+    """No incident in hand; or asleep for the time a model turn costs; or inside a tool
+    that waits on the clock (a wait, an approval's timeout), or for a command's answer
+    (command_at_rest() then says which kind). Waiting for the model is never rest: its
+    reply comes in real time."""
+    if agent.state in (State.IDLE, State.PAUSE):
         return True
     if agent.state == State.MODEL:
         return False

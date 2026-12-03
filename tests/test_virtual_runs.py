@@ -9,11 +9,12 @@ Each runs twice here. For the proof itself: OCPP_OPS_PROOF_RUNS=20, on each Pyth
 """
 
 import asyncio
+import json
 import os
 import random
 import re
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,7 +25,7 @@ import pytest
 
 from fake_model import ScriptedModel, Step
 from fakes import ACCEPTED_TAG, HEARTBEAT_INTERVAL, TEST_AUTHORIZATION
-from ocpp_ops.agent.incidents import fold, read_incident_log
+from ocpp_ops.agent.incidents import Event, fold, read_incident_log
 from ocpp_ops.agent.loop import Agent, State
 from ocpp_ops.agent.model import ModelTurn, ToolSpec, Usage
 from ocpp_ops.agent.operations import Operations
@@ -33,7 +34,7 @@ from ocpp_ops.charger.charger import LinkState, VirtualCharger
 from ocpp_ops.csms.central_system import CentralSystem
 from ocpp_ops.eval.idle_loop import StuckError, VirtualRun, run_virtual
 from ocpp_ops.eval.rest import Rest, agent_at_rest, command_at_rest
-from ocpp_ops.eval.world import INCIDENT_LOG, MESSAGE_LOG, virtual_world
+from ocpp_ops.eval.world import INCIDENT_LOG, MESSAGE_LOG, TRANSCRIPT, virtual_world
 from ocpp_ops.faults.engine import FaultEngine
 from ocpp_ops.faults.scenario import FaultEntry
 from ocpp_ops.fleet.config import ChargerTemplate, Fleet, MinMax
@@ -400,20 +401,20 @@ SCRIPTS: Mapping[str, Sequence[Step]] = {
 class ScriptsByCharger:
     """A "model" with one script per charger (the incidents of a run are worked in the
     order the detector raises them, which the scripts need not know). An incident on any
-    other charger is looked at and closed. With `delays`, each reply takes a random
-    amount of *real* time first, as a model's does."""
+    other charger is looked at and closed. With `delay`, each reply first takes that many
+    seconds of *real* time (asked anew for each reply), as a model's does."""
 
     name = "scripted"
 
-    def __init__(self, delays: random.Random | None) -> None:
-        self._delays = delays
+    def __init__(self, delay: Callable[[], float] | None) -> None:
+        self._delay = delay
         self._scripts = {charger: ScriptedModel(*steps) for charger, steps in SCRIPTS.items()}
 
     async def turn(
         self, system: str, tools: Sequence[ToolSpec], messages: Sequence[Mapping[str, Any]]
     ) -> ModelTurn:
-        if self._delays is not None:
-            await asyncio.sleep(self._delays.uniform(0, 0.03))  # real time
+        if self._delay is not None:
+            await asyncio.sleep(self._delay())  # real time
         found = re.search(r"^Charger: (\S+)$", str(messages[0]["content"]), re.MULTILINE)
         assert found, "no charger in the hand-over"
         charger_id = found.group(1)
@@ -428,31 +429,56 @@ class ScriptsByCharger:
         return 0.0
 
 
-def _run_with_a_model(folder: Path, delays: random.Random | None) -> tuple[bytes, bytes]:
+def _run_with_a_model(
+    folder: Path,
+    delay: Callable[[], float] | None,
+    faults: Sequence[FaultEntry] = WORKED,
+    seconds: float = 900,
+    stuck_after_s: float = 30.0,
+) -> tuple[bytes, bytes]:
     async def main(run: VirtualRun) -> None:
         world = virtual_world(
             run,
             _fleet(7),
-            WORKED,
+            faults,
             TEST_AUTHORIZATION,
             folder,
             Thresholds.demo(),
-            model=ScriptsByCharger(delays),
+            model=ScriptsByCharger(delay),
             runbooks=RUNBOOKS,
         )
         async with world:
-            await run.run_for(900)
+            await run.run_for(seconds)
 
-    run_virtual(main)
+    run_virtual(main, stuck_after_s)
     return _logs(folder)
+
+
+def _closures(folder: Path) -> list[tuple[str, str, dict[str, Any]]]:
+    """(charger, outcome, usage) of every closure in the incident log, in order."""
+    return [
+        (event.charger_id, event.details["outcome"], event.details["usage"])
+        for event in read_incident_log(folder / INCIDENT_LOG)
+        if event.event == Event.CLOSED
+    ]
+
+
+def _requests(folder: Path) -> list[dict[str, Any]]:
+    lines = (folder / TRANSCRIPT).read_text().splitlines()
+    return [line for line in map(json.loads, lines) if line["kind"] == "request"]
+
+
+def _up_to_30_ms(seed: int) -> Callable[[], float]:
+    delays = random.Random(seed)
+    return lambda: delays.uniform(0, 0.03)
 
 
 def test_a_run_does_not_depend_on_how_long_the_model_takes(tmp_path: Path) -> None:
     """Virtual time is frozen while a model request is out, and every tool returns only
     once the run is at rest: replies that take 0 to 30 ms of real time, drawn differently
     each run, give the same CSMS log and the same incident log as instant replies."""
-    instant = _run_with_a_model(tmp_path / "instant", delays=None)
-    delayed = [_run_with_a_model(tmp_path / f"delayed-{n}", random.Random(n)) for n in range(RUNS)]
+    instant = _run_with_a_model(tmp_path / "instant", delay=None)
+    delayed = [_run_with_a_model(tmp_path / f"delayed-{n}", _up_to_30_ms(n)) for n in range(RUNS)]
 
     # The run did what the scripts say: otherwise identical logs would prove little.
     incidents = fold(read_incident_log(tmp_path / "instant" / INCIDENT_LOG))
@@ -466,3 +492,47 @@ def test_a_run_does_not_depend_on_how_long_the_model_takes(tmp_path: Path) -> No
     for n, other in enumerate(delayed):
         assert other[1] == instant[1], f"delayed run {n}: another incident log"
         assert other[0] == instant[0], f"delayed run {n}: another CSMS log"
+
+
+def test_a_model_slower_than_the_watchdog_is_not_a_run_that_stopped(tmp_path: Path) -> None:
+    """While a model request is out the run is not at rest, for as long as the request
+    takes: a real call with retries can take minutes, and its only bound is the model
+    client's own timeout. The watchdog (0.2 s here) is for the simulation, and every
+    reply of this "model" takes 0.5 s."""
+    planned = [FaultEntry(fault="N2", charger="A-005", connector=1, at=30)]
+    folder = tmp_path / "slow-model"
+    _run_with_a_model(folder, lambda: 0.5, planned, seconds=420, stuck_after_s=0.2)
+
+    requests = _requests(folder)
+    # Each request took more than twice the watchdog (a sleep may end a hair early).
+    assert len(requests) == 4 and all(request["latency_s"] > 0.45 for request in requests)
+    assert [(charger, outcome) for charger, outcome, _ in _closures(folder)] == [
+        ("A-005", "no action needed"),  # looked at during its window
+        ("A-005", "no action needed"),  # and again at the follow-up
+    ]
+
+
+def test_a_model_turn_costs_three_seconds_of_virtual_time(tmp_path: Path) -> None:
+    """Whatever the request really took (nothing here, 30 ms in the second run): an
+    incident's time is its waits on the clock plus 3 s per turn."""
+    instant, slower = tmp_path / "instant", tmp_path / "slower"
+    _run_with_a_model(instant, delay=None)
+    _run_with_a_model(slower, delay=lambda: 0.03)
+
+    seconds = {
+        (charger, outcome, usage["turns"]): usage["seconds"]
+        for charger, outcome, usage in _closures(instant)
+    }
+    assert seconds == {
+        ("A-005", "no action needed", 2): 6.0,  # twice: at first, then at the follow-up
+        ("B-001", "resolved", 5): 60 + 5 * 3,  # the wait after the Reset
+        ("A-001", "resolved", 5): (2 * HEARTBEAT_INTERVAL + 1) + 5 * 3,
+        # A read and two Resets that got no answer: three command timeouts of 30 s.
+        ("A-006", "escalated", 5): 3 * 30 + 5 * 3,
+    }
+    assert [usage["seconds"] for *_, usage in _closures(slower)] == [
+        usage["seconds"] for *_, usage in _closures(instant)
+    ]
+    # The real time of each request is on record, apart: the only value that differs.
+    assert all(request["latency_s"] >= 0 for request in _requests(instant))
+    assert all(request["latency_s"] > 0.02 for request in _requests(slower))
