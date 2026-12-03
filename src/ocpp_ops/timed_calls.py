@@ -8,6 +8,7 @@ the charger and the CSMS, wait through timed_call() instead.
 """
 
 import asyncio
+import random
 import uuid
 from collections.abc import Awaitable
 from typing import Any
@@ -22,6 +23,12 @@ from ocpp_ops.message_log import Connection, parse_frame
 # ocpp's own timer, set where it never fires first (ten years). Not None: ocpp computes
 # with it when an answer with an unknown id arrives.
 OCPP_TIMEOUT_OUT_OF_THE_WAY_S = 10 * 365 * 24 * 3600
+
+
+def seeded_message_id(rng: random.Random) -> str:
+    """A uuid4-shaped message id drawn from a seeded RNG: the same seed gives the same ids,
+    so the same run (CLAUDE.md: reproducibility). Used by both sides of the link."""
+    return str(uuid.UUID(int=rng.getrandbits(128), version=4))
 
 
 class TimedCallsChargePoint(ChargePoint):

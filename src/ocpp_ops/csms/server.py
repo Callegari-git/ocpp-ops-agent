@@ -19,8 +19,21 @@ def charger_id_from_path(path: str) -> str:
     return unquote(last_segment)
 
 
-async def start_server(central_system: CentralSystem, host: str, port: int) -> Server:
-    """Start listening. Pass port 0 to let the OS pick a free port (read it from the server)."""
+# The websockets library's default: a keepalive ping every 20 s of real time.
+KEEPALIVE_PING_SECONDS = 20.0
+
+
+async def start_server(
+    central_system: CentralSystem,
+    host: str,
+    port: int,
+    ping_interval: float | None = KEEPALIVE_PING_SECONDS,
+) -> Server:
+    """Start listening. Pass port 0 to let the OS pick a free port (read it from the server).
+
+    `ping_interval`: WebSocket keepalive, in seconds of *real* time (the library's own
+    timer, not the injected clock). None: no pings, for runs on virtual time.
+    """
 
     async def handler(connection: ServerConnection) -> None:
         assert connection.request is not None  # set once the handshake has succeeded
@@ -35,6 +48,7 @@ async def start_server(central_system: CentralSystem, host: str, port: int) -> S
         port,
         subprotocols=[OCPP_SUBPROTOCOL],
         process_request=_reject_missing_charger_id,
+        ping_interval=ping_interval,
     )
 
 

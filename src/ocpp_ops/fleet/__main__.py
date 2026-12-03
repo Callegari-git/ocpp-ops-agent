@@ -164,6 +164,8 @@ async def run_embedded(
             now=utc_now,
             sleep=asyncio.sleep,
             authorization=authorization,
+            # Part of the seeded run, like the chargers' own message ids.
+            command_id_seed=fleet.seed,
         )
         engine = None
         if scenario is not None:

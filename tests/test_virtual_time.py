@@ -7,13 +7,21 @@ virtual time moves by exactly the timeout, and the call fails.
 
 import asyncio
 import gc
+from pathlib import Path
 from typing import Any
 
 import pytest
 from ocpp.v16 import call
 from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 
-from fakes import ACCEPTED_TAG, CALL_TIMEOUT, CsmsHarness, fake_charger, wait_until
+from fakes import (
+    ACCEPTED_TAG,
+    CALL_TIMEOUT,
+    CsmsHarness,
+    fake_charger,
+    running_csms,
+    wait_until,
+)
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.commands import ChargerNotConnectedError, CommandTimeoutError
 from ocpp_ops.message_log import Direction, Frame
@@ -202,3 +210,22 @@ async def test_a_caller_cancelled_while_the_call_unwinds_stays_cancelled() -> No
 
     with pytest.raises(asyncio.CancelledError):
         await caller
+
+
+@pytest.mark.parametrize("ping_interval", [None, 20.0], ids=["off", "default"])
+async def test_keepalive_pings_can_be_switched_off_on_both_sides(
+    time: ManualTime, tmp_path: Path, ping_interval: float | None
+) -> None:
+    """websockets' keepalive is a real-time timer of the library (a ping every 20 s by
+    default), on the charger's side and on the CSMS's. A run on virtual time switches
+    both off: nothing in it may depend on how long the machine takes."""
+    log_path = tmp_path / "messages.jsonl"
+    async with running_csms(time, log_path, ping_interval=ping_interval) as csms:
+        charger = make_charger(csms.url, time, ping_interval=ping_interval)
+        async with running(charger, csms):
+            await boot(time, csms, charger)
+            [server_side] = csms.server.connections
+            assert server_side.ping_interval == ping_interval
+            # Test-only access to the charger's connection, as sim.drop_connection().
+            assert charger._websocket is not None
+            assert charger._websocket.ping_interval == ping_interval
