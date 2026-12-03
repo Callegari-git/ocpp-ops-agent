@@ -19,6 +19,12 @@ htmlcov/
 # Project
 logs/
 
+# Local environment files: they may hold secrets (the API key is read from
+# OCPP_OPS_ANTHROPIC_KEY). A .env.example with no value in it stays trackable.
+.env
+.env.*
+!.env.example
+
 # Local Claude Code settings (the shared .claude/settings.json stays tracked)
 .claude/settings.local.json
 
