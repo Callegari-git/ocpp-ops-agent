@@ -55,15 +55,19 @@ class AnthropicModel:
         effort: str = EFFORT,
         max_tokens: int = MAX_TOKENS,
         client: Any = None,
+        max_retries: int | None = None,
     ) -> None:
         """`client`: an AsyncAnthropic, or a stand-in for tests; built from `api_key` if
-        not given."""
+        not given. `max_retries`: how many times the SDK retries a request that failed on
+        a rate limit, an overload or the connection; None keeps its default (2). The
+        evaluation campaign asks for more: its runs call the API in parallel."""
         if model not in PRICES:
             raise ValueError(f"no model {model!r} here: one of {', '.join(MODELS)}")
         self.name = model
         self.effort = effort
         self._max_tokens = max_tokens
-        self._client = client or anthropic.AsyncAnthropic(api_key=api_key)
+        retries = {} if max_retries is None else {"max_retries": max_retries}
+        self._client = client or anthropic.AsyncAnthropic(api_key=api_key, **retries)
 
     async def turn(
         self, system: str, tools: Sequence[ToolSpec], messages: Sequence[Mapping[str, Any]]

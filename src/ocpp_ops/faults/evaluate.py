@@ -7,7 +7,7 @@ baseline both go through the CSMS, so both are counted the same way. Reads
 """
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -51,10 +51,13 @@ class Result(StrEnum):
     FALSE_POSITIVE = "false positive"
     NOT_INJECTED = "not injected"
     # The incident went to a human without a conclusion: a turn, token or time limit was
-    # reached, or the model refused, failed or said nothing useful. Its own outcome: never
+    # reached, or the model refused or said nothing useful. Its own outcome: never
     # a success, never "no action (correct)", whatever the charger looks like at the end.
     HANDOVER_ON_LIMIT = "handover on limit"
     HANDOVER_WITHOUT_CONCLUSION = "handover without conclusion"
+    # A model request failed after the client's retries (rate limit, overload, connection).
+    # Not a decision of the agent: such a run is not scored. It is run again, and counted.
+    MODEL_ERROR = "model error"
 
 
 _LIMITS = {EscalationCause.TURN_LIMIT, EscalationCause.TOKEN_LIMIT, EscalationCause.TIME_LIMIT}
@@ -270,10 +273,22 @@ def _with_incidents(
         and not verdict.resolved
     ]
     report = incident_report(incidents)
+    if model_errors(event for incident in incidents for event in incident.events):
+        # Whatever else happened: the work on this target was cut short by the API.
+        return Result.MODEL_ERROR, wrong
     if report.handover is None or result in (Result.NOT_INJECTED, Result.NO_SYMPTOM):
         return result, wrong
     on_limit = report.handover in {cause.value for cause in _LIMITS}
     return (Result.HANDOVER_ON_LIMIT if on_limit else Result.HANDOVER_WITHOUT_CONCLUSION), wrong
+
+
+def model_errors(events: Iterable[IncidentEvent]) -> int:
+    """How many incidents were handed over because a model request failed. More than 0
+    in a run: the run is not scored (evaluation campaign: it is run again)."""
+    return sum(
+        event.event == Event.ESCALATED and event.details["cause"] == EscalationCause.ERROR
+        for event in events
+    )
 
 
 def _outcome(
