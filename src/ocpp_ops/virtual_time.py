@@ -1,21 +1,37 @@
-"""Virtual time for tests: the clock and every sleep move only when the test says so."""
+"""Virtual time: a clock and a sleep that move only when whoever drives the run says so.
+
+Code that takes an injected `now` and `sleep` (clock.py) gets these in place of real time.
+Tests use them to assert exact timings; the evaluation campaign uses them to run hours of
+fleet time in minutes, the same way from one run to the next.
+"""
 
 import asyncio
 import heapq
 import itertools
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
-from fakes import FakeClock
+
+class FakeClock:
+    """A clock that only moves when it is told to."""
+
+    def __init__(self, start: datetime = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)) -> None:
+        self.current = start
+
+    def __call__(self) -> datetime:
+        return self.current
+
+    def advance(self, seconds: float) -> None:
+        self.current += timedelta(seconds=seconds)
 
 
 class ManualTime(FakeClock):
     """A FakeClock that can also `sleep`, for code that takes injected `now` and `sleep`.
 
-    sleep(s) parks the caller until the test calls advance_to_next() and that sleeper is the
-    earliest one. Nothing waits in real time, and timings can be asserted exactly.
+    sleep(s) parks the caller until the driver calls advance_to_next() and that sleeper is
+    the earliest one. Nothing waits in real time, and timings can be asserted exactly.
 
-    Network I/O still happens in real time, so a test advances one step, then waits (with
-    wait_until) for the effect and for the code to be asleep again before the next step.
+    Network I/O still happens in real time, so the driver advances one step, then waits for
+    the effect and for the code to be asleep again before the next step.
     """
 
     def __init__(self) -> None:

@@ -124,7 +124,7 @@ Show, with public code and measured numbers, that an AI agent can run real charg
 Plan approved on 2026-12-02 (decisions log rows of that date). One step, one commit. Estimate: 35 to 45 hours, about twice a week's budget.
 
 - [x] Step 0 (2026-12-02): plan reviewed, decisions recorded here
-- [ ] Step 1. Virtual time: `ManualTime` and `FakeClock` move to `src/ocpp_ops/virtual_time.py`
+- [x] Step 1 (2026-12-02). Virtual time: `ManualTime` and `FakeClock` move to `src/ocpp_ops/virtual_time.py`
 - [ ] Step 2. Reproducible ids, no real-time pings: CSMS command ids from a seeded source (`uuid4()` today, `timed_calls.py`); websockets keepalive pings off in virtual runs. Before step 3 because byte-identical logs need it
 - [ ] Step 3. Virtual runs (`eval/`): time moves when the event loop is idle and nothing is in flight (a wrapping selector; the at-rest predicates of `tests/sim.py` move to `src/`); time is frozen while a model request is out; a wall-clock watchdog dumps every charger's state if a run stops moving. **Timebox: about one day.** Proof before step 4, on 3.11, 3.12 and 3.13: the same seed run 20 times gives byte-identical logs for a run without a model (fleet, drivers, faults, detector; the level-1 script only exists at step 9), and a scripted model with random real delays gives the same logs. Not green within the timebox: stop and report; the fallback is the hand count
 - [ ] Step 4. Agent loop: a model turn costs a fixed virtual time (3 s, both models; 0 in real-time runs; the real latency goes into the transcript); incident time limit 10 → 20 minutes
@@ -411,6 +411,7 @@ Plan approved on 2026-12-02 (decisions log rows of that date). One step, one com
 | 2026-12-02 | **Headline: one unit per scenario.** A hard scenario is good only if all its problems are; look-alikes mixed into a run count as false-positive checks only | A quiet charger left alone would otherwise inflate every arm's rate |
 | 2026-12-02 | **Statistics:** the headline rate with a 95% bootstrap confidence interval resampled by scenario (the 3 repetitions stay together), standard library only, plus the number of scenarios whose repetitions disagree. The same interval for the Haiku-Sonnet difference | Three repetitions of one scenario are not independent: resampling runs would make the interval too narrow |
 | 2026-12-02 | **Escalation review:** about 30 drawn with the test seed (6 from the script's templates, 12 per model, spread over families, held-out types included), shown as a technician would get them with the observable facts and the ground truth, arm and model hidden. **No run-review tooling:** a few transcripts are read by hand. Every transcript is kept, gzipped per run | Blind to who wrote it is what matters; the ground truth is needed to judge "right symptom". Tooling for a dozen transcripts is not worth its hours |
+| 2026-12-02 | `ManualTime` and `FakeClock` live in `src/ocpp_ops/virtual_time.py`, moved unchanged; the tests import them from there (no re-export left in `tests/`), and `tests/test_manual_time.py` tests them directly. That file is allowed to compare `sleeper_count` by itself | The campaign runs on them, so they are product code and need their own tests. The guard on bare `sleeper_count ==` protects waits with a charger whose CALL may be in flight: these tests have none |
 
 ## Open questions
 

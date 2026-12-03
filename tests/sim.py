@@ -9,13 +9,13 @@ from pathlib import Path
 from ocpp.v16.enums import ChargePointStatus
 
 from fakes import CsmsHarness, wait_until
-from manual_time import ManualTime
 from ocpp_ops.charger.charger import DEFAULT_MAX_POWER_W, LinkState, VirtualCharger
 from ocpp_ops.charger.hooks import ChargerHooks
 from ocpp_ops.clock import Sleep
 from ocpp_ops.csms.central_system import CentralSystem
 from ocpp_ops.csms.registry import Registry
 from ocpp_ops.message_log import LogRecord, MessageLog
+from ocpp_ops.virtual_time import ManualTime
 
 REBOOT_DELAY = 5.0
 

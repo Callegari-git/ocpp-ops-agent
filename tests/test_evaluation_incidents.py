@@ -8,9 +8,8 @@ from typing import Any
 
 from agent_helpers import Desk, work_incident
 from fake_model import ScriptedModel, Step
-from fakes import CsmsHarness, FakeClock
+from fakes import CsmsHarness
 from fault_helpers import DEFAULT_SHEET, INJECT_AT, faulty
-from manual_time import ManualTime
 from ocpp_ops.agent.incidents import (
     Closure,
     EscalationCause,
@@ -26,6 +25,7 @@ from ocpp_ops.faults.engine import FaultEngine
 from ocpp_ops.faults.evaluate import Outcome, Result, evaluate, incident_report
 from ocpp_ops.faults.ground_truth import ground_truth
 from ocpp_ops.faults.scenario import FaultEntry
+from ocpp_ops.virtual_time import FakeClock, ManualTime
 from sim import read_log
 
 INC = "$INCIDENT"

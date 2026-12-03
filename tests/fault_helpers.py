@@ -15,7 +15,6 @@ from ocpp.v16.enums import ChargePointErrorCode as E
 from ocpp.v16.enums import ChargePointStatus as S
 
 from fakes import ACCEPTED_TAG, CALL_TIMEOUT, HEARTBEAT_INTERVAL, CsmsHarness, wait_until
-from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.commands import CommandTimeoutError
 from ocpp_ops.csms.escalation import EscalationFamily
@@ -24,6 +23,7 @@ from ocpp_ops.faults.evaluate import Outcome, evaluate
 from ocpp_ops.faults.scenario import FaultEntry
 from ocpp_ops.fleet.config import ChargerSpec
 from ocpp_ops.fleet.reference import standard_sheet
+from ocpp_ops.virtual_time import ManualTime
 from session_helpers import boot, charger_state
 from sim import (
     REBOOT_DELAY,

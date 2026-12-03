@@ -11,7 +11,6 @@ from ocpp.v16.enums import AuthorizationStatus, Reason
 from ocpp.v16.enums import ChargePointErrorCode as E
 from ocpp.v16.enums import ChargePointStatus as S
 
-from fakes import FakeClock
 from ocpp_ops.agent.incidents import Closure, Event, IncidentLog, Symptom
 from ocpp_ops.agent.views import (
     MAX_MESSAGES,
@@ -40,6 +39,7 @@ from ocpp_ops.fleet.config import ChargerSpec
 from ocpp_ops.fleet.reference import standard_sheet
 from ocpp_ops.fleet.status_rows import rows_from_registry
 from ocpp_ops.message_log import LogRecord
+from ocpp_ops.virtual_time import FakeClock
 
 RUNBOOKS = Path(__file__).parent.parent / "docs" / "runbooks"
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)

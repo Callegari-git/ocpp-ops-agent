@@ -10,7 +10,6 @@ import pytest
 
 from fakes import wait_until
 from ground_truth_guard import ground_truth_in
-from manual_time import ManualTime
 from ocpp_ops.agent.approval import (
     APPROVAL_TIMEOUT_S,
     Answer,
@@ -23,6 +22,7 @@ from ocpp_ops.eval.approver import SimulatedApprover
 from ocpp_ops.faults.catalog import FAULTS, Fault
 from ocpp_ops.faults.engine import FaultEngine, Placed
 from ocpp_ops.faults.scenario import FaultEntry
+from ocpp_ops.virtual_time import ManualTime
 
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 RESET = ApprovalRequest(

@@ -29,7 +29,6 @@ from fakes import (
     wait_until,
 )
 from ground_truth_guard import ENGINE_WORDS, FAULT_IDS
-from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.escalation import EscalationFamily
 from ocpp_ops.faults.catalog import FAULTS, MAINTENANCE_NOTE, WrongHeartbeatInterval
@@ -42,6 +41,7 @@ from ocpp_ops.fleet.config import ChargerTemplate, Fleet, MinMax, Usage
 from ocpp_ops.fleet.launcher import FleetMember, build_fleet, run_fleet
 from ocpp_ops.fleet.reference import sheets_by_charger, standard_config
 from ocpp_ops.fleet.usage import TagPool
+from ocpp_ops.virtual_time import ManualTime
 from sim import (
     asleep,
     assert_closed_cleanly,

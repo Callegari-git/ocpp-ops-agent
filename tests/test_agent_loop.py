@@ -22,7 +22,6 @@ from fake_model import ScriptedModel, Step, error
 from fakes import CsmsHarness, wait_until
 from fault_helpers import DEFAULT_SHEET, INJECT_AT, faulty, outcome_of
 from ground_truth_guard import ground_truth_in
-from manual_time import ManualTime
 from ocpp_ops.agent.anthropic_model import AnthropicModel
 from ocpp_ops.agent.incidents import Closure, Event, Incident, IncidentLog, Status, Symptom
 from ocpp_ops.agent.loop import REMINDER, Limits, State, hand_over
@@ -32,6 +31,7 @@ from ocpp_ops.agent.thresholds import Thresholds
 from ocpp_ops.agent.transcript import Transcript
 from ocpp_ops.faults.evaluate import Result
 from ocpp_ops.faults.scenario import FaultEntry
+from ocpp_ops.virtual_time import ManualTime
 from session_helpers import boot, start_session
 from sim import make_charger, running
 

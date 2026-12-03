@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from fakes import FakeClock
 from ground_truth_guard import ground_truth_in
 from ocpp_ops.agent.incidents import (
     DETAILS,
@@ -26,6 +25,7 @@ from ocpp_ops.agent.incidents import (
     on_symptom,
     read_incident_log,
 )
+from ocpp_ops.virtual_time import FakeClock
 
 KEY: Key = ("CP_1", 2, Symptom.UNAVAILABLE)
 AGENT = "agent:test"

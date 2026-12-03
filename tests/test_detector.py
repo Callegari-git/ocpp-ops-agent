@@ -11,8 +11,7 @@ from ocpp.v16.enums import AuthorizationStatus, Reason
 from ocpp.v16.enums import ChargePointErrorCode as E
 from ocpp.v16.enums import ChargePointStatus as S
 
-from fakes import HEARTBEAT_INTERVAL, FakeClock, running_csms, wait_until
-from manual_time import ManualTime
+from fakes import HEARTBEAT_INTERVAL, running_csms, wait_until
 from ocpp_ops.agent.detector import Detection, Detector, Observed, detect
 from ocpp_ops.agent.incidents import Closure, Event, Incident, IncidentLog, Status, Symptom
 from ocpp_ops.agent.thresholds import Thresholds
@@ -20,6 +19,7 @@ from ocpp_ops.csms.registry import ENERGY_REGISTER, POWER, MeterReading, Registr
 from ocpp_ops.fleet.config import ChargerSpec, load_fleet
 from ocpp_ops.fleet.reference import standard_sheet
 from ocpp_ops.fleet.status_rows import rows_from_registry
+from ocpp_ops.virtual_time import FakeClock, ManualTime
 
 # Reused as they are: the fleet-with-drivers harness of the usage tests.
 from test_usage import _build, _fleet, _quiet, _running_fleet

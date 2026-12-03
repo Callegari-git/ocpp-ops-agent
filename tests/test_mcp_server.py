@@ -14,11 +14,11 @@ from mcp import Client
 from agent_helpers import YES, Desk, make_desk
 from fakes import CsmsHarness, wait_until
 from ground_truth_guard import ground_truth_in
-from manual_time import ManualTime
 from ocpp_ops.agent.incidents import Event, IncidentLog, Symptom
 from ocpp_ops.agent.mcp_server import INSTRUCTIONS, SERVER_NAME, TOOLS, build_server, serve_http
 from ocpp_ops.agent.operations import Operations
 from ocpp_ops.agent.views import MAX_RESULT_CHARS, size
+from ocpp_ops.virtual_time import ManualTime
 from session_helpers import boot, start_session
 from sim import make_charger, running
 

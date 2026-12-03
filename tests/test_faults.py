@@ -29,7 +29,6 @@ from fault_helpers import (
     settle_all,
     start_charging,
 )
-from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.escalation import EscalationFamily
 from ocpp_ops.csms.registry import energy_register_wh, power_w
@@ -40,6 +39,7 @@ from ocpp_ops.faults.spec import Invasiveness
 from ocpp_ops.fleet.reference import standard_sheet
 from ocpp_ops.fleet.status_grid import OutOfService, out_of_service
 from ocpp_ops.fleet.status_rows import Severity, attention, rows_from_registry
+from ocpp_ops.virtual_time import ManualTime
 from session_helpers import calls, charger_state
 from sim import REBOOT_DELAY, read_log
 

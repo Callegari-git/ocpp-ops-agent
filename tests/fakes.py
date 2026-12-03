@@ -4,7 +4,6 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -33,6 +32,7 @@ from ocpp_ops.csms.central_system import CentralSystem
 from ocpp_ops.csms.registry import Registry
 from ocpp_ops.csms.server import start_server
 from ocpp_ops.message_log import MessageLog
+from ocpp_ops.virtual_time import FakeClock
 
 OCPP16 = Subprotocol("ocpp1.6")
 HEARTBEAT_INTERVAL = 42
@@ -47,19 +47,6 @@ EXPIRED_TAG = "TAG-EXPIRED"
 TEST_AUTHORIZATION = AuthorizationList(
     {ACCEPTED_TAG: "Accepted", BLOCKED_TAG: "Blocked", EXPIRED_TAG: "Expired"}
 )
-
-
-class FakeClock:
-    """A clock that only moves when the test says so."""
-
-    def __init__(self, start: datetime = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)) -> None:
-        self.current = start
-
-    def __call__(self) -> datetime:
-        return self.current
-
-    def advance(self, seconds: float) -> None:
-        self.current += timedelta(seconds=seconds)
 
 
 class RecordingRegistry(Registry):
