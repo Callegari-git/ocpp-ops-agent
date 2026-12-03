@@ -112,12 +112,13 @@ async def run_fleet(members: list[FleetMember], sleep: Sleep) -> None:
     """
     async with asyncio.TaskGroup() as tasks:
         for member in members:
-            tasks.create_task(_start(member, sleep), name=member.charger.id)
+            tasks.create_task(run_member(member, sleep), name=member.charger.id)
 
 
-async def _start(member: FleetMember, sleep: Sleep) -> None:
-    """Start-up delay, then the charger and its drivers. Drivers only act once the charger
-    has booted, so they start together with it."""
+async def run_member(member: FleetMember, sleep: Sleep) -> None:
+    """One charger of the fleet, until cancelled: its start-up delay, then the charger and
+    its drivers. Drivers only act once the charger has booted, so they start together
+    with it."""
     await sleep(member.startup_delay)
     async with asyncio.TaskGroup() as tasks:
         tasks.create_task(member.charger.run())

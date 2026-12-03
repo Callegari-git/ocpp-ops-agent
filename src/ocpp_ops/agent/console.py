@@ -9,6 +9,7 @@ the terminal sees what is seen, decided and done (and answers the approval promp
 import asyncio
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from ocpp_ops.agent.approval import Approver
@@ -46,44 +47,97 @@ async def run_console(
     """Detect, hand over, work: until cancelled. `message_log`: the CSMS's JSONL log;
     `incident_log`: where the incident log is written; `write` prints a line;
     `transcript`: where the model's requests and replies are written, if given."""
-    limits = limits or Limits()
-    queue: asyncio.Queue[Incident] = asyncio.Queue()
     with (
         IncidentLog(incident_log, now, lambda event: write(describe(event))) as incidents,
         _transcript(transcript) as written,
     ):
-        detector = Detector(
-            list(specs),
-            central_system.registry,
-            heartbeat_interval,
-            sheets,
-            incidents,
-            thresholds,
-            now,
-            sleep,
-            queue.put_nowait,
-        )
-        operations = Operations(
+        console = build_console(
             central_system,
             specs,
             heartbeat_interval,
             sheets,
             message_log,
             incidents,
-            detector,
+            model,
             approver,
+            thresholds,
+            runbooks,
             now,
             sleep,
-            runbooks,
-            actor=f"agent:{model.name}",
+            limits,
+            written,
         )
-        system = system_prompt(runbooks, thresholds, limits.turns, limits.tokens, limits.seconds)
-        agent = Agent(
-            build_server(operations), model, operations, incidents, system, now, limits, written
-        )
+        await console.run()
+
+
+@dataclass
+class Console:
+    """The parts of a console, wired together."""
+
+    detector: Detector
+    operations: Operations
+    agent: Agent
+    queue: asyncio.Queue[Incident]  # from the detector to the agent
+
+    async def run(self) -> None:
+        """Detect, hand over, work: until cancelled."""
         async with asyncio.TaskGroup() as tasks:
-            tasks.create_task(detector.run())
-            tasks.create_task(agent.run(queue))
+            tasks.create_task(self.detector.run())
+            tasks.create_task(self.agent.run(self.queue))
+
+
+def build_console(
+    central_system: CentralSystem,
+    specs: Sequence[ChargerSpec],
+    heartbeat_interval: int,
+    sheets: Mapping[str, Mapping[str, str]],
+    message_log: Path,
+    incidents: IncidentLog,
+    model: ModelClient,
+    approver: Approver,
+    thresholds: Thresholds,
+    runbooks: Path,
+    now: Clock,
+    sleep: Sleep,
+    limits: Limits | None = None,
+    transcript: Transcript | None = None,
+    settle: bool = False,
+) -> Console:
+    """The detector, the operations and the agent on one CSMS and one incident log, not
+    started. `settle`: for runs on virtual time (see Operations)."""
+    limits = limits or Limits()
+    queue: asyncio.Queue[Incident] = asyncio.Queue()
+    detector = Detector(
+        list(specs),
+        central_system.registry,
+        heartbeat_interval,
+        sheets,
+        incidents,
+        thresholds,
+        now,
+        sleep,
+        queue.put_nowait,
+    )
+    operations = Operations(
+        central_system,
+        specs,
+        heartbeat_interval,
+        sheets,
+        message_log,
+        incidents,
+        detector,
+        approver,
+        now,
+        sleep,
+        runbooks,
+        actor=f"agent:{model.name}",
+        settle=settle,
+    )
+    system = system_prompt(runbooks, thresholds, limits.turns, limits.tokens, limits.seconds)
+    agent = Agent(
+        build_server(operations), model, operations, incidents, system, now, limits, transcript
+    )
+    return Console(detector, operations, agent, queue)
 
 
 @contextmanager
