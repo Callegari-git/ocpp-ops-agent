@@ -3,7 +3,6 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from ocpp.v16.enums import AuthorizationStatus, ChargePointErrorCode, ChargePointStatus, Reason
 
-from fakes import FakeClock
 from ocpp_ops.csms.registry import (
     MAX_ANOMALIES,
     MAX_FINISHED_TRANSACTIONS,
@@ -13,6 +12,7 @@ from ocpp_ops.csms.registry import (
     SampledValue,
     energy_register_wh,
 )
+from ocpp_ops.virtual_time import FakeClock
 
 
 def test_connect_creates_charger() -> None:

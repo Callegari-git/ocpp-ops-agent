@@ -69,7 +69,8 @@ def test_a_csms_left_blocked_after_a_failure_does_not_hang_the_run(
         import pytest
         from websockets.asyncio.client import connect
 
-        from fakes import FakeClock, running_csms
+        from fakes import running_csms
+        from ocpp_ops.virtual_time import FakeClock
 
         @pytest.fixture
         async def csms(tmp_path):

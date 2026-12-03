@@ -27,13 +27,13 @@ from fakes import (
     running_csms,
     wait_until,
 )
-from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger, charger_endpoint
 from ocpp_ops.charger.protocol import ChargerChargePoint
 from ocpp_ops.charger.state_machine import InvalidTransitionError
 from ocpp_ops.csms.registry import ChargerState, ConfigurationKey
 from ocpp_ops.csms.server import charger_id_from_path
 from ocpp_ops.message_log import LogRecord, MessageLog
+from ocpp_ops.virtual_time import ManualTime
 from sim import REBOOT_DELAY, asleep, assert_closed_cleanly, make_charger, running
 
 CHARGER_CALL_TIMEOUT = 2.0  # sim.make_charger

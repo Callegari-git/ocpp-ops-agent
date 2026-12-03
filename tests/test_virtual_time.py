@@ -14,11 +14,11 @@ from ocpp.v16 import call
 from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 
 from fakes import ACCEPTED_TAG, CALL_TIMEOUT, CsmsHarness, fake_charger, wait_until
-from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.commands import ChargerNotConnectedError, CommandTimeoutError
 from ocpp_ops.message_log import Direction, Frame
 from ocpp_ops.timed_calls import TimedCallsChargePoint
+from ocpp_ops.virtual_time import ManualTime
 from session_helpers import IDLE, boot, settle
 from sim import asleep, make_charger, running
 

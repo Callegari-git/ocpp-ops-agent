@@ -12,7 +12,6 @@ from ocpp.v16.enums import ChargePointErrorCode as E
 from ocpp.v16.enums import ChargePointStatus as S
 
 from fakes import wait_until
-from manual_time import ManualTime
 from ocpp_ops.fleet.status_grid import (
     BLUE,
     GRAY,
@@ -28,6 +27,7 @@ from ocpp_ops.fleet.status_grid import (
     summary_lines,
 )
 from ocpp_ops.fleet.status_rows import ChargerRow
+from ocpp_ops.virtual_time import ManualTime
 from status_helpers import NOW, row
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")

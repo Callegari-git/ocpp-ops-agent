@@ -13,16 +13,17 @@ from typing import cast
 
 import pytest
 
-from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.central_system import CentralSystem
+from ocpp_ops.virtual_time import ManualTime
 from sim import asleep
 
 TESTS = Path(__file__).parent
 # The count compared directly, either way round: `sleeper_count == n`, `n != ...sleeper_count`.
 BARE_COUNT = re.compile(r"sleeper_count\s*[=!]=|[=!]=\s*[\w.]*sleeper_count")
-# sim.py holds the helper; this file holds the pattern.
-ALLOWED = {"sim.py", Path(__file__).name}
+# sim.py holds the helper; this file holds the pattern; test_manual_time.py tests the
+# counter itself, with no charger and no CALL that could be in flight.
+ALLOWED = {"sim.py", Path(__file__).name, "test_manual_time.py"}
 
 
 class _Charger:

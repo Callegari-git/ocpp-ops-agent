@@ -16,10 +16,10 @@ from ocpp.v16.enums import ChargePointStatus as S
 from agent_helpers import NO, YES, Desk, make_desk
 from fakes import CALL_TIMEOUT, HEARTBEAT_INTERVAL, CsmsHarness, fake_charger, wait_until
 from ground_truth_guard import ground_truth_in
-from manual_time import ManualTime
 from ocpp_ops.agent.approval import ApprovalRequest
 from ocpp_ops.agent.incidents import Event, IncidentLog, Status, Symptom
 from ocpp_ops.csms.maintenance import MaintenanceWindow
+from ocpp_ops.virtual_time import ManualTime
 from session_helpers import IDLE, boot, charger_state, settle, start_session
 from sim import REBOOT_DELAY, asleep, drop_connection, make_charger, read_log, running
 
