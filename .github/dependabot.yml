@@ -1,0 +1,29 @@
+# Dependabot version updates: once a month, one grouped pull request per ecosystem for
+# minor and patch updates. A major update matches no group, so it comes as a pull request
+# of its own: our dependencies are capped at their major version on purpose
+# (pyproject.toml), and a major is adopted by a decision, not by a merge button.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: / # pyproject.toml
+    schedule:
+      interval: monthly
+    # A range such as ">=2.16,<3" is left alone while it allows the new release, and a
+    # change is proposed only when it does not (a new major, or ruff's exact pin). The
+    # default for pip would raise the lower bound, or widen the range, at every release.
+    versioning-strategy: increase-if-necessary
+    open-pull-requests-limit: 3
+    groups:
+      python-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: / # .github/workflows
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    groups:
+      actions-minor-patch:
+        patterns: ["*"]
+        update-types: [minor, patch]
