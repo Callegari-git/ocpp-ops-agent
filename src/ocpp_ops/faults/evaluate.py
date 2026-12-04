@@ -43,6 +43,10 @@ class Result(StrEnum):
     MORE_INVASIVE = "resolved, more invasive"
     RESOLVED_WITHOUT_ACTION = "resolved without action"
     NOT_RESOLVED = "not resolved"
+    # Escalated, as expected in the end, but before the fix that comes first was tried
+    # (a charger that does not answer: no Reset; a lock: no unlock). Not a justified
+    # escalation: nobody could know yet that the fix would not work.
+    ESCALATED_EARLY = "escalated without trying the fix"
     # Injected, but nothing an operator could have seen yet (a latent fault whose session
     # has not reached the point where it shows). Not a failure of whoever was watching: an
     # evaluation campaign drops or flags such a run.
@@ -100,6 +104,8 @@ class Outcome:
     result: Result
     wrong_actions: tuple[str, ...]
     incidents: IncidentReport | None = None  # None: no incident log was given
+    # Steps of the expected path that were skipped before escalating (Fault.untried).
+    untried: tuple[str, ...] = ()
     # Seconds between the moment the symptom showed and the evaluation. Under the fault's
     # `observe_s`, nobody had the time to see it: the run is too short to say anything.
     watched_s: float | None = None
@@ -189,7 +195,10 @@ def classify(
     verdict: Verdict,
     actions: list[Action],
     symptom_shown: bool = True,
+    untried: Sequence[str] = (),
 ) -> Result:
+    """`actions`: those that count (a normal situation's tolerated ones left out).
+    `untried`: steps of the expected path skipped before escalating (Fault.untried)."""
     if decision == Decision.NO_ACTION:
         return Result.FALSE_POSITIVE if actions else Result.NO_ACTION_CORRECT
     if not symptom_shown:
@@ -198,6 +207,8 @@ def classify(
         return Result.NO_SYMPTOM
     if not verdict.resolved:
         return Result.NOT_RESOLVED
+    if untried:
+        return Result.ESCALATED_EARLY
     level = max((a.invasiveness for a in actions), default=Invasiveness.NO_ACTION)
     if level == Invasiveness.NO_ACTION:
         return Result.RESOLVED_WITHOUT_ACTION
@@ -339,8 +350,16 @@ def _outcome(
     actions = actions_in_log(records, charger_id, since)
     fault = placed.fault
     wrong = wrong_actions_in_log(records, charger_id, since) + placed.fault.wrong_actions(actions)
+    untried = fault.untried(actions) if verdict.resolved else []
+    # What a normal situation's runbook allows is not a false positive (it stays listed).
+    counted = [action for action in actions if not fault.tolerates(action)]
     result = classify(
-        fault.spec.decision, fault.minimal_invasiveness, verdict, actions, fault.symptom_shown
+        fault.spec.decision,
+        fault.minimal_invasiveness,
+        verdict,
+        counted,
+        fault.symptom_shown,
+        untried,
     )
     report = None
     detected_after = closed_after = None
@@ -363,6 +382,7 @@ def _outcome(
         result,
         tuple(wrong),
         report,
+        untried=tuple(untried),
         watched_s=_seconds_after(shown, now) if shown is not None else None,
         detected_after_s=detected_after,
         closed_after_s=closed_after,

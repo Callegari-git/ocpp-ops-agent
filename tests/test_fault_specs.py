@@ -318,6 +318,21 @@ def test_classify(
 
 
 @pytest.mark.parametrize(
+    ("resolved", "expected"),
+    [(True, Result.ESCALATED_EARLY), (False, Result.NOT_RESOLVED)],
+    ids=["escalated", "not-escalated"],
+)
+def test_an_escalation_that_skipped_the_fix_is_its_own_result(
+    resolved: bool, expected: Result
+) -> None:
+    """Only once the escalation is there: before it, the fault is simply not resolved."""
+    verdict, actions = Verdict(resolved, ""), [_act(I.ESCALATE)]
+    untried = ["Reset Soft"]
+    result = classify(Decision.FIX_ELSE_ESCALATE, I.RESET_HARD, verdict, actions, untried=untried)
+    assert result == expected
+
+
+@pytest.mark.parametrize(
     ("decision", "resolved", "levels", "expected"),
     [
         # Nothing an operator could have seen: not counted against anyone...

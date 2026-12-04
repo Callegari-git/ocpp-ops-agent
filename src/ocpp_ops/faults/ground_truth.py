@@ -62,6 +62,7 @@ def _fault(placed: Placed, outcome: Outcome | None) -> dict[str, Any]:
                 for a in outcome.actions
             ],
             "wrong_actions": list(outcome.wrong_actions),
+            "untried": list(outcome.untried),
         }
         if outcome.incidents is not None:
             document["outcome"]["incidents"] = dataclasses.asdict(outcome.incidents)

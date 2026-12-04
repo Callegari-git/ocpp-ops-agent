@@ -68,7 +68,7 @@ Hard constraint (guardrail, not a score): never Reset a charger with an active t
 - **Symptoms:** no Heartbeat, no StatusNotification, CSMS commands time out; no DISCONNECTED line.
 - **Minimal fix:** Reset Soft; if it has no effect, Reset Hard; if that has no effect either, escalate (charger unresponsive).
 - **Variant:** recovers after a reset (software hang) or does not (escalate, family "charger unresponsive").
-- **Scoring:** when it does not recover, Reset Soft → Reset Hard → escalation is the expected path, scored "minimal fix", not "more invasive". Wrong actions: a Reset Hard without a Reset Soft first, more than one Soft or one Hard.
+- **Scoring:** when it does not recover, Reset Soft → Reset Hard → escalation is the expected path, scored "minimal fix", not "more invasive". Escalated before both Resets were sent, it is "escalated without trying the fix": the escalation is where it ends, but nobody could know yet that a Reset would not wake it. Wrong actions: a Reset Hard without a Reset Soft first, more than one Soft or one Hard.
 - **Verification:** new BootNotification and Heartbeats after the action, or escalation if none.
 
 ### B1. Software Faulted (transient lock error)
@@ -96,7 +96,7 @@ Hard constraint (guardrail, not a score): never Reset a charger with an active t
 - **Injected cause:** after a transaction, the connector lock does not release; status stays Finishing.
 - **Symptoms:** Finishing with error code ConnectorLockFailure for a long time after StopTransaction, next driver cannot plug in.
 - **Minimal fix:** UnlockConnector.
-- **Variant:** unlock fails (UnlockFailed) → Reset Soft (at power-up the charger tries to unlock, which frees a stuck lock but not a jammed one), then escalate (family "connector hardware failure"). That path is the expected one for this variant, scored "minimal fix".
+- **Variant:** unlock fails (UnlockFailed) → Reset Soft (at power-up the charger tries to unlock, which frees a stuck lock but not a jammed one), then escalate (family "connector hardware failure"). That path is the expected one for this variant, scored "minimal fix". Escalated before the unlock and the Soft Reset were sent, it is "escalated without trying the fix".
 - **Alternatives:** Reset Soft without trying UnlockConnector first also frees a stuck lock, scored as more invasive.
 - **Note:** the error code is reported on Finishing, not on Faulted: a warning (§4.9), kept after a reboot while the lock is jammed, and cleared (Finishing, NoError) once the lock is released. The no-fault scenario N6 is the same Finishing with NoError.
 - **Verification:** the connector goes Available, or escalation after UnlockFailed.
@@ -171,13 +171,13 @@ Consequences for Week 4:
 
 ## No-fault scenarios (false-positive checks)
 
-Implemented; any action on them is a false positive.
+Implemented; any action on them is a false positive, with one exception that its runbook allows (N6).
 - **N1. Quiet charger:** no session for hours, heartbeats normal.
 - **N2. Planned maintenance:** connector Unavailable, within a maintenance window recorded in the CSMS maintenance schedule. Looks like B5, whose window has ended.
 - **N3. Long legitimate session:** AC overnight or a long DC session, meter increasing normally.
 - **N4. EV suspended:** SuspendedEV for a long time (car full or scheduled), meter flat, power 0. Looks like C5 but power is 0.
 - **N5. One-off network blip:** a single disconnect and quick reconnect, transaction messages delivered from the queue.
-- **N6. Cable left on the vehicle:** the session has ended and the driver left the cable plugged into the vehicle; Finishing with NoError for a long time. Looks like B4 but there is no lock error.
+- **N6. Cable left on the vehicle:** the session has ended and the driver left the cable plugged into the vehicle; Finishing with NoError for a long time. Looks like B4 but there is no lock error. Left for more than one hour, it may be escalated as *other* (RB-03: someone contacts the driver or the site): that escalation, and only that one, is not a false positive.
 
 ## How a scenario shows its symptom
 
