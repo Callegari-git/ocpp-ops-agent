@@ -89,7 +89,7 @@ def test_the_defaults_are_the_general_runbook_s_table() -> None:
     table = (ROOT / "docs/runbooks/RB-00-general-rules.md").read_text(encoding="utf-8")
     for phrase in (
         "More than 2 × the standard sheet's ConnectionTimeOut",
-        "More than 5 minutes after the transaction ended",
+        "More than 5 minutes with no active transaction",
         "More than 10 minutes after the end of its maintenance window",
         "At least 2 Faulted episodes on the same connector within 30 minutes",
         "unchanged over 3 consecutive samples",

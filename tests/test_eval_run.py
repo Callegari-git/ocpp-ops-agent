@@ -10,6 +10,7 @@ import pytest
 from fake_model import ScriptedModel, Step, error
 from fakes import DEFAULT_ID_TAGS, HEARTBEAT_INTERVAL, TEST_AUTHORIZATION
 from ocpp_ops.agent.anthropic_model import KEY_VARIABLE
+from ocpp_ops.agent.incidents import Event, read_incident_log
 from ocpp_ops.agent.thresholds import Thresholds
 from ocpp_ops.eval.run import CAMPAIGN_MAX_RETRIES, claude, main, run_scenario, summary
 from ocpp_ops.faults.scenario import load_scenario
@@ -244,3 +245,47 @@ def test_a_campaign_run_is_more_patient_with_the_api(monkeypatch: pytest.MonkeyP
     model = claude("claude-haiku-5-5")  # a real client object; no request is made
     assert model._client.max_retries == CAMPAIGN_MAX_RETRIES == 5
     assert model._client.api_key == "sk-ours"
+
+
+LEFT_OUT = """
+name: left-out-of-service
+seed: 13
+fleet: fleet.yaml
+faults:
+  - fault: B5
+    charger: T-001
+    connector: 2
+    at: 20
+    params: {window_minutes: 1, after_window_s: 30}
+"""
+
+
+def test_a_verification_right_after_the_fix_waits_for_a_fresh_look(
+    scenario_file: Path, tmp_path: Path
+) -> None:
+    """The connector is put back in service and verified in the same turn, with no wait
+    in between. Monitoring last looked before the fix, when the connector was still
+    Unavailable: recorded as it stood, the verification would say "symptom present", and
+    a verified fix would be scored as unverified. The verify step waits for the next look
+    (a few seconds at most), which sees the charger as the fix left it."""
+    path = scenario_file.with_name("left-out.yaml")
+    path.write_text(LEFT_OUT)
+    back = {**ON, "connector_id": 2, "in_service": True, "reason": "its window has ended"}
+    model = ScriptedModel(
+        [
+            ("choose_runbook", {"incident_id": INC, "runbook": "RB-04", "reason": "Unavailable"}),
+            ("change_availability", back),
+            ("get_charger", ON),
+            ("record_verification", {"incident_id": INC, "checked": "Available", "passed": True}),
+        ],
+        [("close_incident", {"incident_id": INC, "outcome": "resolved", "summary": "back"})],
+    )
+    run = _run(path, tmp_path / "run", model)
+    assert run["results"][0]["result"] == "minimal fix"
+
+    events = read_incident_log(tmp_path / "run" / "incidents.jsonl")
+    [applied] = [e for e in events if e.event == Event.ACTION_APPLIED]
+    [verification] = [e for e in events if e.event == Event.VERIFICATION]
+    assert verification.details["symptom_present"] is False
+    waited = (verification.at - applied.at).total_seconds()
+    assert 0 < waited <= 5  # to the detector's next look, never more than its period

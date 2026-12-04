@@ -3,7 +3,7 @@ scoring rules. No network, no charger running."""
 
 import random
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +13,7 @@ from ocpp_ops.faults.catalog import (
     FAULTS,
     LeftUnavailable,
     StatusFlapping,
+    StuckInPreparing,
     Verdict,
     WrongHeartbeatInterval,
 )
@@ -368,3 +369,25 @@ def test_a_command_whose_send_failed_is_not_an_action() -> None:
         _line("CALL", "b", "Reset", {"type": "Hard"}),  # no answer: a timeout
     ]
     assert [a.description for a in actions_in_log(records, "CP_1", NOW)] == ["Reset Hard"]
+
+
+def test_the_cable_left_escalation_is_accepted_on_an_abandoned_cable_too() -> None:
+    """RB-03 has a cable left for more than an hour escalated as *other*. On a connector
+    stuck in Preparing by a wrong timeout, the cable is still there once the timeout is
+    restored: that escalation is the runbook's own there too, and nothing else is."""
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    fault = StuckInPreparing("CP-1", 1, {}, random.Random(0), FakeClock())
+    fault.symptom_at = now  # the cable has been there since
+
+    def escalation(after: timedelta, family: str = "other", connector: int | None = 1) -> Action:
+        payload = {"connectorId": connector, "family": family, "diagnosis": "x"}
+        return Action(now + after, "Escalation", payload, "Escalation", I.ESCALATE)
+
+    hour = timedelta(hours=1)
+    assert fault.tolerates(escalation(hour + timedelta(seconds=1)))
+    assert fault.tolerates(escalation(2 * hour, connector=None))  # about the whole charger
+    assert not fault.tolerates(escalation(hour))  # not sooner
+    assert not fault.tolerates(escalation(2 * hour, family="connector hardware failure"))
+    assert not fault.tolerates(escalation(2 * hour, connector=2))
+    reset = Action(now + 2 * hour, "Reset", {"type": "Soft"}, "Reset Soft", I.RESET_SOFT)
+    assert not fault.tolerates(reset)

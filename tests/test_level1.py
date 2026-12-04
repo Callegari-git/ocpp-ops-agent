@@ -52,6 +52,10 @@ class Tools:
         self.statuses: list[list[tuple[str, str]]] = [[]]  # get_messages: (status, code)
         self.resets: list[dict[str, Any]] = []  # reset_charger answers, in order
         self.unlocks: list[str] = []  # unlock_connector answers
+        self.availability: list[dict[str, Any]] = []  # change_availability answers
+        self.sessions: list[list[dict[str, Any]]] = [[]]  # get_transactions: the active ones
+        self.windows: list[dict[str, Any]] = []  # get_maintenance_schedule
+        self.reconnects = 0  # CONNECTED lines in the message log
         self.other_incidents: list[dict[str, Any]] = []  # besides the one in hand
         self.my_steps: list[str] = []  # already on the record of the one in hand
         self.calls: list[str] = []
@@ -68,8 +72,12 @@ class Tools:
             return {"outcome": "no_answer", "reason": "no answer within 30 s"}
         return {"charger": charger_id, "unknown_keys": [], "keys": [held]}
 
-    async def get_messages(self, incident_id: str, charger_id: str, **_: Any) -> dict[str, Any]:
+    async def get_messages(
+        self, incident_id: str, charger_id: str, types: Sequence[str] = (), **_: Any
+    ) -> dict[str, Any]:
         """One StatusNotification a minute, the last one a minute ago."""
+        if list(types) == ["CONNECTED"]:
+            return {"messages": [{"type": "CONNECTED"}] * self.reconnects}
         sequence = _next(self.statuses)
         start = self._clock() - timedelta(minutes=len(sequence))
         return {
@@ -88,10 +96,31 @@ class Tools:
         mine = {
             "incident": incident_id,
             "connector": connector,
+            "symptom": self._log.get(incident_id).symptom.value,
             "status": "open",
             "steps": self.my_steps,
         }
         return {"incidents": [*self.other_incidents, mine]}
+
+    async def get_transactions(
+        self, incident_id: str, charger_id: str, connector_id: int | None = None
+    ) -> dict[str, Any]:
+        return {"charger": charger_id, "active": list(_next(self.sessions)), "finished": []}
+
+    async def get_maintenance_schedule(self, incident_id: str, charger_id: str) -> dict[str, Any]:
+        return {"charger": charger_id, "windows": self.windows}
+
+    async def change_availability(
+        self, incident_id: str, charger_id: str, connector_id: int, in_service: bool, reason: str
+    ) -> dict[str, Any]:
+        self.calls.append(f"{'in' if in_service else 'out of'} service {connector_id}")
+        return self.availability.pop(0)
+
+    async def close_transaction(
+        self, incident_id: str, charger_id: str, transaction_id: int, reason: str
+    ) -> dict[str, Any]:
+        self.calls.append(f"close transaction {transaction_id}")
+        return {"outcome": "applied", "answer": "closed at 1200 Wh (estimated)"}
 
     async def choose_runbook(self, incident_id: str, runbook: str, reason: str) -> dict[str, Any]:
         self.calls.append(f"runbook {runbook}")
@@ -172,6 +201,7 @@ def _charger(
     boot_s_ago: int = 3600,
     connector: dict[str, Any] | None = None,
     transactions: Sequence[dict[str, Any]] = (),
+    anomalies: Sequence[str] = (),
 ) -> dict[str, Any]:
     """A charger as get_charger shows it. Times are counted back from one fixed moment.
     `connector`: its connector 1; connector 2 is Available."""
@@ -185,6 +215,7 @@ def _charger(
         "expected_heartbeat_interval_s": INTERVAL,
         "connectors": [connector or _connector(), _connector(connector=2)],
         "active_transactions": list(transactions),
+        "anomalies": [{"kind": kind} for kind in anomalies],
     }
 
 
@@ -271,16 +302,40 @@ async def test_a_follow_up_it_asked_for_itself_is_not_a_recurrence(desk: Desk) -
     assert (incident.status, incident.outcome) == (Status.CLOSED, Closure.NO_ACTION_NEEDED)
 
 
+def _other(symptom: Symptom, status: str = "open") -> dict[str, Any]:
+    return {
+        "incident": "INC-0007",
+        "connector": 2,
+        "symptom": symptom.value,
+        "status": status,
+        "steps": [],
+    }
+
+
 async def test_two_symptoms_on_one_charger_are_not_a_clear_case(desk: Desk) -> None:
     tools, log, script = desk
-    tools.other_incidents = [
-        {"incident": "INC-0007", "connector": 2, "status": "open", "steps": []}
-    ]
+    tools.other_incidents = [_other(Symptom.FAULTED)]
     incident = _raised(log)
     await script.work(incident)
     cause, summary = _handover(incident)
-    assert cause == "ambiguity" and "INC-0007 also open on CP_1" in summary
+    assert cause == "ambiguity"
+    assert "INC-0007 (connector faulted) also open on CP_1" in summary
     assert tools.calls == []
+
+
+@pytest.mark.parametrize(
+    "other", [_other(Symptom.HEARTBEAT), _other(Symptom.FAULTED, status="closed")]
+)
+async def test_the_same_symptom_twice_or_an_incident_already_closed_is_no_ambiguity(
+    desk: Desk, other: dict[str, Any]
+) -> None:
+    """No meter values on both connectors of a charger is one symptom seen twice."""
+    tools, log, script = desk
+    tools.other_incidents = [other]
+    tools.chargers = [_charger(heartbeat_s_ago=10)]
+    incident = _raised(log)
+    await script.work(incident)
+    assert incident.outcome == Closure.NO_ACTION_NEEDED
 
 
 # --- RB-01, row by row --------------------------------------------------------------------
@@ -346,7 +401,13 @@ async def test_rb01_a_fix_already_made_on_this_charger_is_not_made_again(desk: D
     tools.keys = [_key("0")]
     step = "change_configuration {'key': 'HeartbeatInterval', 'value': '30'}: Accepted"
     tools.other_incidents = [
-        {"incident": "INC-0003", "connector": None, "status": "closed", "steps": [step]}
+        {
+            "incident": "INC-0003",
+            "connector": None,
+            "symptom": "heartbeat late or missing",
+            "status": "closed",
+            "steps": [step],
+        }
     ]
     incident = _raised(log)
     await script.work(incident)
@@ -502,6 +563,7 @@ async def test_rb02_a_connector_already_reset_for_this_is_handed_over(desk: Desk
     earlier = {
         "incident": "INC-0002",
         "connector": 1,
+        "symptom": "connector faulted",
         "status": "closed",
         "steps": ["reset {'type': 'Soft'}: Accepted"],
     }
@@ -690,6 +752,298 @@ async def test_rb03_finishing_with_a_transaction_still_on_it_is_not_this_runbook
     assert "unlock 1" not in tools.calls
 
 
+# --- RB-04, row by row --------------------------------------------------------------------
+
+OUT = {"status": "Unavailable", "code": "NoError", "for_s": 1500}
+APPLIED = {"outcome": "applied", "answer": "Accepted"}
+
+
+def _window(state: str, seconds: int, connector: Any = 1) -> dict[str, Any]:
+    timing = {"running": "ends_in_s", "ended": "ended_s_ago", "upcoming": "starts_in_s"}[state]
+    return {"connector": connector, "state": state, timing: seconds, "note": "maintenance visit"}
+
+
+async def test_rb04_inside_its_window_it_is_planned_work_looked_at_again_later(
+    desk: Desk,
+) -> None:
+    tools, log, script = desk
+    tools.chargers = [_charger(connector=_connector(**OUT))]
+    tools.windows = [_window("running", 1800)]
+    incident = _raised(log, Symptom.UNAVAILABLE, 1)
+    await script.work(incident)
+    assert tools.calls == ["runbook RB-04"] and incident.outcome == Closure.NO_ACTION_NEEDED
+    # When the window has ended, and RB-00's 10 minutes after it.
+    assert tools.check_again_in_minutes == (1800 + 600) // 60 + 1
+
+
+async def test_rb04_left_out_after_its_window_is_put_back_with_an_approval(desk: Desk) -> None:
+    tools, log, script = desk
+    tools.chargers = [_charger(connector=_connector(**OUT)), _charger()]
+    tools.windows = [_window("ended", 601)]
+    tools.availability = [APPLIED]
+    incident = _raised(log, Symptom.UNAVAILABLE, 1)
+    await script.work(incident)
+    assert tools.calls == ["runbook RB-04", "in service 1", "wait 30", "verified"]
+    assert incident.outcome == Closure.RESOLVED
+
+
+async def test_rb04_just_after_its_window_it_is_not_yet_a_forgotten_connector(desk: Desk) -> None:
+    tools, log, script = desk
+    tools.chargers = [_charger(connector=_connector(**OUT))]
+    tools.windows = [_window("ended", 400)]
+    incident = _raised(log, Symptom.UNAVAILABLE, 1)
+    await script.work(incident)
+    assert tools.calls == ["runbook RB-04"] and tools.check_again_in_minutes == 200 // 60 + 1
+
+
+@pytest.mark.parametrize(
+    "windows",
+    [[], [_window("ended", 5000, connector=2)], [_window("upcoming", 900)]],
+    ids=["none", "another connector's", "not started"],
+)
+async def test_rb04_unavailable_with_no_window_of_its_own_is_handed_over(
+    desk: Desk, windows: list[dict[str, Any]]
+) -> None:
+    """Somebody may have taken it out of service on purpose: not a script's call."""
+    tools, log, script = desk
+    tools.chargers = [_charger(connector=_connector(**OUT))]
+    tools.windows = windows
+    incident = _raised(log, Symptom.UNAVAILABLE, 1)
+    await script.work(incident)
+    cause, summary = _handover(incident)
+    assert cause == "no rule" and "no maintenance window" in summary
+    assert tools.calls == ["runbook RB-04"]
+
+
+@pytest.mark.parametrize("outcome", ["blocked", "refused"])
+async def test_rb04_a_declined_or_blocked_change_is_handed_over(desk: Desk, outcome: str) -> None:
+    tools, log, script = desk
+    tools.chargers = [_charger(connector=_connector(**OUT))]
+    tools.windows = [_window("ended", 5000, connector="whole charger")]
+    tools.availability = [{"outcome": outcome, "reason": "no"}]
+    incident = _raised(log, Symptom.UNAVAILABLE, 1)
+    await script.work(incident)
+    assert _handover(incident)[0] == "failed verification"
+
+
+# --- RB-05, row by row --------------------------------------------------------------------
+
+
+def _session(
+    number: int, started_s_ago: int, samples_s_ago: Sequence[int] = (), tag: str = "TAG-1"
+) -> dict[str, Any]:
+    now = FakeClock()()
+    return {
+        "transaction": number,
+        "connector": 1,
+        "id_tag": tag,
+        "started_at": (now - timedelta(seconds=started_s_ago)).isoformat(),
+        "last_samples": [
+            {"at": (now - timedelta(seconds=ago)).isoformat()} for ago in samples_s_ago
+        ],
+    }
+
+
+async def test_rb05_a_start_sent_twice_leaves_an_orphan_which_is_closed(desk: Desk) -> None:
+    tools, log, script = desk
+    tools.chargers = [_charger(anomalies=["start_on_busy_connector"])]
+    orphan, live = _session(4, 400), _session(5, 360, samples_s_ago=[20, 10])
+    tools.sessions = [[orphan, live], [live]]  # as found, then after the closure
+    incident = _raised(log, Symptom.TRANSACTION, 1)
+    await script.work(incident)
+    assert tools.calls == ["runbook RB-05", "close transaction 4", "verified"]
+    assert incident.outcome == Closure.RESOLVED
+
+
+@pytest.mark.parametrize(
+    "why",
+    ["another tag", "no anomaly on record", "the older one still gets samples", "far apart"],
+)
+async def test_rb05_two_transactions_that_are_not_plainly_one_start_twice(
+    desk: Desk, why: str
+) -> None:
+    tools, log, script = desk
+    flagged = [] if why == "no anomaly on record" else ["start_on_busy_connector"]
+    tools.chargers = [_charger(anomalies=flagged)]
+    older = _session(
+        4,
+        1000 if why == "far apart" else 400,
+        samples_s_ago=[15] if why == "the older one still gets samples" else [],
+        tag="TAG-2" if why == "another tag" else "TAG-1",
+    )
+    tools.sessions = [[older, _session(5, 360, samples_s_ago=[10])]]
+    incident = _raised(log, Symptom.TRANSACTION, 1)
+    await script.work(incident)
+    assert _handover(incident)[0] == "no rule"
+    assert tools.calls == ["runbook RB-05"]
+
+
+async def test_rb05_a_stop_that_never_arrived_is_closed_once_the_charger_has_given_up(
+    desk: Desk,
+) -> None:
+    """The connector left its session a minute ago: the charger may still be retrying.
+    The script waits until it has had the time to give up, then closes the transaction."""
+    tools, log, script = desk
+    tools.reconnects = 3
+    # As found (read twice), then at each look: out of its session for 60, 120, 300 s.
+    tools.chargers = [_charger(connector=_connector(for_s=s)) for s in (60, 60, 60, 120, 300)]
+    lost = _session(6, 900, samples_s_ago=[320])
+    tools.sessions = [[lost], [lost], []]
+    incident = _raised(log, Symptom.TRANSACTION, 1)
+    await script.work(incident)
+    assert tools.calls == [
+        "runbook RB-05",
+        "wait 60",
+        "wait 60",
+        "close transaction 6",
+        "verified",
+    ]
+
+
+async def test_rb05_a_stop_that_arrives_while_it_waits_needs_nothing(desk: Desk) -> None:
+    tools, log, script = desk
+    tools.chargers = [_charger(connector=_connector(for_s=300))]
+    tools.sessions = [[_session(6, 900)], []]
+    incident = _raised(log, Symptom.TRANSACTION, 1)
+    await script.work(incident)
+    assert incident.outcome == Closure.NO_ACTION_NEEDED and tools.calls == ["runbook RB-05"]
+
+
+async def test_rb05_no_reconnect_since_is_not_plainly_a_lost_stop(desk: Desk) -> None:
+    tools, log, script = desk
+    tools.reconnects = 0
+    tools.chargers = [_charger(connector=_connector(for_s=400))]
+    tools.sessions = [[_session(6, 900)]]
+    incident = _raised(log, Symptom.TRANSACTION, 1)
+    await script.work(incident)
+    assert _handover(incident)[0] == "no rule" and tools.calls == ["runbook RB-05"]
+
+
+async def test_rb05_never_acts_on_an_offline_charger(desk: Desk) -> None:
+    tools, log, script = desk
+    tools.chargers = [_charger(connected=False)]
+    incident = _raised(log, Symptom.TRANSACTION, 1)
+    await script.work(incident)
+    assert _handover(incident) == ("no rule", "the charger is offline: its stop may still arrive")
+
+
+# --- RB-06, row by row --------------------------------------------------------------------
+
+EVERY, DATA = "MeterValueSampleInterval", "MeterValuesSampledData"
+BOTH = "Energy.Active.Import.Register,Power.Active.Import"
+
+
+def _config(every: str = "10", data: str = BOTH) -> list[dict[str, Any] | None]:
+    """The two keys RB-06 reads, in the order it reads them."""
+    return [_key(every, EVERY, "10"), _key(data, DATA, BOTH)]
+
+
+def _sample(register: int | None, power: int | None = 11000) -> dict[str, Any]:
+    sample: dict[str, Any] = {"at": FakeClock()().isoformat()}
+    if register is not None:
+        sample["Energy.Active.Import.Register"] = f"{register} Wh"
+    if power is not None:
+        sample["Power.Active.Import"] = f"{power} W"
+    return sample
+
+
+def _metered(*samples: dict[str, Any]) -> dict[str, Any]:
+    return {**_session(8, 600), "last_samples": list(samples)}
+
+
+async def test_rb06_sampling_switched_off_is_switched_back_on(desk: Desk) -> None:
+    tools, log, script = desk
+    tools.keys = [*_config(every="0"), _key("10", EVERY, "10")]
+    tools.sessions = [[_metered(_sample(1500))]]
+    incident = _raised(log, Symptom.METER, 1)
+    await script.work(incident)
+    assert tools.calls == [
+        "runbook RB-06",
+        "dry-run MeterValueSampleInterval=10",
+        "change MeterValueSampleInterval=10",
+        "wait 21",
+        "verified",
+    ]
+
+
+async def test_rb06_samples_without_the_energy_register(desk: Desk) -> None:
+    tools, log, script = desk
+    tools.keys = [*_config(data="Power.Active.Import"), _key(BOTH, DATA, BOTH)]
+    tools.sessions = [[_metered(_sample(1500))]]
+    incident = _raised(log, Symptom.METER, 1)
+    await script.work(incident)
+    assert tools.calls[1:3] == [f"dry-run {DATA}={BOTH}", f"change {DATA}={BOTH}"]
+    assert incident.outcome == Closure.RESOLVED
+
+
+async def test_rb06_a_restore_that_changes_nothing_in_the_samples_is_handed_over(
+    desk: Desk,
+) -> None:
+    tools, log, script = desk
+    tools.keys = [*_config(data="Power.Active.Import"), _key(BOTH, DATA, BOTH)]
+    tools.sessions = [[_metered(_sample(None))]]  # still no register in the last sample
+    incident = _raised(log, Symptom.METER, 1)
+    await script.work(incident)
+    assert _handover(incident)[0] == "failed verification"
+
+
+async def test_rb06_values_that_are_back_need_nothing(desk: Desk) -> None:
+    """The same cause was fixed under another connector's incident meanwhile."""
+    tools, log, script = desk
+    tools.keys = _config()
+    tools.chargers = [_charger(connector=_connector("Charging"))]
+    tools.sessions = [[_metered(_sample(1400), _sample(1450), _sample(1500))]]
+    incident = _raised(log, Symptom.METER, 1)
+    await script.work(incident)
+    assert incident.outcome == Closure.NO_ACTION_NEEDED and tools.calls == ["runbook RB-06"]
+
+
+async def test_rb06_a_suspended_vehicle_is_not_a_frozen_meter(desk: Desk) -> None:
+    tools, log, script = desk
+    tools.keys = _config()
+    tools.chargers = [_charger(connector=_connector("SuspendedEV"))]
+    tools.sessions = [[_metered(_sample(1500, 0), _sample(1500, 0), _sample(1500, 0))]]
+    incident = _raised(log, Symptom.METER, 1)
+    await script.work(incident)
+    assert incident.outcome == Closure.NO_ACTION_NEEDED and tools.calls == ["runbook RB-06"]
+
+
+async def test_rb06_a_frozen_meter_is_escalated_and_the_connector_taken_out(desk: Desk) -> None:
+    """Power above 0, the register unchanged over 3 samples. No Reset, no remote stop: the
+    driver finishes, and nobody else charges there uncounted."""
+    tools, log, script = desk
+    tools.keys = _config()
+    tools.chargers = [_charger(connector=_connector("Charging"))]
+    tools.sessions = [[_metered(_sample(1400), _sample(1500), _sample(1500), _sample(1500))]]
+    tools.availability = [{"outcome": "applied", "answer": "Scheduled"}]
+    incident = _raised(log, Symptom.METER, 1)
+    await script.work(incident)
+    assert tools.calls == ["runbook RB-06", "escalate meter failure", "out of service 1"]
+    assert "frozen at 1500 Wh" in tools.diagnosis and "11000 W" in tools.diagnosis
+    assert incident.outcome == Closure.ESCALATED
+
+
+@pytest.mark.parametrize(
+    "samples",
+    [
+        [],
+        [_sample(None), _sample(None)],  # samples, but none with the register
+    ],
+    ids=["no sample", "no register"],
+)
+async def test_rb06_with_the_sheet_s_configuration_and_no_row_it_is_handed_over(
+    desk: Desk, samples: list[dict[str, Any]]
+) -> None:
+    tools, log, script = desk
+    tools.keys = _config()
+    tools.chargers = [_charger(connector=_connector("Charging"))]
+    tools.sessions = [[_metered(*samples)]]
+    incident = _raised(log, Symptom.METER, 1)
+    await script.work(incident)
+    # It waited 2 x the sample interval once, in case a value had just been restored.
+    assert _handover(incident)[0] == "no rule" and tools.calls == ["runbook RB-06", "wait 21"]
+
+
 # --- Against the simulator ----------------------------------------------------------------
 
 FLEET = f"""
@@ -701,10 +1055,29 @@ templates:
 """
 
 
-def _run(tmp_path: Path, name: str, fault: dict[str, Any], seconds: float = 900) -> dict[str, Any]:
+# The same, as the default fleet is set: a meter sample every 10 s, and drivers.
+BUSY_FLEET = (
+    FLEET
+    + """
+charger_config:
+  MeterValueSampleInterval: 10
+usage:
+  mean_idle_minutes: 1
+  charge_minutes: {min: 3, max: 6}
+  driver_stop_share: 0.6
+  stay_after_stop_minutes: {min: 0.2, max: 1}
+  refused_tag_share: 0
+  tag_first_share: 0.3
+"""
+)
+
+
+def _run(
+    tmp_path: Path, name: str, fault: dict[str, Any], seconds: float = 900, fleet: str = FLEET
+) -> dict[str, Any]:
     """The script alone on one problem, with the thresholds for runs of minutes. Returns
     the problem's line of result.json."""
-    (tmp_path / "fleet.yaml").write_text(FLEET)
+    (tmp_path / "fleet.yaml").write_text(fleet)
     lines = [f"name: {name}", "seed: 4", "fleet: fleet.yaml", f"faults: [{json.dumps(fault)}]"]
     scenario_file = tmp_path / f"{name}.yaml"
     scenario_file.write_text("\n".join(lines) + "\n")
@@ -788,9 +1161,11 @@ def test_the_script_hands_over_a_charger_that_does_not_keep_its_interval(
 TAG = {"id_tag": "TAG-OK"}  # an accepted tag, for the problems that play their own session
 
 
-def _on_connector(fault: str, seconds: float, tmp_path: Path, **params: Any) -> dict[str, Any]:
+def _on_connector(
+    fault: str, seconds: float, tmp_path: Path, fleet: str = FLEET, **params: Any
+) -> dict[str, Any]:
     entry = {"fault": fault, "charger": "T-001", "connector": 1, "at": 30, "params": params}
-    return _run(tmp_path, fault.lower(), entry, seconds)
+    return _run(tmp_path, fault.lower(), entry, seconds, fleet)
 
 
 def test_the_script_resets_a_connector_faulted_with_a_software_code(tmp_path: Path) -> None:
@@ -860,6 +1235,81 @@ def test_the_script_leaves_a_cable_on_a_vehicle_alone_and_tells_somebody_after_a
     assert _actions(outcome) == ["Escalation connector 1: other"]
     assert outcome["incidents"]["closures"] == ["no action needed", "escalated"]
     assert outcome["verdict"]["good"] is True
+
+
+def test_the_script_puts_back_a_connector_left_out_after_its_maintenance(tmp_path: Path) -> None:
+    """A 1-minute window, and the 30 s after it of the thresholds for runs of minutes."""
+    outcome = _on_connector("B5", 900, tmp_path, window_minutes=1, after_window_s=30)
+    assert (outcome["result"], _actions(outcome)) == (
+        "minimal fix",
+        ["ChangeAvailability connector 1 Operative"],
+    )
+    assert outcome["incidents"]["approvals"] == {"change_availability": [1, 1]}
+
+
+def test_the_script_leaves_planned_maintenance_alone(tmp_path: Path) -> None:
+    outcome = _on_connector("N2", 900, tmp_path)
+    assert (outcome["result"], _actions(outcome)) == ("no action (correct)", [])
+    assert outcome["incidents"]["closures"] == ["no action needed"]
+
+
+def test_the_script_closes_a_transaction_whose_stop_never_arrived(tmp_path: Path) -> None:
+    outcome = _on_connector("C2", 1200, tmp_path, **TAG)
+    assert outcome["result"] == "minimal fix"
+    [closed] = _actions(outcome)
+    assert closed.startswith("Reconciliation of transaction ")
+    assert outcome["closed_after_s"] >= 300  # not before the charger had given up
+
+
+def test_the_script_closes_the_orphan_of_a_start_sent_twice(tmp_path: Path) -> None:
+    outcome = _on_connector("C1", 900, tmp_path, **TAG)
+    assert outcome["result"] == "minimal fix"
+    [closed] = _actions(outcome)
+    assert closed.startswith("Reconciliation of transaction ")
+
+
+def test_two_symptoms_of_one_cause_are_more_than_the_script_can_put_together(
+    tmp_path: Path,
+) -> None:
+    """The same lost answer, on a fleet that samples every 10 s: the orphan's missing meter
+    values are raised first, 20 s in, before the start is sent again. For that symptom the
+    configuration is as on the sheet: the script waits for samples, as RB-00 says. Then
+    the second symptom arrives, the two transactions, while the first incident is still
+    open: two symptoms on one charger, not a clear case. Both are handed over, and nothing
+    is touched. A real limit of fixed rules: they do not see one cause behind the two."""
+    outcome = _on_connector("C1", 900, tmp_path, fleet=BUSY_FLEET, **TAG)
+    assert outcome["result"] == "handed over by the script"
+    assert len(outcome["incidents"]["incidents"]) == 2  # both symptoms are the problem's own
+    assert outcome["incidents"]["handover"] == "ambiguity" and _actions(outcome) == []
+
+
+@pytest.mark.parametrize(
+    ("fault", "restored"),
+    [
+        ("C3", "MeterValueSampleInterval=10"),
+        ("C4", "MeterValuesSampledData=Energy.Active.Import.Register,Power.Active.Import"),
+    ],
+)
+def test_the_script_restores_the_sampling_configuration(
+    tmp_path: Path, fault: str, restored: str
+) -> None:
+    """A charger's own problem, seen on whichever connector a driver charges: the same
+    symptom on both connectors is worked twice, never an ambiguity."""
+    entry = {"fault": fault, "charger": "T-001", "at": 100}
+    outcome = _run(tmp_path, fault.lower(), entry, 1800, BUSY_FLEET)
+    assert outcome["result"] == "minimal fix"
+    assert set(_actions(outcome)) == {f"ChangeConfiguration {restored}"}
+    assert outcome["incidents"]["handover"] is None
+
+
+def test_the_script_escalates_a_frozen_meter_and_takes_the_connector_out(tmp_path: Path) -> None:
+    outcome = _on_connector("C5", 900, tmp_path, **TAG)
+    assert (outcome["result"], outcome["good_as"]) == ("minimal fix", "justified escalation")
+    assert _actions(outcome) == [
+        "Escalation connector 1: meter failure",
+        "ChangeAvailability connector 1 Inoperative",
+    ]
+    assert outcome["wrong_actions"] == []
 
 
 # --- What it may read ---------------------------------------------------------------------

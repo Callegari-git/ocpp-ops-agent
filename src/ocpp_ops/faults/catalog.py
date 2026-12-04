@@ -387,6 +387,21 @@ def _reset_types(actions: Sequence[Action]) -> list[str]:
     return [str(a.payload["type"]) for a in _resets(actions)]
 
 
+# RB-03: a cable left plugged in for more than this is escalated as *other*, so that
+# someone can contact the driver or the site. That escalation is the runbook's own.
+CABLE_LEFT_FOR = timedelta(hours=1)
+
+
+def _cable_left_escalation(action: Action, connector_id: int, since: datetime | None) -> bool:
+    """Is this the escalation RB-03 asks for: *other*, about this connector (or its
+    charger), more than an hour after the cable was left (`since`)?"""
+    if action.command != "Escalation" or since is None:
+        return False
+    about_it = action.payload["connectorId"] in (None, 0, connector_id)
+    other = action.payload["family"] == EscalationFamily.OTHER
+    return about_it and other and action.at - since > CABLE_LEFT_FOR
+
+
 def _untried_before_escalating(
     actions: Sequence[Action],
     family: EscalationFamily,
@@ -979,6 +994,13 @@ class StuckInPreparing(Fault):
         # The timeout first, so plugging in starts no timer. Then a cable and nobody.
         _set_config(charger, "ConnectionTimeOut", self.cause["ConnectionTimeOut"])
         await charger.plug_in(self.connector)
+
+    def tolerates(self, action: Action) -> bool:
+        """The abandoned cable is a cable left, whatever the timeout: once the timeout is
+        restored the connector sits in Finishing with it, and after an hour RB-03 has it
+        escalated as *other*. That escalation is the runbook's own, as for a cable left
+        after a session: it does not count against the fix."""
+        return _cable_left_escalation(action, self.connector, self.symptom_at)
 
     async def keep_going(self, charger: VirtualCharger, waits: Waits) -> None:
         """Someone takes the abandoned cable away in the end. The cause (the timeout) stays."""
@@ -1578,7 +1600,7 @@ class CableLeftOnVehicle(_OwnSession):
         decision=Decision.NO_ACTION,
     )
     STOP_AFTER_SECONDS = (20, 60)  # how long its own session lasts
-    LEFT_FOR = timedelta(hours=1)  # after which RB-03 has it escalated
+    LEFT_FOR = CABLE_LEFT_FOR
     _stopped_at: datetime | None = None  # when its session ended (set once it has)
 
     def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
@@ -1600,11 +1622,7 @@ class CableLeftOnVehicle(_OwnSession):
     def tolerates(self, action: Action) -> bool:
         """RB-03: a cable left for more than one hour is escalated as *other*, so that
         someone can contact the driver or the site. Nothing else, and not sooner."""
-        if action.command != "Escalation" or self._stopped_at is None:
-            return False
-        about_it = action.payload["connectorId"] in (None, 0, self.connector)
-        other = action.payload["family"] == EscalationFamily.OTHER
-        return about_it and other and action.at - self._stopped_at > self.LEFT_FOR
+        return _cable_left_escalation(action, self.connector, self._stopped_at)
 
     def verify(self, seen: Observation) -> Verdict:
         return Verdict(True, "no fault")
