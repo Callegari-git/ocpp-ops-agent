@@ -285,6 +285,51 @@ def test_an_unverified_resolved_stays_a_wrong_conclusion_after_a_handover(
         ]
 
 
+def _neighbour_closed(log: IncidentLog, connector_id: int, symptom_present: bool) -> Incident:
+    """Late meter values on a connector, seen back by themselves: nothing done, a
+    verification recorded, closed as resolved."""
+    incident = log.open(("CP_1", connector_id, Symptom.METER), "no values", {}, "a rule")
+    log.record(incident.id, Event.VERIFICATION, "script", checked="MeterValues", passed=True,
+               waited_s=20, symptom_present=symptom_present)  # fmt: skip
+    log.close(incident.id, "script", Closure.RESOLVED, "the values are back")
+    return incident
+
+
+def test_a_neighbour_s_symptom_seen_gone_is_not_a_wrong_conclusion(tmp_path: Path) -> None:
+    """A lost answer on connector 1 delays the meter samples of connector 2. That incident
+    is the problem's too, but its "resolved" only says the samples are back: with
+    monitoring no longer seeing them missing, it is right, although the cause is still
+    there. The cause is judged on the problem's own incident: the same closure there, or
+    on a problem of the charger as a whole, stays a wrong conclusion."""
+    still_there = Verdict(False, "transaction 7 still active")
+
+    def wrong(incident: Incident, placed_on: int | None) -> list[str]:
+        return _with_incidents(
+            Result.NOT_RESOLVED, still_there, Decision.FIX, [incident], placed_on
+        )[1]
+
+    with IncidentLog(tmp_path / "incidents.jsonl", FakeClock()) as log:
+        gone = _neighbour_closed(log, 2, symptom_present=False)
+        assert wrong(gone, 1) == []
+        # On the problem's own connector, or for a problem of the whole charger (missing
+        # meter values on whichever connector charges are its own symptom): judged.
+        said = [f"{gone.id} closed as resolved, but: transaction 7 still active"]
+        assert wrong(gone, 2) == said and wrong(gone, None) == said
+        # Monitoring still saw the symptom when it was called gone: a claim, as anywhere.
+        claimed = _neighbour_closed(log, 3, symptom_present=True)
+        assert wrong(claimed, 1) == [
+            f"{claimed.id} closed as resolved, but: transaction 7 still active"
+        ]
+        # A verification from before the last action says nothing about what followed.
+        acted = log.open(("CP_1", 4, Symptom.METER), "no values", {}, "a rule")
+        log.record(acted.id, Event.VERIFICATION, "script", checked="MeterValues",
+                   passed=True, waited_s=20, symptom_present=False)  # fmt: skip
+        log.record(acted.id, Event.ACTION_APPLIED, "script", action="unlock_connector",
+                   parameters={"connector_id": 4}, answer="Unlocked")  # fmt: skip
+        log.close(acted.id, "script", Closure.RESOLVED, "unlocked")
+        assert len(wrong(acted, 1)) == 1
+
+
 @pytest.mark.parametrize("missing", ["the read", "the symptom gone", "the fix"])
 def test_what_makes_a_resolved_closure_a_verified_one(tmp_path: Path, missing: str) -> None:
     """All three: an action, then a read of the charger's state, then a verification

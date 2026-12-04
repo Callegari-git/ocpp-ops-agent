@@ -551,12 +551,19 @@ class Operations:
         send: Callable[[], Awaitable[str]],
     ) -> View:
         name = action.kind.value
+        # On record: the parameters and, for an action on a connector, which one (0: the
+        # whole charger). An incident's line only says which connector the incident is
+        # about; the audit trail must also say where the action went, and monitoring
+        # reads it (a connector taken out of service under an escalation).
+        on_record = dict(parameters)
+        if action.connector_id is not None:
+            on_record.setdefault("connector_id", action.connector_id)
         decision = decide(action, await facts())
         self._record(
             incident,
             Event.ACTION_PROPOSED,
             action=name,
-            parameters=dict(parameters),
+            parameters=on_record,
             reason=reason,
             dry_run=False,
             needs_approval=isinstance(decision, NeedsApproval),
@@ -581,7 +588,7 @@ class Operations:
             incident,
             Event.ACTION_APPLIED,
             action=name,
-            parameters=dict(parameters),
+            parameters=on_record,
             answer=answer_text,
         )
         return {"outcome": _outcome(answer_text), "action": name, "answer": answer_text}

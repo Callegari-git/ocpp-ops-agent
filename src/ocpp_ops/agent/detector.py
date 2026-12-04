@@ -7,6 +7,10 @@ maintenance schedule: a connector Unavailable for long is flagged even inside a 
 because telling planned work from a forgotten connector is not detection, it is the work on
 the incident. And never the fault engine.
 
+One thing it does not raise: a connector Unavailable because a recorded action took it out
+of service on an incident whose escalation still stands (containment, read in the incident
+log). That status is an order carried out, and a human already has the incident.
+
 `detect()` is pure: same observation, same detections. `Detector` adds what needs memory
 between two passes (since when a charger is offline, the last meter samples of each
 transaction, which symptoms have been seen gone) and the incident log.
@@ -20,7 +24,19 @@ from typing import Any
 
 from ocpp.v16.enums import ChargePointStatus as S
 
-from ocpp_ops.agent.incidents import Incident, IncidentLog, Key, Status, Step, Symptom, on_symptom
+from ocpp_ops.agent.guardrails import Kind
+from ocpp_ops.agent.incidents import (
+    Closure,
+    EscalationCause,
+    Event,
+    Incident,
+    IncidentLog,
+    Key,
+    Status,
+    Step,
+    Symptom,
+    on_symptom,
+)
 from ocpp_ops.agent.thresholds import Thresholds
 from ocpp_ops.clock import Clock, Sleep
 from ocpp_ops.csms.registry import (
@@ -305,6 +321,54 @@ def _seconds(now: datetime, since: datetime | None) -> float | None:
     return None if since is None else (now - since).total_seconds()
 
 
+# --- Out of service on purpose --------------------------------------------------------------
+
+# Answers of the charger to ChangeAvailability that mean it will be done (§5.2).
+_WILL_BE_DONE = frozenset({"Accepted", "Scheduled"})
+
+
+def taken_out_under_an_escalation(incidents: Sequence[Incident], connector_id: int | None) -> bool:
+    """Is this connector (0: the whole charger) Unavailable because somebody ordered it,
+    on an incident a human now has? True when one of the charger's incidents has an
+    escalation that still stands, and the last availability change on its record for this
+    connector, or for the whole charger, took it out of service and was accepted.
+
+    That is containment (a connector with a broken meter kept from running sessions
+    nobody counts, until a technician comes): the Unavailable status is the order carried
+    out, not a new symptom. Without this, every containment would raise a second incident
+    against itself. Reads the incident log only, never the maintenance schedule."""
+    for incident in incidents:
+        if not _escalation_stands(incident):
+            continue
+        changes = [
+            event.details
+            for event in incident.events
+            if event.event == Event.ACTION_APPLIED
+            and event.details["action"] == Kind.CHANGE_AVAILABILITY.value
+            and event.details["answer"] in _WILL_BE_DONE
+            and event.details["parameters"].get("connector_id") in (0, connector_id)
+        ]
+        if changes and changes[-1]["parameters"]["in_service"] is False:
+            return True
+    return False
+
+
+def _escalation_stands(incident: Incident) -> bool:
+    """Escalated by decision since it was last opened, and not concluded otherwise since:
+    still being worked, or closed as escalated."""
+    starts = [
+        n
+        for n, event in enumerate(incident.events)
+        if event.event in (Event.OPENED, Event.REOPENED)
+    ]
+    escalated = any(
+        event.event == Event.ESCALATED and event.details["cause"] == EscalationCause.DECISION
+        for event in incident.events[starts[-1] :]
+    )
+    still = incident.status == Status.OPEN or incident.outcome == Closure.ESCALATED
+    return escalated and still
+
+
 # --- The detector -------------------------------------------------------------------------
 
 
@@ -373,6 +437,11 @@ class Detector:
         return [incident for incident in raised if incident is not None]
 
     def _raise(self, detection: Detection, now: datetime) -> Incident | None:
+        charger_id, connector_id, symptom = detection.key
+        if symptom == Symptom.UNAVAILABLE and taken_out_under_an_escalation(
+            self._log.for_charger(charger_id), connector_id
+        ):
+            return None  # what somebody ordered, and a human has the incident: expected
         previous = self._log.latest(detection.key)
         cleared = previous is not None and previous.id in self._cleared
         step = on_symptom(previous, now, cleared)
