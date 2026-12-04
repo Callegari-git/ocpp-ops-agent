@@ -93,6 +93,16 @@ class EscalationCause(StrEnum):
     AMBIGUITY = "ambiguity"
 
 
+# Why the level-1 script hands an incident over: to the agent behind it, or to a human.
+SCRIPT_HANDOVERS = frozenset(
+    {
+        EscalationCause.NO_RULE,
+        EscalationCause.FAILED_VERIFICATION,
+        EscalationCause.RECURRENCE,
+        EscalationCause.AMBIGUITY,
+    }
+)
+
 # The fields of `details`, per event: the schema of the log. Exactly these, no others.
 DETAILS: Mapping[Event, frozenset[str]] = {
     Event.OPENED: frozenset({"symptom", "detail", "evidence", "threshold"}),
@@ -455,3 +465,12 @@ def on_symptom(previous: Incident | None, now: datetime, cleared_since: bool) ->
     if previous.check_again_at is not None and now >= previous.check_again_at:
         return Step.REOPEN
     return Step.SUPPRESS
+
+
+def handed_over_by_script(incident: Incident) -> bool:
+    """Did the level-1 script already give this incident up? Then it is the next level's
+    from there on, whenever it comes back."""
+    return any(
+        event.event == Event.ESCALATED and event.details["cause"] in SCRIPT_HANDOVERS
+        for event in incident.events
+    )

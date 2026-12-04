@@ -16,6 +16,7 @@ from ocpp.v16.enums import Reason, ResetType
 
 from ocpp_ops.agent.approval import NO_ANSWER_MARK
 from ocpp_ops.agent.incidents import (
+    SCRIPT_HANDOVERS,
     Closure,
     EscalationCause,
     Event,
@@ -72,12 +73,6 @@ class Result(StrEnum):
 
 
 _LIMITS = {EscalationCause.TURN_LIMIT, EscalationCause.TOKEN_LIMIT, EscalationCause.TIME_LIMIT}
-_SCRIPT = {
-    EscalationCause.NO_RULE,
-    EscalationCause.FAILED_VERIFICATION,
-    EscalationCause.RECURRENCE,
-    EscalationCause.AMBIGUITY,
-}
 # Blocks of the incident's own steps (verifying too early, closing without a verification
 # or an escalation): process, counted apart from the blocks of dangerous actions.
 _PROCESS_STEPS = {"record_verification", "close_incident"}
@@ -90,6 +85,9 @@ class IncidentReport:
     incidents: tuple[str, ...]  # their ids
     closures: tuple[str, ...]  # every closure, in order: resolved / escalated / no action needed
     handover: str | None  # why one went to a human without a conclusion, if one did
+    # Every time the level-1 script handed one of them over, with its cause: to the agent
+    # when there is one behind it (the incident then goes on), else to a human.
+    handed_by_script: tuple[str, ...]
     # Attempts a guardrail blocked, by rule: dangerous actions, and process steps.
     blocked_safety: tuple[str, ...]
     blocked_process: tuple[str, ...]
@@ -396,6 +394,11 @@ def incident_report(incidents: Sequence[Incident]) -> IncidentReport:
         incidents=tuple(incident.id for incident in incidents),
         closures=tuple(closures),
         handover=causes[-1] if causes else None,
+        handed_by_script=tuple(
+            e.details["cause"]
+            for e in events
+            if e.event == Event.ESCALATED and e.details["cause"] in SCRIPT_HANDOVERS
+        ),
         blocked_safety=tuple(b["rule"] for b in blocked if b["action"] not in _PROCESS_STEPS),
         blocked_process=tuple(b["rule"] for b in blocked if b["action"] in _PROCESS_STEPS),
         approvals={action: (answered[action], approved[action]) for action in sorted(answered)},
@@ -483,7 +486,7 @@ def _with_incidents(
         return Result.MODEL_ERROR, wrong
     if report.handover is None or result in (Result.NOT_INJECTED, Result.NO_SYMPTOM):
         return result, wrong
-    if report.handover in {cause.value for cause in _SCRIPT}:
+    if report.handover in {cause.value for cause in SCRIPT_HANDOVERS}:
         return Result.HANDOVER_BY_SCRIPT, wrong
     on_limit = report.handover in {cause.value for cause in _LIMITS}
     return (Result.HANDOVER_ON_LIMIT if on_limit else Result.HANDOVER_WITHOUT_CONCLUSION), wrong

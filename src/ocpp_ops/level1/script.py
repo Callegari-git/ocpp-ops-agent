@@ -295,13 +295,17 @@ class Level1:
         now: Clock,
         runbooks: Mapping[Symptom, Runbook],
         thresholds: Thresholds | None = None,
+        next_level: Callable[[Incident], None] | None = None,
     ) -> None:
-        """`thresholds`: those in force (the runbooks' own, unless given)."""
+        """`thresholds`: those in force (the runbooks' own, unless given). `next_level`:
+        who takes what the script hands over (the agent's queue); None: nobody behind it,
+        a handed-over incident waits for a human."""
         self._ops = operations
         self._incidents = incidents
         self._now = now
         self._runbooks = runbooks
         self._thresholds = thresholds or Thresholds.rb00()
+        self._next_level = next_level
         self._started: dict[str, datetime] = {}
         # Incidents in hand right now. An explicit state, for a run on virtual time: each
         # is inside a tool, waiting on the clock or for a command's answer.
@@ -334,6 +338,12 @@ class Level1:
             self._incidents.hand_over(
                 incident.id, ACTOR, stop.cause, stop.summary, self._usage_of(incident.id)
             )
+            if self._next_level is not None:
+                # The same incident, open again for the next level, which reads on its
+                # record what was seen and done so far.
+                why = f"handed over by level 1 ({stop.cause.value}): {stop.summary}"
+                self._incidents.reopen(incident.id, why, actor=ACTOR)
+                self._next_level(incident)
         finally:
             self.working -= 1
 

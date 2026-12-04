@@ -120,7 +120,7 @@ def build_console(
         sleep,
         queue.put_nowait,
     )
-    operations = Operations(
+    agent, operations = build_agent(
         central_system,
         specs,
         heartbeat_interval,
@@ -128,24 +128,15 @@ def build_console(
         message_log,
         incidents,
         detector,
+        model,
         approver,
+        thresholds,
+        runbooks,
         now,
         sleep,
-        runbooks,
-        actor=f"agent:{model.name}",
-        settle=settle,
-    )
-    system = system_prompt(runbooks, thresholds, limits.turns, limits.tokens, limits.seconds)
-    agent = Agent(
-        build_server(operations),
-        model,
-        operations,
-        incidents,
-        system,
-        now,
         limits,
         transcript,
-        sleep,
+        settle,
         turn_seconds,
     )
     return Console(detector, operations, agent, queue)
@@ -199,3 +190,56 @@ def _text(event: IncidentEvent) -> str:
     if event.event == Event.REOPENED:
         return f"{d['reason']} (was: {d['previous_outcome']})"
     return str(d.get("detail", ""))
+
+
+def build_agent(
+    central_system: CentralSystem,
+    specs: Sequence[ChargerSpec],
+    heartbeat_interval: int,
+    sheets: Mapping[str, Mapping[str, str]],
+    message_log: Path,
+    incidents: IncidentLog,
+    detector: Detector,
+    model: ModelClient,
+    approver: Approver,
+    thresholds: Thresholds,
+    runbooks: Path,
+    now: Clock,
+    sleep: Sleep,
+    limits: Limits | None = None,
+    transcript: Transcript | None = None,
+    settle: bool = False,
+    turn_seconds: float = 0.0,
+) -> tuple[Agent, Operations]:
+    """The agent and the operations its tools call, on a detector that somebody else
+    runs: the agent works whatever incidents it is given (Agent.run(queue))."""
+    limits = limits or Limits()
+    operations = Operations(
+        central_system,
+        specs,
+        heartbeat_interval,
+        sheets,
+        message_log,
+        incidents,
+        detector,
+        approver,
+        now,
+        sleep,
+        runbooks,
+        actor=f"agent:{model.name}",
+        settle=settle,
+    )
+    system = system_prompt(runbooks, thresholds, limits.turns, limits.tokens, limits.seconds)
+    agent = Agent(
+        build_server(operations),
+        model,
+        operations,
+        incidents,
+        system,
+        now,
+        limits,
+        transcript,
+        sleep,
+        turn_seconds,
+    )
+    return agent, operations
