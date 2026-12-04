@@ -352,6 +352,7 @@ class Operations:
             checked=checked,
             passed=bool(passed),
             waited_s=round(waited),
+            symptom_present=self._detector.present(incident.key),
         )
         return {"outcome": "recorded", "passed": bool(passed), "waited_s": round(waited)}
 

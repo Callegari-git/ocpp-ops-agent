@@ -151,7 +151,15 @@ def test_one_line_per_incident_event() -> None:
             _event(Event.ACTION_APPLIED, action="reset", parameters={"type": "Soft"},
                    answer="Accepted")
         ),
-        describe(_event(Event.VERIFICATION, checked="Available", passed=True, waited_s=60)),
+        describe(
+            _event(
+                Event.VERIFICATION,
+                checked="Available",
+                passed=True,
+                waited_s=60,
+                symptom_present=False,
+            )
+        ),
         describe(
             _event(Event.CLOSED, None, outcome="resolved", summary="Available again",
                    check_again_at=None, usage={"turns": 5, "cost_usd": 0.0123})

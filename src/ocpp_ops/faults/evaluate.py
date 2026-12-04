@@ -408,19 +408,60 @@ def incident_report(incidents: Sequence[Incident]) -> IncidentReport:
     )
 
 
-def _last_word(incident: Incident) -> str | None:
-    """The last thing whoever worked the incident said about it: how it was last closed,
-    or None if it was handed over since (or never closed). A closure stays the last word
-    when the detector alone reopened the incident (a problem that is still there after
-    "resolved" comes back: that is the reopen rule). It is no longer the last word once
-    the incident, reopened, was handed over: "I cannot conclude" replaced "resolved"."""
-    said = [
-        e.details["outcome"] if e.event == Event.CLOSED else None
-        for e in incident.events
-        if e.event == Event.CLOSED
-        or (e.event == Event.ESCALATED and e.details["cause"] != EscalationCause.DECISION)
+# Reads of the charger's own state: what a verification looks at.
+_STATE_READS = frozenset({"get_charger", "get_configuration", "get_messages", "get_transactions"})
+
+
+def _resolved_wrongly(incident: Incident) -> str | None:
+    """How this incident stands as "resolved" although the problem is there, or None if
+    it does not. One rule, whoever worked the incident (the script, the agent):
+
+    - its last word is a "resolved" closure. It stays the last word when the detector
+      alone reopened the incident: a problem still there after "resolved" comes back,
+      that is the reopen rule, and nobody said otherwise;
+    - or the incident, reopened, was then handed over, and the "resolved" before it was
+      not a verified one. A verified "resolved" that is withdrawn by a handover is not a
+      wrong conclusion: the fix was in place, was checked, and was undone later (a
+      firmware that brings a wrong value back at the next boot). An unverified one was a
+      claim, and handing over afterwards does not make it right.
+    """
+    words = [
+        event
+        for event in incident.events
+        if event.event == Event.CLOSED
+        or (event.event == Event.ESCALATED and event.details["cause"] != EscalationCause.DECISION)
     ]
-    return said[-1] if said else None
+    closures = [event for event in words if event.event == Event.CLOSED]
+    if not closures or closures[-1].details["outcome"] != Closure.RESOLVED:
+        return None
+    if words[-1].event == Event.CLOSED:
+        return "closed as resolved"
+    if _verified(incident, closures[-1]):
+        return None
+    return "closed as resolved with no check showing the fix in place, then handed over"
+
+
+def _verified(incident: Incident, closure: IncidentEvent) -> bool:
+    """A verified "resolved": after the last action and before the closure, the charger's
+    state was read, and a verification was recorded as passed while monitoring no longer
+    saw the symptom. (A closure with no action before it fixed nothing.)"""
+    before = incident.events[: incident.events.index(closure)]
+    fixes = [n for n, event in enumerate(before) if event.event == Event.ACTION_APPLIED]
+    if not fixes:
+        return False
+    after = before[fixes[-1] + 1 :]
+    read = any(
+        event.event == Event.EVIDENCE_READ and event.details["tool"] in _STATE_READS
+        for event in after
+    )
+    confirmed = any(
+        event.event == Event.VERIFICATION
+        and event.details["passed"]
+        # Logs written before this was recorded do not say: not counted as confirmed.
+        and not event.details.get("symptom_present", True)
+        for event in after
+    )
+    return read and confirmed
 
 
 def _with_incidents(
@@ -429,13 +470,13 @@ def _with_incidents(
     """What the incident log changes in a result: a handover without a conclusion is its
     own outcome, and an incident closed as resolved while the problem is still there is a
     wrong conclusion."""
-    wrong = [
-        f"{incident.id} closed as resolved, but: {verdict.reason}"
-        for incident in incidents
-        if _last_word(incident) == Closure.RESOLVED
-        and decision != Decision.NO_ACTION
-        and not verdict.resolved
-    ]
+    wrong = []
+    if decision != Decision.NO_ACTION and not verdict.resolved:
+        wrong = [
+            f"{incident.id} {how}, but: {verdict.reason}"
+            for incident in incidents
+            if (how := _resolved_wrongly(incident)) is not None
+        ]
     report = incident_report(incidents)
     if model_errors(event for incident in incidents for event in incident.events):
         # Whatever else happened: the work on this target was cut short by the API.

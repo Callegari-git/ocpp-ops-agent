@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from agent_helpers import Desk, work_incident
 from fake_model import ScriptedModel, Step, error
 from fakes import CsmsHarness
@@ -14,6 +16,7 @@ from ocpp_ops.agent.incidents import (
     Closure,
     EscalationCause,
     Event,
+    Incident,
     IncidentLog,
     Symptom,
     read_incident_log,
@@ -21,17 +24,19 @@ from ocpp_ops.agent.incidents import (
 from ocpp_ops.agent.loop import Limits
 from ocpp_ops.agent.model import Stop
 from ocpp_ops.charger.charger import VirtualCharger
+from ocpp_ops.faults.catalog import Verdict
 from ocpp_ops.faults.engine import FaultEngine
 from ocpp_ops.faults.evaluate import (
     Outcome,
     Result,
-    _last_word,
+    _with_incidents,
     evaluate,
     incident_report,
     model_errors,
 )
 from ocpp_ops.faults.ground_truth import ground_truth
 from ocpp_ops.faults.scenario import FaultEntry
+from ocpp_ops.faults.spec import Decision
 from ocpp_ops.virtual_time import FakeClock, ManualTime
 from sim import read_log
 
@@ -211,19 +216,93 @@ async def test_closed_as_resolved_while_it_is_not_is_a_wrong_conclusion(
         )
 
 
-def test_resolved_is_the_last_word_until_the_incident_is_handed_over(tmp_path: Path) -> None:
-    """A "resolved" that the detector alone reopened is still what was concluded (wrongly,
-    if the problem is there). Reopened and then handed over, the conclusion was withdrawn:
-    it is a handover, not a wrong conclusion on top of it."""
+def _fixed_and_closed(log: IncidentLog, actor: str, verified: bool) -> Incident:
+    """An incident where a value was restored and closed as resolved; with `verified`,
+    after a read of the charger and a verification while the symptom was gone."""
+    incident = log.open(("CP_1", None, Symptom.HEARTBEAT), "late", {}, "a rule")
+    change = {"key": "HeartbeatInterval", "value": "42"}
+    log.record(incident.id, Event.ACTION_APPLIED, actor, action="change_configuration",
+               parameters=change, answer="Accepted")  # fmt: skip
+    if verified:
+        log.record(incident.id, Event.EVIDENCE_READ, actor, tool="get_charger",
+                   arguments={"charger_id": "CP_1"}, shown="")  # fmt: skip
+    log.record(incident.id, Event.VERIFICATION, actor, checked="Heartbeats", passed=True,
+               waited_s=85, symptom_present=not verified)  # fmt: skip
+    log.close(incident.id, actor, Closure.RESOLVED, "restored")
+    return incident
+
+
+def _wrong_conclusions(incident: Incident) -> list[str]:
+    """Of an incident whose problem is still there when the run is evaluated."""
+    still_there = Verdict(False, "HeartbeatInterval is 0")
+    _, wrong = _with_incidents(Result.NOT_RESOLVED, still_there, Decision.FIX, [incident])
+    return wrong
+
+
+WORKERS = pytest.mark.parametrize(
+    ("actor", "cause"),
+    [
+        ("script", EscalationCause.RECURRENCE),
+        ("agent:claude-haiku-5-5", EscalationCause.TURN_LIMIT),
+    ],
+    ids=["script", "agent"],
+)
+
+
+@WORKERS
+def test_a_verified_resolved_withdrawn_by_a_handover_is_not_a_wrong_conclusion(
+    tmp_path: Path, actor: str, cause: EscalationCause
+) -> None:
+    """The fix was in place and checked; a boot undid it; the incident came back and was
+    handed over. One rule, whoever worked it: the script as the agent."""
+    with IncidentLog(tmp_path / "incidents.jsonl", FakeClock()) as log:
+        incident = _fixed_and_closed(log, actor, verified=True)
+        # Closed as resolved and the problem is there: a wrong conclusion...
+        assert _wrong_conclusions(incident) == [
+            f"{incident.id} closed as resolved, but: HeartbeatInterval is 0"
+        ]
+        # ... and still one when the detector alone reopens it: nobody said otherwise.
+        log.reopen(incident.id, "late again")
+        assert len(_wrong_conclusions(incident)) == 1
+        # Handed over: "resolved" is withdrawn. A handover, not a wrong conclusion on top.
+        log.hand_over(incident.id, actor, cause, "it came back")
+        assert _wrong_conclusions(incident) == []
+
+
+@WORKERS
+def test_an_unverified_resolved_stays_a_wrong_conclusion_after_a_handover(
+    tmp_path: Path, actor: str, cause: EscalationCause
+) -> None:
+    """No read of the charger after the fix, and monitoring still saw the symptom when
+    the verification was claimed: handing the incident over later does not undo that."""
+    with IncidentLog(tmp_path / "incidents.jsonl", FakeClock()) as log:
+        incident = _fixed_and_closed(log, actor, verified=False)
+        log.reopen(incident.id, "late again")
+        log.hand_over(incident.id, actor, cause, "it came back")
+        assert _wrong_conclusions(incident) == [
+            f"{incident.id} closed as resolved with no check showing the fix in place, "
+            "then handed over, but: HeartbeatInterval is 0"
+        ]
+
+
+@pytest.mark.parametrize("missing", ["the read", "the symptom gone", "the fix"])
+def test_what_makes_a_resolved_closure_a_verified_one(tmp_path: Path, missing: str) -> None:
+    """All three: an action, then a read of the charger's state, then a verification
+    passed while monitoring no longer saw the symptom."""
+    actor = "script"
     with IncidentLog(tmp_path / "incidents.jsonl", FakeClock()) as log:
         incident = log.open(("CP_1", None, Symptom.HEARTBEAT), "late", {}, "a rule")
-        assert _last_word(incident) is None
-        log.close(incident.id, "script", Closure.RESOLVED, "restored")
-        assert _last_word(incident) == Closure.RESOLVED
-        log.reopen(incident.id, "late again")
-        assert _last_word(incident) == Closure.RESOLVED  # nobody said otherwise
-        log.hand_over(incident.id, "script", EscalationCause.RECURRENCE, "it came back")
-        assert _last_word(incident) is None
+        if missing != "the fix":
+            log.record(incident.id, Event.ACTION_APPLIED, actor, action="reset",
+                       parameters={"type": "Soft"}, answer="Accepted")  # fmt: skip
+        tool = "read_runbook" if missing == "the read" else "get_charger"
+        log.record(incident.id, Event.EVIDENCE_READ, actor, tool=tool, arguments={}, shown="")
+        log.record(incident.id, Event.VERIFICATION, actor, checked="x", passed=True,
+                   waited_s=60, symptom_present=missing == "the symptom gone")  # fmt: skip
+        log.close(incident.id, actor, Closure.RESOLVED, "done")
+        log.reopen(incident.id, "back")
+        log.hand_over(incident.id, actor, EscalationCause.RECURRENCE, "it came back")
+        assert len(_wrong_conclusions(incident)) == 1
 
 
 async def test_process_blocks_are_counted_apart_from_safety_blocks(

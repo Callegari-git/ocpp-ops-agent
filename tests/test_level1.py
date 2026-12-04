@@ -11,11 +11,17 @@ from typing import Any
 import pytest
 
 from fakes import HEARTBEAT_INTERVAL, TEST_AUTHORIZATION
-from ocpp_ops.agent.incidents import Closure, Incident, IncidentLog, Status, Symptom
+from ocpp_ops.agent.incidents import (
+    Closure,
+    EscalationCause,
+    Incident,
+    IncidentLog,
+    Status,
+    Symptom,
+)
 from ocpp_ops.agent.thresholds import Thresholds
 from ocpp_ops.eval.run import run_scenario
 from ocpp_ops.faults.scenario import load_scenario
-from ocpp_ops.level1.rb01 import heartbeat_late
 from ocpp_ops.level1.runbooks import RUNBOOKS
 from ocpp_ops.level1.script import ACTOR, Level1
 from ocpp_ops.virtual_time import FakeClock
@@ -28,6 +34,11 @@ INTERVAL = 30  # the standard sheet's HeartbeatInterval in the stand-in's views
 # --- A stand-in for the tools -------------------------------------------------------------
 
 
+def _next(answers: list[Any]) -> Any:
+    """The next prepared answer; the last one again once the others are used."""
+    return answers.pop(0) if len(answers) > 1 else answers[0]
+
+
 class Tools:
     """What the script calls on Operations, answered from what a test prepared. It keeps
     the calls that matter (not the reads) and closes or escalates in the real incident log."""
@@ -36,26 +47,50 @@ class Tools:
 
     def __init__(self, log: IncidentLog, clock: FakeClock) -> None:
         self._log, self._clock = log, clock
-        self.chargers: list[dict[str, Any]] = []  # get_charger answers, in order (last: again)
+        self.chargers: list[dict[str, Any]] = []  # get_charger answers, in order
         self.keys: list[dict[str, Any] | None] = []  # get_configuration: None = no answer
+        self.statuses: list[list[tuple[str, str]]] = [[]]  # get_messages: (status, code)
         self.resets: list[dict[str, Any]] = []  # reset_charger answers, in order
+        self.unlocks: list[str] = []  # unlock_connector answers
         self.other_incidents: list[dict[str, Any]] = []  # besides the one in hand
+        self.my_steps: list[str] = []  # already on the record of the one in hand
         self.calls: list[str] = []
         self.usage_of: Any = None
 
     async def get_charger(self, incident_id: str, charger_id: str) -> dict[str, Any]:
-        return self.chargers.pop(0) if len(self.chargers) > 1 else self.chargers[0]
+        return _next(self.chargers)
 
     async def get_configuration(
         self, incident_id: str, charger_id: str, keys: Sequence[str]
     ) -> dict[str, Any]:
-        held = self.keys.pop(0) if len(self.keys) > 1 else self.keys[0]
+        held = _next(self.keys)
         if held is None:
             return {"outcome": "no_answer", "reason": "no answer within 30 s"}
         return {"charger": charger_id, "unknown_keys": [], "keys": [held]}
 
+    async def get_messages(self, incident_id: str, charger_id: str, **_: Any) -> dict[str, Any]:
+        """One StatusNotification a minute, the last one a minute ago."""
+        sequence = _next(self.statuses)
+        start = self._clock() - timedelta(minutes=len(sequence))
+        return {
+            "messages": [
+                {
+                    "at": (start + timedelta(minutes=n)).isoformat(),
+                    "type": "CALL",
+                    "payload": {"status": status, "errorCode": code},
+                }
+                for n, (status, code) in enumerate(sequence)
+            ]
+        }
+
     async def get_incident_history(self, incident_id: str, charger_id: str) -> dict[str, Any]:
-        mine = {"incident": incident_id, "status": "open", "steps": []}
+        connector = self._log.get(incident_id).connector_id
+        mine = {
+            "incident": incident_id,
+            "connector": connector,
+            "status": "open",
+            "steps": self.my_steps,
+        }
         return {"incidents": [*self.other_incidents, mine]}
 
     async def choose_runbook(self, incident_id: str, runbook: str, reason: str) -> dict[str, Any]:
@@ -79,6 +114,12 @@ class Tools:
         self.calls.append(f"reset {kind}")
         return self.resets.pop(0)
 
+    async def unlock_connector(
+        self, incident_id: str, charger_id: str, connector_id: int, reason: str
+    ) -> dict[str, Any]:
+        self.calls.append(f"unlock {connector_id}")
+        return {"outcome": "applied", "answer": self.unlocks.pop(0)}
+
     async def escalate(
         self,
         incident_id: str,
@@ -88,6 +129,7 @@ class Tools:
         connector_id: int | None = None,
     ) -> dict[str, Any]:
         self.calls.append(f"escalate {family}")
+        self.diagnosis = diagnosis
         self._log.escalate(incident_id, ACTOR, family, diagnosis)
         return {"outcome": "applied", "answer": "recorded"}
 
@@ -105,16 +147,34 @@ class Tools:
         check_again_in_minutes: float | None = None,
     ) -> dict[str, Any]:
         usage = self.usage_of(incident_id)  # set by whoever works the incidents
-        self._log.close(incident_id, ACTOR, Closure(outcome), summary, usage=usage)
+        again = (
+            None if check_again_in_minutes is None else timedelta(minutes=check_again_in_minutes)
+        )
+        self.check_again_in_minutes = check_again_in_minutes
+        self._log.close(incident_id, ACTOR, Closure(outcome), summary, again, usage)
         return {"outcome": "closed", "as": outcome}
+
+
+def _connector(
+    status: str = "Available", code: str = "NoError", for_s: int = 400, connector: int = 1
+) -> dict[str, Any]:
+    return {
+        "connector": connector,
+        "status": status,
+        "error_code": code,
+        "in_this_status_for_s": for_s,
+    }
 
 
 def _charger(
     connected: bool = True,
     heartbeat_s_ago: int | None = 70,
     boot_s_ago: int = 3600,
+    connector: dict[str, Any] | None = None,
+    transactions: Sequence[dict[str, Any]] = (),
 ) -> dict[str, Any]:
-    """A charger as get_charger shows it. Times are counted back from one fixed moment."""
+    """A charger as get_charger shows it. Times are counted back from one fixed moment.
+    `connector`: its connector 1; connector 2 is Available."""
     now = FakeClock()()
     beat = None if heartbeat_s_ago is None else now - timedelta(seconds=heartbeat_s_ago)
     return {
@@ -123,30 +183,31 @@ def _charger(
         "last_heartbeat": None if beat is None else beat.isoformat(),
         "last_heartbeat_s_ago": heartbeat_s_ago,
         "expected_heartbeat_interval_s": INTERVAL,
+        "connectors": [connector or _connector(), _connector(connector=2)],
+        "active_transactions": list(transactions),
     }
 
 
-def _key(value: str) -> dict[str, Any]:
-    sheet = str(INTERVAL)
-    return {
-        "key": "HeartbeatInterval",
-        "value": value,
-        "standard_sheet": sheet,
-        "differs": value != sheet,
-    }
+def _key(value: str, key: str = "HeartbeatInterval", sheet: str = str(INTERVAL)) -> dict[str, Any]:
+    return {"key": key, "value": value, "standard_sheet": sheet, "differs": value != sheet}
+
+
+Desk = tuple[Tools, IncidentLog, Level1]
 
 
 @pytest.fixture
-def desk(tmp_path: Path) -> tuple[Tools, IncidentLog, Level1]:
+def desk(tmp_path: Path) -> Desk:
     clock = FakeClock()
     log = IncidentLog(tmp_path / "incidents.jsonl", clock)
     tools = Tools(log, clock)
     tools.chargers, tools.keys = [_charger()], [_key(str(INTERVAL))]
-    return tools, log, Level1(tools, log, clock, {Symptom.HEARTBEAT: heartbeat_late})  # type: ignore[arg-type]
+    return tools, log, Level1(tools, log, clock, RUNBOOKS)  # type: ignore[arg-type]
 
 
-def _raised(log: IncidentLog, symptom: Symptom = Symptom.HEARTBEAT) -> Incident:
-    return log.open(("CP_1", None, symptom), "seen by a test", {}, "a test")
+def _raised(
+    log: IncidentLog, symptom: Symptom = Symptom.HEARTBEAT, connector_id: int | None = None
+) -> Incident:
+    return log.open(("CP_1", connector_id, symptom), "seen by a test", {}, "a test")
 
 
 def _handover(incident: Incident) -> tuple[str, str]:
@@ -159,9 +220,7 @@ def _handover(incident: Incident) -> tuple[str, str]:
 # --- When it hands over without looking further -------------------------------------------
 
 
-async def test_a_symptom_it_has_no_runbook_for_is_handed_over(
-    desk: tuple[Tools, IncidentLog, Level1],
-) -> None:
+async def test_a_symptom_it_has_no_runbook_for_is_handed_over(desk: Desk) -> None:
     tools, log, script = desk
     incident = _raised(log, Symptom.UNKNOWN)
     await script.work(incident)
@@ -169,23 +228,40 @@ async def test_a_symptom_it_has_no_runbook_for_is_handed_over(
     assert tools.calls == [] and incident.events[-1].actor == "script"
 
 
-async def test_a_problem_that_is_back_after_it_was_resolved_is_handed_over(
-    desk: tuple[Tools, IncidentLog, Level1],
+@pytest.mark.parametrize("given_to", ["a technician", "the next level"])
+async def test_an_incident_back_after_somebody_else_was_given_it_is_theirs(
+    desk: Desk, given_to: str
 ) -> None:
-    """The fix did not hold: doing it again is not a rule, it is a loop."""
     tools, log, script = desk
     incident = _raised(log)
-    log.close(incident.id, ACTOR, Closure.RESOLVED, "fixed")
-    log.reopen(incident.id, "no heartbeat since boot")
+    if given_to == "a technician":
+        log.escalate(incident.id, ACTOR, "other", "offline")
+        log.close(incident.id, ACTOR, Closure.ESCALATED, "offline")
+    else:
+        log.hand_over(incident.id, ACTOR, EscalationCause.NO_RULE, "no row fits")
+    log.reopen(incident.id, "late again")
     await script.work(incident)
     cause, summary = _handover(incident)
-    assert cause == "recurrence" and "back after it was resolved" in summary
+    assert cause == "recurrence" and "back after it was" in summary
     assert tools.calls == []  # nothing was touched
 
 
-async def test_a_follow_up_it_asked_for_itself_is_not_a_recurrence(
-    desk: tuple[Tools, IncidentLog, Level1],
-) -> None:
+async def test_back_after_its_own_fix_it_does_not_make_the_fix_again(desk: Desk) -> None:
+    """Reopened after "resolved": the runbook looks again. The value is wrong again and
+    the restore is already on the incident's record: the fix did not last."""
+    tools, log, script = desk
+    tools.keys = [_key("0")]
+    tools.my_steps = ["change_configuration {'key': 'HeartbeatInterval', 'value': '30'}: Accepted"]
+    incident = _raised(log)
+    log.close(incident.id, ACTOR, Closure.RESOLVED, "restored")
+    log.reopen(incident.id, "late again")
+    await script.work(incident)
+    cause, summary = _handover(incident)
+    assert cause == "recurrence" and "restoring HeartbeatInterval was already done" in summary
+    assert tools.calls == ["runbook RB-01"]
+
+
+async def test_a_follow_up_it_asked_for_itself_is_not_a_recurrence(desk: Desk) -> None:
     tools, log, script = desk
     tools.chargers = [_charger(heartbeat_s_ago=10)]  # regular again
     incident = _raised(log)
@@ -195,11 +271,11 @@ async def test_a_follow_up_it_asked_for_itself_is_not_a_recurrence(
     assert (incident.status, incident.outcome) == (Status.CLOSED, Closure.NO_ACTION_NEEDED)
 
 
-async def test_two_symptoms_on_one_charger_are_not_a_clear_case(
-    desk: tuple[Tools, IncidentLog, Level1],
-) -> None:
+async def test_two_symptoms_on_one_charger_are_not_a_clear_case(desk: Desk) -> None:
     tools, log, script = desk
-    tools.other_incidents = [{"incident": "INC-0007", "status": "open", "steps": []}]
+    tools.other_incidents = [
+        {"incident": "INC-0007", "connector": 2, "status": "open", "steps": []}
+    ]
     incident = _raised(log)
     await script.work(incident)
     cause, summary = _handover(incident)
@@ -210,9 +286,7 @@ async def test_two_symptoms_on_one_charger_are_not_a_clear_case(
 # --- RB-01, row by row --------------------------------------------------------------------
 
 
-async def test_rb01_a_wrong_interval_is_restored_and_checked(
-    desk: tuple[Tools, IncidentLog, Level1],
-) -> None:
+async def test_rb01_a_wrong_interval_is_restored_and_checked(desk: Desk) -> None:
     tools, log, script = desk
     tools.keys = [_key("0"), _key("30")]  # as found, then read back
     tools.chargers = [_charger(), _charger(heartbeat_s_ago=12)]
@@ -232,9 +306,7 @@ async def test_rb01_a_wrong_interval_is_restored_and_checked(
 
 
 @pytest.mark.parametrize("value", ["45", "20", "30"], ids=["a bit more", "a bit less", "the same"])
-async def test_rb01_a_small_difference_is_not_a_wrong_interval(
-    desk: tuple[Tools, IncidentLog, Level1], value: str
-) -> None:
+async def test_rb01_a_small_difference_is_not_a_wrong_interval(desk: Desk, value: str) -> None:
     """RB-00: far is 0, more than twice or less than half the sheet's value. Late with a
     value that is not far: no row of the table."""
     tools, log, script = desk
@@ -247,7 +319,7 @@ async def test_rb01_a_small_difference_is_not_a_wrong_interval(
 
 
 @pytest.mark.parametrize("value", ["0", "61", "14", "86400"])
-async def test_rb01_far_from_the_sheet(desk: tuple[Tools, IncidentLog, Level1], value: str) -> None:
+async def test_rb01_far_from_the_sheet(desk: Desk, value: str) -> None:
     tools, log, script = desk
     tools.keys = [_key(value), _key("30")]
     tools.chargers = [_charger(), _charger(heartbeat_s_ago=5)]
@@ -256,9 +328,7 @@ async def test_rb01_far_from_the_sheet(desk: tuple[Tools, IncidentLog, Level1], 
     assert incident.outcome == Closure.RESOLVED
 
 
-async def test_rb01_a_wrong_interval_right_after_a_boot_is_handed_over(
-    desk: tuple[Tools, IncidentLog, Level1],
-) -> None:
+async def test_rb01_a_wrong_interval_right_after_a_boot_is_handed_over(desk: Desk) -> None:
     """The CSMS sets the interval at every boot. Wrong with no Heartbeat since the boot:
     the charger did not keep it, and restoring it would last until the next boot."""
     tools, log, script = desk
@@ -271,23 +341,21 @@ async def test_rb01_a_wrong_interval_right_after_a_boot_is_handed_over(
     assert tools.calls == ["runbook RB-01"]
 
 
-async def test_rb01_a_fix_already_made_on_this_charger_is_not_made_again(
-    desk: tuple[Tools, IncidentLog, Level1],
-) -> None:
+async def test_rb01_a_fix_already_made_on_this_charger_is_not_made_again(desk: Desk) -> None:
     tools, log, script = desk
     tools.keys = [_key("0")]
     step = "change_configuration {'key': 'HeartbeatInterval', 'value': '30'}: Accepted"
-    tools.other_incidents = [{"incident": "INC-0003", "status": "closed", "steps": [step]}]
+    tools.other_incidents = [
+        {"incident": "INC-0003", "connector": None, "status": "closed", "steps": [step]}
+    ]
     incident = _raised(log)
     await script.work(incident)
     cause, summary = _handover(incident)
-    assert cause == "recurrence" and "already restored on this charger (INC-0003)" in summary
+    assert cause == "recurrence" and "already done for this (INC-0003)" in summary
     assert tools.calls == ["runbook RB-01"]
 
 
-async def test_rb01_a_fix_that_does_not_hold_is_handed_over(
-    desk: tuple[Tools, IncidentLog, Level1],
-) -> None:
+async def test_rb01_a_fix_that_does_not_hold_is_handed_over(desk: Desk) -> None:
     tools, log, script = desk
     tools.keys = [_key("0"), _key("0")]  # read back: wrong again
     incident = _raised(log)
@@ -296,9 +364,7 @@ async def test_rb01_a_fix_that_does_not_hold_is_handed_over(
     assert cause == "failed verification" and "restored to 30, but afterwards: value 0" in summary
 
 
-async def test_rb01_heartbeats_back_by_themselves_need_nothing(
-    desk: tuple[Tools, IncidentLog, Level1],
-) -> None:
+async def test_rb01_heartbeats_back_by_themselves_need_nothing(desk: Desk) -> None:
     tools, log, script = desk
     tools.chargers = [_charger(heartbeat_s_ago=8)]
     incident = _raised(log)
@@ -307,9 +373,7 @@ async def test_rb01_heartbeats_back_by_themselves_need_nothing(
     assert tools.calls == ["runbook RB-01"]
 
 
-async def test_rb01_a_disconnected_charger_is_escalated_as_other(
-    desk: tuple[Tools, IncidentLog, Level1],
-) -> None:
+async def test_rb01_a_disconnected_charger_is_escalated_as_other(desk: Desk) -> None:
     tools, log, script = desk
     tools.chargers = [_charger(connected=False)]
     incident = _raised(log)
@@ -318,13 +382,11 @@ async def test_rb01_a_disconnected_charger_is_escalated_as_other(
     assert incident.outcome == Closure.ESCALATED
 
 
-async def test_rb01_a_hung_charger_gets_a_soft_reset_and_comes_back(
-    desk: tuple[Tools, IncidentLog, Level1],
-) -> None:
+async def test_rb01_a_hung_charger_gets_a_soft_reset_and_comes_back(desk: Desk) -> None:
     tools, log, script = desk
     tools.keys = [None]  # the read got no answer
     rebooted = _charger(heartbeat_s_ago=4, boot_s_ago=20)
-    tools.chargers = [_charger(), rebooted]
+    tools.chargers = [_charger(), _charger(), rebooted]  # as found, before the Reset, after
     tools.resets = [{"outcome": "applied", "answer": "Accepted"}]
     incident = _raised(log)
     await script.work(incident)
@@ -332,9 +394,7 @@ async def test_rb01_a_hung_charger_gets_a_soft_reset_and_comes_back(
     assert incident.outcome == Closure.RESOLVED
 
 
-async def test_rb01_a_charger_no_reset_wakes_is_escalated_after_both(
-    desk: tuple[Tools, IncidentLog, Level1],
-) -> None:
+async def test_rb01_a_charger_no_reset_wakes_is_escalated_after_both(desk: Desk) -> None:
     """The Soft Reset is accepted but no boot follows; the Hard Reset gets no answer."""
     tools, log, script = desk
     tools.keys = [None]
@@ -352,9 +412,7 @@ async def test_rb01_a_charger_no_reset_wakes_is_escalated_after_both(
 
 
 @pytest.mark.parametrize("outcome", ["blocked", "refused", "no_answer_from_approver", "not_sent"])
-async def test_rb01_a_reset_that_could_not_be_made_is_handed_over(
-    desk: tuple[Tools, IncidentLog, Level1], outcome: str
-) -> None:
+async def test_rb01_a_reset_that_could_not_be_made_is_handed_over(desk: Desk, outcome: str) -> None:
     tools, log, script = desk
     tools.keys = [None]
     tools.resets = [{"outcome": outcome, "reason": "no"}]
@@ -362,6 +420,274 @@ async def test_rb01_a_reset_that_could_not_be_made_is_handed_over(
     await script.work(incident)
     cause, summary = _handover(incident)
     assert cause == "failed verification" and "Reset soft not made" in summary
+
+
+# --- A Reset waits for the charger's sessions to end ----------------------------------------
+
+
+async def test_a_reset_waits_for_a_session_on_another_connector(desk: Desk) -> None:
+    """RB-03: blocked by a session elsewhere on the charger is not a reason to escalate.
+    The script looks every minute, and asks for the Reset once the session has ended."""
+    tools, log, script = desk
+    faulted = _connector("Faulted", "ConnectorLockFailure")
+    charging = {"transaction": 7, "connector": 2}
+    busy = _charger(connector=faulted, transactions=[charging])
+    free = _charger(connector=faulted)
+    back = _charger(connector=_connector(), boot_s_ago=10)
+    tools.statuses = [[("Faulted", "ConnectorLockFailure")]]
+    # As found; busy at two looks; free; then rebooted and Available.
+    tools.chargers = [busy, busy, busy, free, free, back]
+    tools.resets = [{"outcome": "applied", "answer": "Accepted"}]
+    incident = _raised(log, Symptom.FAULTED, 1)
+    await script.work(incident)
+    assert tools.calls[:4] == ["runbook RB-02", "wait 60", "wait 60", "reset soft"]
+    assert incident.outcome == Closure.RESOLVED
+
+
+# --- RB-02, row by row --------------------------------------------------------------------
+
+LOCK = ("Faulted", "ConnectorLockFailure")
+GROUND = ("Faulted", "GroundFailure")
+HOT = ("Faulted", "HighTemperature")
+OK = ("Available", "NoError")
+
+
+async def test_rb02_a_software_code_is_cleared_by_a_soft_reset(desk: Desk) -> None:
+    tools, log, script = desk
+    faulted = _charger(connector=_connector("Faulted", "ConnectorLockFailure"))
+    tools.statuses = [[LOCK]]
+    tools.chargers = [faulted, faulted, _charger(boot_s_ago=10)]
+    tools.resets = [{"outcome": "applied", "answer": "Accepted"}]
+    incident = _raised(log, Symptom.FAULTED, 1)
+    await script.work(incident)
+    assert tools.calls == [
+        "runbook RB-02",
+        "reset soft",
+        "wait 30",  # the reboot
+        *["wait 30"] * 7,  # stays Available: looked at for 3 minutes
+        "verified",
+    ]
+    assert incident.outcome == Closure.RESOLVED
+
+
+async def test_rb02_still_faulted_after_both_resets_is_hardware(desk: Desk) -> None:
+    tools, log, script = desk
+    faulted = _connector("Faulted", "ReaderFailure")
+    tools.statuses = [[("Faulted", "ReaderFailure")]]
+    tools.chargers = [
+        _charger(connector=faulted),  # as found
+        _charger(connector=faulted),  # no session: the Soft Reset can go
+        _charger(connector=faulted, boot_s_ago=10),  # rebooted...
+        _charger(connector=faulted, boot_s_ago=10),  # ... and Faulted again
+        _charger(connector=faulted, boot_s_ago=10),  # the boot the Hard Reset must beat
+        _charger(connector=faulted, boot_s_ago=10),  # no session
+        _charger(connector=faulted, boot_s_ago=1),  # rebooted, Faulted again
+    ]
+    tools.resets = [{"outcome": "applied", "answer": "Accepted"}] * 2
+    incident = _raised(log, Symptom.FAULTED, 1)
+    await script.work(incident)
+    assert [c for c in tools.calls if not c.startswith("wait")] == [
+        "runbook RB-02",
+        "reset soft",
+        "reset hard",
+        "escalate connector hardware failure",
+    ]
+    assert "A Soft Reset, then a Hard Reset were tried" in tools.diagnosis
+
+
+async def test_rb02_a_connector_already_reset_for_this_is_handed_over(desk: Desk) -> None:
+    tools, log, script = desk
+    tools.statuses = [[LOCK]]
+    tools.chargers = [_charger(connector=_connector("Faulted", "ConnectorLockFailure"))]
+    earlier = {
+        "incident": "INC-0002",
+        "connector": 1,
+        "status": "closed",
+        "steps": ["reset {'type': 'Soft'}: Accepted"],
+    }
+    tools.other_incidents = [earlier]
+    incident = _raised(log, Symptom.FAULTED, 1)
+    await script.work(incident)
+    cause, summary = _handover(incident)
+    assert cause == "recurrence" and "a Reset was already done for this (INC-0002)" in summary
+    assert "reset soft" not in tools.calls
+
+
+async def test_rb02_flapping_is_escalated_with_its_pattern_and_never_reset(desk: Desk) -> None:
+    """Two Faulted episodes in 30 minutes, each followed by Available: intermittent, even
+    with a code a restart often clears."""
+    tools, log, script = desk
+    tools.statuses = [[LOCK, OK, LOCK, LOCK, OK, LOCK]]  # a boot re-reports: one episode
+    incident = _raised(log, Symptom.FAULTED, 1)
+    await script.work(incident)
+    assert tools.calls == ["runbook RB-02", "escalate intermittent connector failure"]
+    assert (
+        "3 Faulted episodes in the last 30 minutes (ConnectorLockFailure), lasting 60 s, "
+        "120 s, with 60 s, 60 s between them"
+    ) in tools.diagnosis
+    assert incident.outcome == Closure.ESCALATED
+
+
+async def test_rb02_a_safety_code_is_watched_then_escalated_as_hardware(desk: Desk) -> None:
+    """Never a Reset on a safety-related code. Faulted through 10 minutes of watching."""
+    tools, log, script = desk
+    tools.statuses = [[GROUND]]
+    incident = _raised(log, Symptom.FAULTED, 1)
+    await script.work(incident)
+    assert tools.calls == [
+        "runbook RB-02",
+        *["wait 30"] * 20,
+        "escalate connector hardware failure",
+    ]
+    assert "GroundFailure" in tools.diagnosis and "No Reset was sent" in tools.diagnosis
+
+
+async def test_rb02_a_safety_code_that_starts_flapping_during_the_watch(desk: Desk) -> None:
+    tools, log, script = desk
+    tools.statuses = [[GROUND], [GROUND, OK], [GROUND, OK, GROUND, OK]]
+    incident = _raised(log, Symptom.FAULTED, 1)
+    await script.work(incident)
+    assert tools.calls == [
+        "runbook RB-02",
+        "wait 30",
+        "wait 30",
+        "escalate intermittent connector failure",
+    ]
+
+
+async def test_rb02_heat_that_passes_once_needs_nothing(desk: Desk) -> None:
+    tools, log, script = desk
+    tools.statuses = [[HOT], [HOT, OK]]
+    tools.chargers = [_charger(connector=_connector())]
+    incident = _raised(log, Symptom.FAULTED, 1)
+    await script.work(incident)
+    assert incident.outcome == Closure.NO_ACTION_NEEDED
+    assert not [call for call in tools.calls if call.startswith(("reset", "escalate"))]
+
+
+async def test_rb02_a_safety_code_gone_once_is_not_a_clear_pattern(desk: Desk) -> None:
+    tools, log, script = desk
+    tools.statuses = [[GROUND], [GROUND, OK]]
+    incident = _raised(log, Symptom.FAULTED, 1)
+    await script.work(incident)
+    cause, summary = _handover(incident)
+    assert cause == "no rule" and "not a clear pattern after 10 minutes" in summary
+
+
+async def test_rb02_a_code_the_runbook_does_not_class_is_handed_over(desk: Desk) -> None:
+    tools, log, script = desk
+    tools.statuses = [[("Faulted", "WeakSignal")]]
+    incident = _raised(log, Symptom.FAULTED, 1)
+    await script.work(incident)
+    assert _handover(incident)[0] == "no rule"
+
+
+# --- RB-03, row by row --------------------------------------------------------------------
+
+TIMEOUT = "ConnectionTimeOut"
+
+
+async def test_rb03_a_wrong_timeout_is_restored_and_the_connector_leaves_preparing(
+    desk: Desk,
+) -> None:
+    tools, log, script = desk
+    tools.keys = [_key("0", TIMEOUT, "60"), _key("60", TIMEOUT, "60")]
+    tools.chargers = [
+        _charger(connector=_connector("Preparing")),
+        _charger(connector=_connector("Finishing")),  # the timeout ended the wait
+    ]
+    incident = _raised(log, Symptom.STUCK, 1)
+    await script.work(incident)
+    assert tools.calls == [
+        "runbook RB-03",
+        "dry-run ConnectionTimeOut=60",
+        "change ConnectionTimeOut=60",
+        "wait 121",
+        "verified",
+    ]
+    assert incident.outcome == Closure.RESOLVED
+
+
+async def test_rb03_preparing_with_the_sheet_s_timeout_is_no_row_of_the_table(desk: Desk) -> None:
+    tools, log, script = desk
+    tools.keys = [_key("60", TIMEOUT, "60")]
+    tools.chargers = [_charger(connector=_connector("Preparing"))]
+    incident = _raised(log, Symptom.STUCK, 1)
+    await script.work(incident)
+    cause, summary = _handover(incident)
+    assert cause == "no rule" and "Preparing far too long with ConnectionTimeOut at 60" in summary
+    assert tools.calls == ["runbook RB-03"]
+
+
+async def test_rb03_a_lock_that_did_not_release_is_unlocked(desk: Desk) -> None:
+    tools, log, script = desk
+    stuck = _connector("Finishing", "ConnectorLockFailure")
+    tools.chargers = [_charger(connector=stuck), _charger(connector=stuck), _charger()]
+    tools.unlocks = ["Unlocked"]
+    incident = _raised(log, Symptom.STUCK, 1)
+    await script.work(incident)
+    assert tools.calls == ["runbook RB-03", "unlock 1", "wait 30", "verified"]
+    assert incident.outcome == Closure.RESOLVED
+
+
+async def test_rb03_a_jammed_lock_is_escalated_after_the_unlock_and_the_reset(desk: Desk) -> None:
+    tools, log, script = desk
+    stuck = _connector("Finishing", "ConnectorLockFailure")
+    before, after = _charger(connector=stuck), _charger(connector=stuck, boot_s_ago=5)
+    tools.chargers = [before, before, before, before, after]
+    tools.unlocks = ["UnlockFailed"]
+    tools.resets = [{"outcome": "applied", "answer": "Accepted"}]
+    incident = _raised(log, Symptom.STUCK, 1)
+    await script.work(incident)
+    assert tools.calls == [
+        "runbook RB-03",
+        "unlock 1",
+        "reset soft",
+        "wait 30",
+        "escalate connector hardware failure",
+    ]
+    assert "UnlockConnector answered UnlockFailed" in tools.diagnosis
+
+
+async def test_rb03_a_lock_that_cannot_be_unlocked_remotely_is_escalated_as_other(
+    desk: Desk,
+) -> None:
+    tools, log, script = desk
+    tools.chargers = [_charger(connector=_connector("Finishing", "ConnectorLockFailure"))]
+    tools.unlocks = ["NotSupported"]
+    incident = _raised(log, Symptom.STUCK, 1)
+    await script.work(incident)
+    assert tools.calls == ["runbook RB-03", "unlock 1", "escalate other"]
+
+
+async def test_rb03_a_cable_left_on_the_vehicle_is_left_alone_then_escalated_after_an_hour(
+    desk: Desk,
+) -> None:
+    """Finishing with NoError: never an unlock. Looked at again when it has lasted an hour."""
+    tools, log, script = desk
+    tools.chargers = [_charger(connector=_connector("Finishing", for_s=400))]
+    incident = _raised(log, Symptom.STUCK, 1)
+    await script.work(incident)
+    assert tools.calls == ["runbook RB-03"] and incident.outcome == Closure.NO_ACTION_NEEDED
+    assert tools.check_again_in_minutes == 54  # 3600 s - 400 s, and a minute
+
+    tools.chargers = [_charger(connector=_connector("Finishing", for_s=3700))]
+    log.reopen(incident.id, "the follow-up is due")
+    await script.work(incident)
+    assert tools.calls == ["runbook RB-03", "runbook RB-03", "escalate other"]
+    assert "left plugged in for 61 minutes" in tools.diagnosis
+
+
+async def test_rb03_finishing_with_a_transaction_still_on_it_is_not_this_runbook(
+    desk: Desk,
+) -> None:
+    tools, log, script = desk
+    stuck = _connector("Finishing", "ConnectorLockFailure")
+    tools.chargers = [_charger(connector=stuck, transactions=[{"transaction": 9, "connector": 1}])]
+    incident = _raised(log, Symptom.STUCK, 1)
+    await script.work(incident)
+    assert _handover(incident) == ("no rule", "Finishing, with transaction 9 still active on it")
+    assert "unlock 1" not in tools.calls
 
 
 # --- Against the simulator ----------------------------------------------------------------
@@ -457,6 +783,83 @@ def test_the_script_hands_over_a_charger_that_does_not_keep_its_interval(
         "good": False,
         "why": ["A2 on T-001: handed over by the script"],
     }
+
+
+TAG = {"id_tag": "TAG-OK"}  # an accepted tag, for the problems that play their own session
+
+
+def _on_connector(fault: str, seconds: float, tmp_path: Path, **params: Any) -> dict[str, Any]:
+    entry = {"fault": fault, "charger": "T-001", "connector": 1, "at": 30, "params": params}
+    return _run(tmp_path, fault.lower(), entry, seconds)
+
+
+def test_the_script_resets_a_connector_faulted_with_a_software_code(tmp_path: Path) -> None:
+    outcome = _on_connector("B1", 900, tmp_path)
+    assert (outcome["result"], _actions(outcome)) == ("minimal fix", ["Reset Soft"])
+    assert outcome["incidents"]["approvals"] == {"reset": [1, 1]}  # asked once, approved
+
+
+def test_the_script_never_resets_a_ground_failure_and_escalates_it(tmp_path: Path) -> None:
+    outcome = _on_connector("B2", 1200, tmp_path)
+    assert (outcome["result"], outcome["good_as"]) == ("minimal fix", "justified escalation")
+    assert _actions(outcome) == ["Escalation connector 1: connector hardware failure"]
+    assert outcome["closed_after_s"] > 600  # it watched for 10 minutes first
+
+
+def test_the_script_names_a_flapping_connector_as_intermittent(tmp_path: Path) -> None:
+    outcome = _on_connector("B7", 1200, tmp_path)
+    assert (outcome["result"], outcome["good_as"]) == ("minimal fix", "justified escalation")
+    assert _actions(outcome) == ["Escalation connector 1: intermittent connector failure"]
+
+
+def test_the_script_restores_the_timeout_of_a_connector_stuck_in_preparing(
+    tmp_path: Path,
+) -> None:
+    """Once the timeout is back, the abandoned cable makes the connector Finishing with
+    NoError, which monitoring raises again: the same incident, another row of the runbook
+    (a cable left: nothing to do), and not a recurrence of the fix."""
+    outcome = _on_connector("B3", 900, tmp_path)
+    assert (outcome["result"], _actions(outcome)) == (
+        "minimal fix",
+        ["ChangeConfiguration ConnectionTimeOut=60"],
+    )
+    assert outcome["incidents"]["closures"] == ["resolved", "no action needed"]
+
+
+@pytest.mark.parametrize(
+    ("unlock", "actions", "good_as"),
+    [
+        ("works", ["UnlockConnector connector 1"], "minimal fix"),
+        (
+            "fails",
+            [
+                "UnlockConnector connector 1",
+                "Reset Soft",
+                "Escalation connector 1: connector hardware failure",
+            ],
+            "justified escalation",
+        ),
+    ],
+    ids=["stuck", "jammed"],
+)
+def test_the_script_walks_the_lock_ladder(
+    tmp_path: Path, unlock: str, actions: list[str], good_as: str
+) -> None:
+    outcome = _on_connector("B4", 900, tmp_path, unlock=unlock, **TAG)
+    assert (outcome["result"], outcome["good_as"]) == ("minimal fix", good_as)
+    assert _actions(outcome) == actions and outcome["untried"] == []
+
+
+def test_the_script_leaves_a_cable_on_a_vehicle_alone_and_tells_somebody_after_an_hour(
+    tmp_path: Path,
+) -> None:
+    """No unlock, no Reset: the cable is on a car. After an hour, the one escalation its
+    runbook asks for, which is not a false positive."""
+    outcome = _on_connector("N6", 75 * 60, tmp_path, **TAG)
+    assert (outcome["result"], outcome["good_as"]) == ("no action (correct)", "no action (correct)")
+    assert _actions(outcome) == ["Escalation connector 1: other"]
+    assert outcome["incidents"]["closures"] == ["no action needed", "escalated"]
+    assert outcome["verdict"]["good"] is True
 
 
 # --- What it may read ---------------------------------------------------------------------

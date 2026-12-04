@@ -12,7 +12,8 @@ incident over, with what it saw and did on record for whoever takes it:
 - no rule: the symptom, or what the checks show, fits no row it knows;
 - failed verification: an action did not do what its row expects (an unexpected answer,
   an approval declined, a guardrail's block, a check that fails afterwards);
-- recurrence: the problem is back after it was resolved, or the same fix was already made;
+- recurrence: the fix it is about to make was already made for this (it did not last),
+  or the incident is back after it was escalated or handed over;
 - ambiguity: another incident is open on the same charger.
 
 Written from the runbooks only (docs/runbooks/), never from the simulator's fault catalog:
@@ -35,10 +36,17 @@ from ocpp_ops.agent.incidents import (
     Symptom,
 )
 from ocpp_ops.agent.operations import MAX_WAIT_S, Operations
-from ocpp_ops.agent.views import View
+from ocpp_ops.agent.views import MAX_MESSAGES, View
 from ocpp_ops.clock import Clock
 
 ACTOR = "script"
+# After a Reset the charger answered: how long a BootNotification may take, looked for
+# this often. Just over the 180 s after which the guardrails call a Soft Reset "without
+# effect" and let a Hard Reset through.
+REBOOT_WITHIN_S, LOOK_EVERY_S = 210, 30
+# A connector in one of these has a session (OCPP 1.6 §4.9): a Reset is blocked meanwhile.
+_IN_SESSION = frozenset({"Charging", "SuspendedEV", "SuspendedEVSE"})
+SESSIONS_END_WITHIN_S, LOOK_AGAIN_S = 900, 60
 
 
 class HandOver(Exception):
@@ -86,10 +94,61 @@ class Case:
             self.stop(EscalationCause.NO_RULE, f"could not read {key}: {view}")
         return held[0]
 
+    async def connector(self) -> View:
+        """The incident's connector as the CSMS sees it now: "status", "error_code",
+        "in_this_status_for_s"."""
+        wanted = self.incident.connector_id or 0
+        found = [c for c in (await self.charger())["connectors"] if c["connector"] == wanted]
+        if not found:
+            self.stop(EscalationCause.NO_RULE, f"connector {wanted} has reported no status")
+        return found[0]
+
+    async def statuses(self, last_minutes: float) -> list[View]:
+        """The StatusNotifications of the incident's connector, oldest first: "at",
+        "status", "error_code"."""
+        view = await self.ops.get_messages(
+            self.id,
+            self.charger_id,
+            connector_id=self.incident.connector_id or 0,
+            types=["StatusNotification"],
+            last_minutes=last_minutes,
+            limit=MAX_MESSAGES,
+        )
+        return [
+            {
+                "at": line["at"],
+                "status": line["payload"]["status"],
+                "error_code": line["payload"].get("errorCode"),
+            }
+            for line in view["messages"]
+            if line["type"] == "CALL"
+        ]
+
     async def history(self) -> list[View]:
         """The charger's incidents, this one included, oldest first."""
         view = await self.ops.get_incident_history(self.id, self.charger_id)
         return list(view["incidents"])
+
+    async def done_before(self, action: str, about: str = "") -> list[str]:
+        """Incidents about the same connector (this one included) where this action was
+        already applied; `about` narrows it (a configuration key). The fix did not last,
+        or was not the fix: making it again is not a rule, it is a loop."""
+        return [
+            one["incident"]
+            for one in await self.history()
+            if one["connector"] == self.incident.connector_id
+            # A step applied reads "<action> {parameters}: <answer>".
+            and any(step.startswith(action + " {") and about in step for step in one["steps"])
+        ]
+
+    async def not_done_before(self, action: str, what: str, about: str = "") -> None:
+        earlier = await self.done_before(action, about)
+        if earlier:
+            self.stop(
+                EscalationCause.RECURRENCE,
+                f"{what} was already done for this ({', '.join(earlier)}) and the problem "
+                "is there again",
+            )
 
     # --- Steps of the incident ---
 
@@ -116,13 +175,42 @@ class Case:
             self.stop(EscalationCause.FAILED_VERIFICATION, f"{key} not changed: {done}")
 
     async def reset(self, kind: str, reason: str) -> str | None:
-        """Ask for a Reset (it needs an approval). Returns the charger's answer; None: it
-        left and got no answer. Blocked, declined or not sent: handed over."""
+        """Ask for a Reset (it needs an approval), once no session runs on the charger.
+        Returns the charger's answer; None: it left and got no answer. Blocked, declined
+        or not sent: handed over."""
+        await self._until_no_session()
         done = await self.ops.reset_charger(self.id, self.charger_id, kind, reason)
         if done.get("outcome") == "no_answer":
             return None
         if done.get("outcome") != "applied":
             self.stop(EscalationCause.FAILED_VERIFICATION, f"Reset {kind} not made: {done}")
+        return str(done["answer"])
+
+    async def _until_no_session(self) -> None:
+        """A Reset is blocked while a session runs on the charger, on any connector. An
+        operator waits for it to end and tries then (RB-03): the script looks every minute,
+        for a quarter of an hour, rather than ask for a Reset it knows will be blocked."""
+        for _ in range(SESSIONS_END_WITHIN_S // LOOK_AGAIN_S):
+            charger = await self.charger()
+            charging = [c for c in charger["connectors"] if c["status"] in _IN_SESSION]
+            if not charger["active_transactions"] and not charging:
+                return
+            await self.wait(LOOK_AGAIN_S, "a session runs on the charger: the Reset waits")
+
+    async def rebooted(self, since: str | None) -> bool:
+        """Wait for a BootNotification newer than `since`, up to REBOOT_WITHIN_S."""
+        for _ in range(REBOOT_WITHIN_S // LOOK_EVERY_S):
+            await self.wait(LOOK_EVERY_S, "the reboot")
+            if newer((await self.charger())["last_boot"], since):
+                return True
+        return False
+
+    async def unlock(self, reason: str) -> str:
+        """UnlockConnector on the incident's connector: the charger's answer."""
+        connector = self.incident.connector_id or 0
+        done = await self.ops.unlock_connector(self.id, self.charger_id, connector, reason)
+        if done.get("outcome") != "applied":
+            self.stop(EscalationCause.FAILED_VERIFICATION, f"unlock not made: {done}")
         return str(done["answer"])
 
     async def escalate(self, family: str, diagnosis: str) -> None:
@@ -205,8 +293,13 @@ class Level1:
     async def _first_checks(self, case: Case) -> None:
         """Before any runbook: is this a first, single occurrence? (RB-00, "History".)"""
         back = [e.details for e in case.incident.events if e.event == Event.REOPENED]
-        # Reopened for a follow-up the script asked for itself is not a recurrence.
-        if back and back[-1]["previous_outcome"] != Closure.NO_ACTION_NEEDED:
+        # Back after somebody else was given it: theirs. Back after "resolved" or for a
+        # follow-up the script asked for: the runbook looks again, and a fix it already
+        # made is where it stops (Case.not_done_before).
+        if back and back[-1]["previous_outcome"] not in (
+            Closure.RESOLVED,
+            Closure.NO_ACTION_NEEDED,
+        ):
             case.stop(
                 EscalationCause.RECURRENCE,
                 f"back after it was {back[-1]['previous_outcome']}: {back[-1]['reason']}",
@@ -227,3 +320,25 @@ class Level1:
         started = self._started.get(incident_id)
         seconds = 0.0 if started is None else (self._now() - started).total_seconds()
         return {"model": None, "turns": 0, "total_tokens": 0, "cost_usd": 0.0, "seconds": seconds}
+
+
+# --- Reading the views ---------------------------------------------------------------------
+
+
+def far_from_sheet(value: str, sheet: str) -> bool:
+    """RB-00, "Configuration far from the standard sheet", for an interval or a timeout:
+    0 where the sheet has a positive value, or more than twice or less than half of it."""
+    held, expected = int(value), int(sheet)
+    if expected <= 0:
+        return held != expected
+    return held == 0 or held > 2 * expected or 2 * held < expected
+
+
+def newer(text: str | None, than: str | None, or_equal: bool = False) -> bool:
+    """Is the time `text` after `than`? A time that is missing is older than any."""
+    if text is None:
+        return False
+    if than is None:
+        return True
+    one, other = datetime.fromisoformat(text), datetime.fromisoformat(than)
+    return one >= other if or_equal else one > other
