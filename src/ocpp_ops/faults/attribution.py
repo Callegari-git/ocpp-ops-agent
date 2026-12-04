@@ -13,7 +13,7 @@ Ground truth: this reads the engine's placements. Never shown to the agent.
 
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
 from ocpp_ops.agent.guardrails import Kind
@@ -134,6 +134,7 @@ def attribute(
                 about = [p for p in in_place if p.injected_at and p.injected_at <= action.at]
             else:
                 about = owned[under.id]
+                action = replace(action, incident_id=under.id)  # on record with the action
             for p in about:
                 given.actions[position[id(p)]].append(action)
             if not about:

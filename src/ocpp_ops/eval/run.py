@@ -28,6 +28,7 @@ at the end: 2 hours of the 50-charger fleet are about 108,000 lines, 32 MB, 3 MB
 """
 
 import argparse
+import dataclasses
 import gzip
 import platform
 import shutil
@@ -46,7 +47,15 @@ from ocpp_ops.agent.anthropic_model import (
     MissingKeyError,
     key_from_environment,
 )
-from ocpp_ops.agent.incidents import IncidentEvent, Status, fold, read_incident_log
+from ocpp_ops.agent.incidents import (
+    Closure,
+    Incident,
+    IncidentEvent,
+    Status,
+    fold,
+    handed_over_by_script,
+    read_incident_log,
+)
 from ocpp_ops.agent.loop import Limits
 from ocpp_ops.agent.model import ModelClient
 from ocpp_ops.agent.prices import PRICES_CHECKED
@@ -64,7 +73,7 @@ from ocpp_ops.eval.world import (
     World,
     virtual_world,
 )
-from ocpp_ops.faults.evaluate import Outcome, evaluate_run, model_errors
+from ocpp_ops.faults.evaluate import Outcome, evaluate_run, incident_report, model_errors
 from ocpp_ops.faults.ground_truth import ground_truth, write_ground_truth
 from ocpp_ops.faults.scenario import LoadedScenario, ScenarioFileError, load_scenario
 from ocpp_ops.fleet.reference import sheets_by_charger
@@ -149,6 +158,7 @@ def run_scenario(
         shutil.copyfile(scenario_file, folder / SCENARIO)
     document = {
         "scenario": name,
+        "kind": loaded.scenario.kind,  # of a generated scenario: single, pair, ...
         "seed": fleet.seed,
         "chargers": len(world.chargers),
         "arm": _arm(model, script),
@@ -167,9 +177,16 @@ def run_scenario(
         "sleeps_woken": sleeps_woken,
         **_code(),
         "incidents": _incidents(events),
+        # What the work on all of them cost, and where they went (each incident once).
+        "work": _work(events),
         # The run as one unit (what a campaign's headline counts), then problem by problem.
         "verdict": {"scored": verdict.scored, "good": verdict.good, "why": list(verdict.why)},
         "results": [_line(outcome) for outcome in outcomes],
+        # Harmful or forbidden actions and wrong conclusions, each once (a Reset that
+        # interrupted a session is on record for every problem of its charger).
+        "wrong_actions": len(
+            {(o.placed.entry.charger, wrong) for o in outcomes for wrong in o.wrong_actions}
+        ),
         # Actions where nothing was placed: each one a false positive (result.json lists them).
         "actions_elsewhere": len(elsewhere.actions),
         "isolation": _transcript(folder, name),
@@ -199,6 +216,27 @@ def _incidents(events: Sequence[IncidentEvent]) -> dict[str, int]:
         "open_at_the_end": sum(incident.status == Status.OPEN for incident in incidents),
         # More than 0: a model request failed after its retries. The run is not scored.
         "model_errors": model_errors(events),
+    }
+
+
+def _work(events: Sequence[IncidentEvent]) -> dict[str, Any]:
+    """The run's incidents as one: turns, tokens, cost, blocked attempts and approval
+    requests (evaluate.incident_report), and how many the script handed over, and how
+    many ended with a human (escalated, or handed over without a conclusion)."""
+    incidents = fold(events)
+    report = dataclasses.asdict(incident_report(incidents))
+    for per_incident in ("incidents", "closures", "handover", "handed_by_script"):
+        del report[per_incident]
+
+    def with_a_human(incident: Incident) -> bool:
+        return incident.status == Status.HANDED_OVER or incident.outcome == Closure.ESCALATED
+
+    by_script = [incident for incident in incidents if handed_over_by_script(incident)]
+    return {
+        **report,
+        "handed_over_by_script": len(by_script),
+        "of_those_to_a_human": sum(with_a_human(incident) for incident in by_script),
+        "to_a_human": sum(with_a_human(incident) for incident in incidents),
     }
 
 

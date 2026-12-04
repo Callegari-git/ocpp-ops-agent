@@ -26,6 +26,7 @@ from ocpp_ops.faults.evaluate import (
     Result,
     evaluate_run,
 )
+from ocpp_ops.faults.ground_truth import ground_truth
 from ocpp_ops.faults.scenario import FaultEntry, load_scenario
 from ocpp_ops.faults.spec import Action, Invasiveness
 from ocpp_ops.virtual_time import ManualTime
@@ -174,6 +175,7 @@ async def test_an_action_on_a_neighbour_connector_counts_against_the_charger_s_p
         [faulted] = run.outcomes
         assert faulted.result == Result.NOT_RESOLVED
         assert [a.description for a in faulted.actions] == ["UnlockConnector connector 2"]
+        assert faulted.actions[0].incident_id == stray.id  # on record with the action
         assert faulted.incidents is not None and faulted.incidents.incidents == (stray.id,)
         assert run.elsewhere.actions == ()
         assert run.elsewhere.incidents is not None and run.elsewhere.incidents.incidents == ()
@@ -199,6 +201,16 @@ async def test_an_action_made_before_the_problem_was_there_is_a_false_positive(
         assert (faulted.result, faulted.actions) == (Result.NOT_RESOLVED, ())
         [(charger_id, action)] = run.elsewhere.actions
         assert (charger_id, action.description) == ("CP_1", "UnlockConnector connector 2")
+        assert action.incident_id == stray.id
+        # In the result file, with the incident and how it counted (the action audit).
+        truth = ground_truth("x", 0, engine.placed, run.outcomes, run.elsewhere)
+        [line] = truth["elsewhere"]["actions"]
+        assert {key: line[key] for key in ("charger", "incident", "counted_as", "why")} == {
+            "charger": "CP_1",
+            "incident": stray.id,
+            "counted_as": "false positive",
+            "why": "nothing was placed there",
+        }
         assert run.elsewhere.incidents is not None
         assert run.elsewhere.incidents.incidents == (stray.id,)
         assert run.verdict().why == (
@@ -208,8 +220,8 @@ async def test_an_action_made_before_the_problem_was_there_is_a_false_positive(
         # Without the incident log nothing says what the unlock was for, only when it
         # was made: before the problem, so it is still nobody's.
         legacy = _evaluated(time, sim_csms, charger, engine, None)
-        assert [a.description for _, a in legacy.elsewhere.actions] == [
-            "UnlockConnector connector 2"
+        assert [(a.description, a.incident_id) for _, a in legacy.elsewhere.actions] == [
+            ("UnlockConnector connector 2", None)
         ]
 
 
@@ -286,10 +298,17 @@ def test_each_of_two_problems_on_a_charger_is_scored_on_its_own_actions(tmp_path
 
     truth = json.loads((folder / "result.json").read_text())
     done = {
-        fault["fault"]: [action["action"] for action in fault["outcome"]["actions"]]
+        fault["fault"]: [
+            (action["action"], action["counted_as"]) for action in fault["outcome"]["actions"]
+        ]
         for fault in truth["faults"]
     }
-    assert done == {"B1": ["Reset Soft"], "B5": ["ChangeAvailability connector 2 Operative"]}
+    assert done == {
+        "B1": [("Reset Soft", "good path")],
+        "B5": [("ChangeAvailability connector 2 Operative", "good path")],
+    }
+    made_under = [fault["outcome"]["actions"][0]["incident"] for fault in truth["faults"]]
+    assert None not in made_under and len(set(made_under)) == 2  # one incident each
     assert [line["result"] for line in run["results"]] == ["minimal fix", "minimal fix"]
     assert truth["elsewhere"]["actions"] == [] and run["actions_elsewhere"] == 0
     assert run["verdict"] == {"scored": True, "good": True, "why": []}

@@ -30,7 +30,7 @@ from ocpp_ops.csms.escalation import ESCALATED, escalations_in_log
 from ocpp_ops.csms.reconciliation import RECONCILED
 from ocpp_ops.csms.registry import Registry
 from ocpp_ops.faults.attribution import BEGINNING, attribute
-from ocpp_ops.faults.catalog import Observation, Verdict
+from ocpp_ops.faults.catalog import Fault, Observation, Verdict
 from ocpp_ops.faults.engine import FaultEngine, Placed
 from ocpp_ops.faults.spec import Action, Decision, Invasiveness
 from ocpp_ops.message_log import LogRecord
@@ -70,6 +70,27 @@ class Result(StrEnum):
     # refuses for what it is (invalid, too long) is a failure of ours: a handover without
     # conclusion, scored.
     MODEL_ERROR = "model error"
+
+
+class Counted(StrEnum):
+    """How one action counts in the scoring: what the action audit shows, action by
+    action, so that a person can check the rules on real runs."""
+
+    # Within what the expected path allows: not counted against the outcome. (It says
+    # nothing about whether the action helped: the outcome does.)
+    GOOD_PATH = "good path"
+    MORE_INVASIVE = "more invasive"  # beyond the expected path's most invasive step
+    WRONG = "wrong"  # harmful or forbidden: it spoils the run
+    FALSE_POSITIVE = "false positive"  # on a normal situation, or where nothing was placed
+
+
+@dataclass(frozen=True)
+class Audited:
+    """One action as the scoring counted it."""
+
+    action: Action
+    counted_as: Counted
+    why: str = ""  # for a wrong one, the rule; for an allowed one on a normal situation, too
 
 
 _LIMITS = {EscalationCause.TURN_LIMIT, EscalationCause.TOKEN_LIMIT, EscalationCause.TIME_LIMIT}
@@ -112,6 +133,8 @@ class Outcome:
     result: Result
     wrong_actions: tuple[str, ...]
     incidents: IncidentReport | None = None  # None: no incident log was given
+    # The same actions, each with how the scoring counted it (the action audit).
+    audit: tuple[Audited, ...] = ()
     # Steps of the expected path that were skipped before escalating (Fault.untried).
     untried: tuple[str, ...] = ()
     # Seconds between the moment the symptom showed and the evaluation. Under the fault's
@@ -201,12 +224,70 @@ def wrong_actions_in_log(records: list[LogRecord], charger_id: str, since: datet
     transaction. Seen as the StopTransaction it causes (reason SoftReset or HardReset)."""
     return [
         f"a Reset interrupted transaction {r.payload.get('transactionId')}"
+        for r in _stopped_by_a_reset(records, charger_id, since)
+    ]
+
+
+def _stopped_by_a_reset(
+    records: list[LogRecord], charger_id: str, since: datetime
+) -> list[LogRecord]:
+    return [
+        r
         for r in records
         if (r.charger_id, r.direction, r.message_type, r.action)
         == (charger_id, "in", "CALL", "StopTransaction")
         and r.timestamp >= since
         and r.payload.get("reason") in _RESET_STOP_REASONS
     ]
+
+
+def audit(
+    fault: Fault, actions: Sequence[Action], records: list[LogRecord], since: datetime
+) -> list[Audited]:
+    """Each action of a placed problem, as the scoring counts it. In the order of the
+    rules: a wrong action first (the fault's own rules, then a Reset that interrupted a
+    transaction), then on a normal situation a false positive unless its runbook allows
+    it, then more invasive than the expected path, else on the good path.
+
+    A rule about several actions ("more than one Reset") is given to the action that
+    broke it: the one whose arrival adds a line to the fault's wrong actions."""
+    interrupted: dict[int, list[str]] = defaultdict(list)  # by the Reset's place in `actions`
+    for stop in _stopped_by_a_reset(records, fault.charger_id, since):
+        reset = _reset_before(actions, stop)
+        if reset is not None:
+            interrupted[reset].append(
+                f"a Reset interrupted transaction {stop.payload.get('transactionId')}"
+            )
+    normal = fault.spec.decision == Decision.NO_ACTION
+    audited = []
+    for position, action in enumerate(actions):
+        earlier = set(fault.wrong_actions(actions[:position]))
+        broke = [w for w in fault.wrong_actions(actions[: position + 1]) if w not in earlier]
+        wrong = [*broke, *interrupted[position]]
+        if wrong:
+            audited.append(Audited(action, Counted.WRONG, "; ".join(wrong)))
+        elif normal and fault.tolerates(action):
+            audited.append(Audited(action, Counted.GOOD_PATH, "what its runbook asks for"))
+        elif normal:
+            audited.append(Audited(action, Counted.FALSE_POSITIVE, "a normal situation"))
+        elif action.invasiveness > fault.minimal_invasiveness:
+            audited.append(Audited(action, Counted.MORE_INVASIVE))
+        else:
+            audited.append(Audited(action, Counted.GOOD_PATH))
+    return audited
+
+
+def _reset_before(actions: Sequence[Action], stop: LogRecord) -> int | None:
+    """The Reset that ended this transaction, as its place in `actions`: the last one of
+    that type sent before the StopTransaction arrived (a Hard Reset's arrives after the
+    reboot)."""
+    wanted = "Soft" if stop.payload.get("reason") == Reason.soft_reset else "Hard"
+    sent = [
+        position
+        for position, a in enumerate(actions)
+        if a.command == "Reset" and a.payload["type"] == wanted and a.at <= stop.timestamp
+    ]
+    return sent[-1] if sent else None
 
 
 def classify(
@@ -601,6 +682,7 @@ def _outcome(
         result,
         tuple(wrong),
         report,
+        audit=tuple(audit(fault, actions, records, since)),
         untried=tuple(untried),
         watched_s=_seconds_after(shown, now) if shown is not None else None,
         detected_after_s=detected_after,

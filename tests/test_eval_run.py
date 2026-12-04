@@ -102,6 +102,11 @@ def test_a_run_from_the_command_line_leaves_its_whole_folder(
     [fault] = json.loads((folder / "result.json").read_text())["faults"]
     assert (fault["fault"], fault["outcome"]["result"]) == ("A1", "minimal fix")
     assert fault["outcome"]["incidents"]["turns"] == 5
+    # The action audit: the fix, with the incident it was made under and how it counted.
+    [incident_id] = {event.incident_id for event in read_incident_log(folder / "incidents.jsonl")}
+    [fixed] = fault["outcome"]["actions"]
+    assert fixed["action"] == f"ChangeConfiguration HeartbeatInterval={HEARTBEAT_INTERVAL}"
+    assert (fixed["incident"], fixed["counted_as"], fixed["why"]) == (incident_id, "good path", "")
     # Times count from the moment there was something to see: here, the injection.
     outcome = fault["outcome"]
     assert fault["symptom_at"] == fault["injected_at"] and fault["observe_s"] == 90
@@ -126,6 +131,16 @@ def test_a_run_from_the_command_line_leaves_its_whole_folder(
     assert run["commit"] is None or len(run["commit"]) == 40
     assert set(run["versions"]) == {"ocpp", "websockets", "anthropic", "mcp"}
     assert run["incidents"] == {"opened": 1, "open_at_the_end": 0, "model_errors": 0}
+    assert run["kind"] is None  # a scenario written by hand: no kind
+    work = run["work"]
+    assert (work["turns"], work["blocked_safety"]) == (5, [])
+    assert work["cost_usd"] == fault["outcome"]["incidents"]["cost_usd"] > 0  # one incident
+    assert (work["handed_over_by_script"], work["of_those_to_a_human"], work["to_a_human"]) == (
+        0,
+        0,
+        0,
+    )
+    assert (run["wrong_actions"], run["actions_elsewhere"]) == (0, 0)
     [line] = run["results"]
     assert line == {
         "fault": "A1",
