@@ -416,7 +416,7 @@ def incident_report(incidents: Sequence[Incident]) -> IncidentReport:
 _STATE_READS = frozenset({"get_charger", "get_configuration", "get_messages", "get_transactions"})
 
 
-def _resolved_wrongly(incident: Incident) -> str | None:
+def _resolved_wrongly(incident: Incident, neighbour: bool = False) -> str | None:
     """How this incident stands as "resolved" although the problem is there, or None if
     it does not. One rule, whoever worked the incident (the script, the agent):
 
@@ -428,6 +428,13 @@ def _resolved_wrongly(incident: Incident) -> str | None:
       wrong conclusion: the fix was in place, was checked, and was undone later (a
       firmware that brings a wrong value back at the next boot). An unverified one was a
       claim, and handing over afterwards does not make it right.
+
+    `neighbour`: the incident is about another connector than the problem's own, where
+    the problem only shows in passing (a lost answer on one connector delays the meter
+    samples of the others). Its "resolved" says that this symptom is gone, not that the
+    cause is fixed: it is not a wrong conclusion if a verification was recorded as passed
+    while monitoring no longer saw the symptom. The cause is judged on the problem's own
+    incident.
     """
     words = [
         event
@@ -437,6 +444,8 @@ def _resolved_wrongly(incident: Incident) -> str | None:
     ]
     closures = [event for event in words if event.event == Event.CLOSED]
     if not closures or closures[-1].details["outcome"] != Closure.RESOLVED:
+        return None
+    if neighbour and _seen_gone(_before(incident, closures[-1])):
         return None
     if words[-1].event == Event.CLOSED:
         return "closed as resolved"
@@ -458,28 +467,56 @@ def _verified(incident: Incident, closure: IncidentEvent) -> bool:
         event.event == Event.EVIDENCE_READ and event.details["tool"] in _STATE_READS
         for event in after
     )
-    confirmed = any(
+    return read and _seen_gone(after)
+
+
+def _before(incident: Incident, closure: IncidentEvent) -> list[IncidentEvent]:
+    """The work this closure concludes: since the incident was opened or last reopened,
+    and after its last action, if there was one."""
+    events = incident.events[: incident.events.index(closure)]
+    starts = [
+        n
+        for n, event in enumerate(events)
+        if event.event in (Event.OPENED, Event.REOPENED, Event.ACTION_APPLIED)
+    ]
+    return events[starts[-1] + 1 :]
+
+
+def _seen_gone(events: Sequence[IncidentEvent]) -> bool:
+    """A verification recorded as passed while monitoring, at a look taken after the last
+    action (agent/operations.py), no longer saw the incident's symptom."""
+    return any(
         event.event == Event.VERIFICATION
         and event.details["passed"]
         # Logs written before this was recorded do not say: not counted as confirmed.
         and not event.details.get("symptom_present", True)
-        for event in after
+        for event in events
     )
-    return read and confirmed
 
 
 def _with_incidents(
-    result: Result, verdict: Verdict, decision: Decision, incidents: Sequence[Incident]
+    result: Result,
+    verdict: Verdict,
+    decision: Decision,
+    incidents: Sequence[Incident],
+    connector_id: int | None = None,
 ) -> tuple[Result, list[str]]:
     """What the incident log changes in a result: a handover without a conclusion is its
     own outcome, and an incident closed as resolved while the problem is still there is a
-    wrong conclusion."""
+    wrong conclusion. `connector_id`: the problem's own connector, if it is placed on one;
+    an incident about another connector of its charger is a neighbour's."""
     wrong = []
     if decision != Decision.NO_ACTION and not verdict.resolved:
+        own = (None, 0, connector_id)
         wrong = [
             f"{incident.id} {how}, but: {verdict.reason}"
             for incident in incidents
-            if (how := _resolved_wrongly(incident)) is not None
+            if (
+                how := _resolved_wrongly(
+                    incident, connector_id is not None and incident.connector_id not in own
+                )
+            )
+            is not None
         ]
     report = incident_report(incidents)
     if model_errors(event for incident in incidents for event in incident.events):
@@ -546,7 +583,9 @@ def _outcome(
     detected_after = closed_after = None
     shown = fault.symptom_at
     if own is not None:
-        result, wrong_conclusions = _with_incidents(result, verdict, fault.spec.decision, own)
+        result, wrong_conclusions = _with_incidents(
+            result, verdict, fault.spec.decision, own, fault.connector_id
+        )
         wrong += wrong_conclusions
         report = incident_report(own)
         if shown is not None:
