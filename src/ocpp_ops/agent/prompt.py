@@ -88,7 +88,7 @@ def _thresholds(t: Thresholds) -> str:
             "Preparing too long",
             f"more than {t.preparing_timeouts:g} x the sheet's ConnectionTimeOut",
         ),
-        ("Finishing too long", f"more than {t.finishing_s:g} s after the transaction ended"),
+        ("Finishing too long", f"more than {t.finishing_s:g} s with no active transaction"),
         (
             "Unavailable too long",
             f"more than {t.unavailable_s:g} s; with a maintenance window, more than "

@@ -48,7 +48,7 @@ These rules apply to every incident, whatever the runbook.
 | Heartbeat late | No Heartbeat for more than 2 × the standard sheet's HeartbeatInterval |
 | Command unanswered | No answer within the command timeout |
 | Preparing too long | More than 2 × the standard sheet's ConnectionTimeOut |
-| Finishing too long | More than 5 minutes after the transaction ended |
+| Finishing too long | More than 5 minutes with no active transaction |
 | Unavailable too long | More than 10 minutes after the end of its maintenance window, or with no window at all |
 | Flapping | At least 2 Faulted episodes on the same connector within 30 minutes, each followed by Available |
 | Meter frozen | Energy register unchanged over 3 consecutive samples while power is above 0 |

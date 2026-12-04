@@ -15,7 +15,7 @@ transaction, which symptoms have been seen gone) and the incident log.
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from ocpp.v16.enums import ChargePointStatus as S
@@ -154,7 +154,7 @@ def _stuck(
             )
         elif connector.status == S.finishing and state.transaction_on(connector_id) is None:
             limit = thresholds.finishing_s
-            rule = f"Finishing for more than {limit:g} s after the transaction ended"
+            rule = f"Finishing for more than {limit:g} s with no active transaction"
         else:
             continue
         if limit > 0 and age > limit:
@@ -339,12 +339,20 @@ class Detector:
         # since they were closed or handed over.
         self._present: set[Key] = set()
         self._cleared: set[str] = set()
+        # When it last looked, and when it will look next (None: it is not running, so
+        # nobody can wait for its next look).
+        self.looked_at: datetime | None = None
+        self.next_look_at: datetime | None = None
 
     async def run(self) -> None:
         """Look, sleep, look again. Cancel the task to stop."""
-        while True:
-            self.check()
-            await self._sleep(self._thresholds.period_s)
+        try:
+            while True:
+                self.check()
+                self.next_look_at = self._now() + timedelta(seconds=self._thresholds.period_s)
+                await self._sleep(self._thresholds.period_s)
+        finally:
+            self.next_look_at = None
 
     def present(self, key: Key) -> bool:
         """Was this symptom there at the last pass? (Did an action have an effect?)"""
@@ -352,7 +360,7 @@ class Detector:
 
     def check(self) -> list[Incident]:
         """One pass. Returns the incidents it opened or reopened."""
-        now = self._now()
+        now = self.looked_at = self._now()
         rows = rows_from_registry(self._specs, self._registry, self._heartbeat_interval)
         states = {state.id: state for state in self._registry.all()}
         self._note_not_online(rows, now)

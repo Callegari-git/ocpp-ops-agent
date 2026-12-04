@@ -14,7 +14,7 @@ incident over, with what it saw and did on record for whoever takes it:
   an approval declined, a guardrail's block, a check that fails afterwards);
 - recurrence: the fix it is about to make was already made for this (it did not last),
   or the incident is back after it was escalated or handed over;
-- ambiguity: another incident is open on the same charger.
+- ambiguity: another incident, with another symptom, is open on the same charger.
 
 Written from the runbooks only (docs/runbooks/), never from the simulator's fault catalog:
 this package imports nothing of ocpp_ops.faults or ocpp_ops.eval (a test checks it).
@@ -36,6 +36,7 @@ from ocpp_ops.agent.incidents import (
     Symptom,
 )
 from ocpp_ops.agent.operations import MAX_WAIT_S, Operations
+from ocpp_ops.agent.thresholds import Thresholds
 from ocpp_ops.agent.views import MAX_MESSAGES, View
 from ocpp_ops.clock import Clock
 
@@ -45,7 +46,7 @@ ACTOR = "script"
 # effect" and let a Hard Reset through.
 REBOOT_WITHIN_S, LOOK_EVERY_S = 210, 30
 # A connector in one of these has a session (OCPP 1.6 §4.9): a Reset is blocked meanwhile.
-_IN_SESSION = frozenset({"Charging", "SuspendedEV", "SuspendedEVSE"})
+IN_SESSION = frozenset({"Charging", "SuspendedEV", "SuspendedEVSE"})
 SESSIONS_END_WITHIN_S, LOOK_AGAIN_S = 900, 60
 
 
@@ -65,6 +66,9 @@ class Case:
 
     ops: Operations
     incident: Incident
+    # The thresholds in force, as whoever works an incident is told them.
+    thresholds: Thresholds
+    now: Clock
 
     @property
     def id(self) -> str:
@@ -123,6 +127,26 @@ class Case:
             for line in view["messages"]
             if line["type"] == "CALL"
         ]
+
+    async def transactions(self) -> list[View]:
+        """The active transactions on the incident's connector, oldest first, each with
+        its last meter samples."""
+        view = await self.ops.get_transactions(self.id, self.charger_id, self.incident.connector_id)
+        return sorted(view.get("active", []), key=lambda one: str(one["started_at"]))
+
+    async def windows(self) -> list[View]:
+        """The maintenance windows that cover the incident's connector (its own, or the
+        whole charger's), oldest first, each with where it stands now ("state")."""
+        view = await self.ops.get_maintenance_schedule(self.id, self.charger_id)
+        mine = ("whole charger", self.incident.connector_id)
+        return [window for window in view["windows"] if window["connector"] in mine]
+
+    async def events(self, kind: str, last_minutes: float) -> list[View]:
+        """Lines of one kind (CONNECTED, DISCONNECTED...) of the charger's message log."""
+        view = await self.ops.get_messages(
+            self.id, self.charger_id, types=[kind], last_minutes=last_minutes, limit=MAX_MESSAGES
+        )
+        return list(view["messages"])
 
     async def history(self) -> list[View]:
         """The charger's incidents, this one included, oldest first."""
@@ -192,7 +216,7 @@ class Case:
         for a quarter of an hour, rather than ask for a Reset it knows will be blocked."""
         for _ in range(SESSIONS_END_WITHIN_S // LOOK_AGAIN_S):
             charger = await self.charger()
-            charging = [c for c in charger["connectors"] if c["status"] in _IN_SESSION]
+            charging = [c for c in charger["connectors"] if c["status"] in IN_SESSION]
             if not charger["active_transactions"] and not charging:
                 return
             await self.wait(LOOK_AGAIN_S, "a session runs on the charger: the Reset waits")
@@ -213,12 +237,32 @@ class Case:
             self.stop(EscalationCause.FAILED_VERIFICATION, f"unlock not made: {done}")
         return str(done["answer"])
 
-    async def escalate(self, family: str, diagnosis: str) -> None:
+    async def escalate(self, family: str, diagnosis: str, close: bool = True) -> None:
+        """Hand the problem to a technician, and close the incident as escalated unless
+        the runbook has one more step to make first (`close=False`)."""
         connector = self.incident.connector_id
         done = await self.ops.escalate(self.id, self.charger_id, family, diagnosis, connector)
         if done.get("outcome") != "applied":
             self.stop(EscalationCause.FAILED_VERIFICATION, f"escalation not recorded: {done}")
-        await self.close(Closure.ESCALATED, diagnosis)
+        if close:
+            await self.close(Closure.ESCALATED, diagnosis)
+
+    async def set_availability(self, in_service: bool, reason: str) -> str:
+        """ChangeAvailability on the incident's connector (it needs an approval): the
+        charger's answer. Blocked, declined or not sent: handed over."""
+        connector = self.incident.connector_id or 0
+        done = await self.ops.change_availability(
+            self.id, self.charger_id, connector, in_service, reason
+        )
+        if done.get("outcome") != "applied":
+            self.stop(EscalationCause.FAILED_VERIFICATION, f"availability not changed: {done}")
+        return str(done["answer"])
+
+    async def close_transaction(self, transaction_id: int, reason: str) -> None:
+        """Close a transaction in the CSMS's records (it needs an approval)."""
+        done = await self.ops.close_transaction(self.id, self.charger_id, transaction_id, reason)
+        if done.get("outcome") != "applied":
+            self.stop(EscalationCause.FAILED_VERIFICATION, f"transaction not closed: {done}")
 
     async def verified(self, checked: str, summary: str) -> None:
         """The fix was checked and holds: on record, and the incident is closed."""
@@ -250,11 +294,14 @@ class Level1:
         incidents: IncidentLog,
         now: Clock,
         runbooks: Mapping[Symptom, Runbook],
+        thresholds: Thresholds | None = None,
     ) -> None:
+        """`thresholds`: those in force (the runbooks' own, unless given)."""
         self._ops = operations
         self._incidents = incidents
         self._now = now
         self._runbooks = runbooks
+        self._thresholds = thresholds or Thresholds.rb00()
         self._started: dict[str, datetime] = {}
         # Incidents in hand right now. An explicit state, for a run on virtual time: each
         # is inside a tool, waiting on the clock or for a command's answer.
@@ -274,7 +321,7 @@ class Level1:
             return
         self.working += 1
         self._started[incident.id] = self._now()
-        case = Case(self._ops, incident)
+        case = Case(self._ops, incident, self._thresholds, self._now)
         try:
             await self._first_checks(case)
             runbook = self._runbooks.get(incident.symptom)
@@ -304,10 +351,15 @@ class Level1:
                 EscalationCause.RECURRENCE,
                 f"back after it was {back[-1]['previous_outcome']}: {back[-1]['reason']}",
             )
+        # The same symptom on another connector is one symptom seen twice (no meter
+        # values on both connectors of a charger): each is worked by its runbook. Another
+        # symptom on the same charger is not a clear case any more.
         others = [
-            one["incident"]
+            f"{one['incident']} ({one['symptom']})"
             for one in await case.history()
-            if one["incident"] != case.id and one["status"] == Status.OPEN
+            if one["incident"] != case.id
+            and one["status"] == Status.OPEN
+            and one["symptom"] != case.incident.symptom
         ]
         if others:
             case.stop(

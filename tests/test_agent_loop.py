@@ -648,7 +648,7 @@ def test_the_system_prompt_names_nothing_of_the_catalog() -> None:
         assert ground_truth_in(REMINDER) == []
     # It does carry the general rules, the runbook index and the values in force.
     assert "| Reset Soft / Reset Hard |" in prompt and "RB-07 Unknown symptom" in prompt
-    assert "| Finishing too long | more than 120 s after the transaction ended |" in prompt
+    assert "| Finishing too long | more than 120 s with no active transaction |" in prompt
     assert (
         "| Unavailable too long | more than 120 s; with a maintenance window, more than 30 s "
         "after its end |"

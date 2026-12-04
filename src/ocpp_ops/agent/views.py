@@ -313,7 +313,7 @@ def transaction_view(
         line = _transaction(transaction)
         del line["last_sample"]
         taken = _samples(records, state.id, transaction.id)
-        line["last_samples"] = taken[len(taken) - samples :]
+        line["last_samples"] = _last(taken, samples)
         active.append(line)
     view: View = {
         "charger": state.id,
@@ -330,12 +330,18 @@ def transaction_view(
                 "closed_by_the_csms": t.reconciled,
                 "estimated": t.estimated,
             }
-            for t in done[len(done) - finished :]
+            for t in _last(done, finished)
         ],
     }
     view = _fit(view, "finished", len(done), "finished transactions")
     # Rarely more than one or two; a charger with dozens (duplicates) still has to fit.
     return _fit(view, "active", len(on), "active transactions", shown="active_shown")
+
+
+def _last(items: Sequence[Any], count: int) -> list[Any]:
+    """The last `count` items, or all of them if there are fewer. (`items[len - count:]`
+    is not that: with 4 items and a count of 5 it starts at -1, and gives the last one.)"""
+    return list(items[max(0, len(items) - count) :])
 
 
 def _on(transaction: Transaction, connector_id: int | None) -> bool:

@@ -337,6 +337,8 @@ class Operations:
         last = _last_change(incident)
         waited = 0.0 if last is None else (self._now() - last.at).total_seconds()
         needed = _settle_seconds(last)
+        if last is not None:
+            await self._look_after(last.at)
         if passed and waited < needed:
             key = last.details["parameters"]["key"] if last else ""
             early = Blocked(
@@ -355,6 +357,19 @@ class Operations:
             symptom_present=self._detector.present(incident.key),
         )
         return {"outcome": "recorded", "passed": bool(passed), "waited_s": round(waited)}
+
+    async def _look_after(self, moment: datetime) -> None:
+        """Wait until monitoring has looked after `moment`, so that what it saw is about
+        the charger as the last action left it, not as it was just before. At most one
+        period of the detector (a few seconds). Nothing to wait for when the detector is
+        not running: its last look is then all there is."""
+        while (due := self._detector.next_look_at) is not None:
+            looked = self._detector.looked_at
+            if looked is not None and looked > moment:
+                return
+            # To the next look, and at least a little: in real time the detector's own
+            # sleep and this one end in no fixed order.
+            await self._clock_sleep(max((due - self._now()).total_seconds(), 0.1))
 
     @_operation
     async def close_incident(

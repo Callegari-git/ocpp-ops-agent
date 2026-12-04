@@ -4,7 +4,8 @@
 
 - Preparing for more than 2 × the standard sheet's ConnectionTimeOut, with no
   StartTransaction.
-- Finishing for more than 5 minutes after the transaction ended (StopTransaction received).
+- Finishing for more than 5 minutes with no active transaction: after a session ended
+  (StopTransaction received), or with a cable plugged in and never authorized.
 
 A connector in Charging for a long time is **not** this runbook: a long session with the
 energy register increasing is normal.
@@ -23,8 +24,8 @@ energy register increasing is normal.
 |--------------|---------------|
 | Preparing far too long, ConnectionTimeOut 0 or much larger than the sheet | The charger never gives up waiting for an authorization: wrong timeout configuration |
 | Preparing far too long, ConnectionTimeOut as on the sheet | Unusual: treat as [RB-07](RB-07-unknown-symptom.md) |
-| Finishing long after the transaction ended, error code ConnectorLockFailure | The lock did not release: the driver cannot take the cable out |
-| Finishing long after the transaction ended, NoError | The driver left the cable plugged into the vehicle. The cable is still on a vehicle: do not unlock it remotely |
+| Finishing for long with no active transaction, error code ConnectorLockFailure | The lock did not release: the driver cannot take the cable out |
+| Finishing for long with no active transaction, NoError | The driver left the cable plugged into the vehicle, after a session or without ever starting one. The cable is still on a vehicle: do not unlock it remotely |
 
 ## Actions
 

@@ -157,7 +157,7 @@ async def virtual_world(
                     actor=ACTOR,
                     settle=True,
                 )
-                level1 = Level1(operations, incidents, time, RUNBOOKS)
+                level1 = Level1(operations, incidents, time, RUNBOOKS, thresholds)
                 rest.scripts.append((level1, operations))
 
                 async def watch() -> None:

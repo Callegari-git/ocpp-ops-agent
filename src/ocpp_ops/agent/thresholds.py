@@ -22,7 +22,8 @@ class Thresholds(BaseModel):
     offline_grace_s: float = Field(default=300, gt=0)
     # Preparing too long: more than this many times the standard sheet's ConnectionTimeOut.
     preparing_timeouts: float = Field(default=2, gt=0)
-    # Finishing too long after the transaction ended.
+    # Finishing too long with no active transaction: after one ended, or with a cable
+    # plugged in and never authorized (OCPP 1.6 §4.9 B6 leads there).
     finishing_s: float = Field(default=300, gt=0)
     # Unavailable too long. Counted from when the connector went Unavailable, whatever the
     # maintenance schedule says: telling planned work from a forgotten connector is the job
