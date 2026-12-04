@@ -7,7 +7,7 @@ result file, it is never shown to the agent.
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Self
+from typing import Literal, Self
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -69,6 +69,10 @@ class Scenario(_Strict):
     # Simulated drivers: None keeps the fleet file's `usage`, false removes it.
     usage: bool | None = None
     faults: list[FaultEntry] = []
+    # For a generated scenario (eval/generator.py), what kind it is: one known problem,
+    # look-alikes only, two problems on one charger, a problem type held out of
+    # development. The results are also shown by kind.
+    kind: Literal["single", "look-alike", "pair", "held-out"] | None = None
 
     @model_validator(mode="after")
     def _one_fault_of_a_kind_per_target(self) -> Self:

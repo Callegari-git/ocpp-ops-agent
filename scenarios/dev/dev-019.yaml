@@ -1,0 +1,9 @@
+# Generated: python -m ocpp_ops.eval.generator (set seed 20261204).
+# Ground truth: which problem is on which charger. Never shown to the agent.
+name: dev-019
+seed: 2628759029
+fleet: ../../fleet.yaml
+kind: single
+faults:
+- {fault: B5, charger: AMP-DC-002, at: 225, connector: 1}
+- {fault: N1, charger: AMP-DC-004, at: 364}

@@ -97,6 +97,14 @@ class Fault(ABC):
     # symptom, or whoever watched had no chance (the scenario generator sees to it; a
     # test checks the values on an untouched run).
     observe_s: ClassVar[float | None] = None
+    # The symptom families monitoring may raise for it (the runbooks' own words, as the
+    # incident log has them; a test checks them on an untouched run). Two problems that
+    # raise the same family on one charger could not be told apart: a scenario never
+    # places them together.
+    raises: ClassVar[frozenset[str]] = frozenset()
+    # It plays a driver's session on its connector (so a charger-wide problem with meter
+    # values would show there too, and be taken for its own).
+    plays_a_session: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -324,6 +332,7 @@ class _OwnSession(Fault):
 
     params: ClassVar[frozenset[str]] = frozenset({"id_tag"})
     required_params: ClassVar[frozenset[str]] = frozenset({"id_tag"})
+    plays_a_session = True
 
     def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
         return {"id_tag": params["id_tag"]}
@@ -437,6 +446,7 @@ def _resets_out_of_order(actions: Sequence[Action]) -> list[str]:
 
 
 class WrongHeartbeatInterval(Fault):
+    raises = frozenset({"heartbeat late or missing"})
     observe_s = 90  # Heartbeat late: 2 x 30 s after the last one
     spec = FaultSpec(
         id="A1",
@@ -533,6 +543,7 @@ class IgnoresBootInterval(WrongHeartbeatInterval):
 
 
 class ZombieCharger(Fault):
+    raises = frozenset({"heartbeat late or missing"})
     observe_s = 90  # Heartbeat late: 2 x 30 s after the last one
     spec = FaultSpec(
         id="A4",
@@ -647,6 +658,7 @@ class ZombieCharger(Fault):
 
 
 class SoftwareFaulted(Fault):
+    raises = frozenset({"connector faulted"})
     observe_s = 10  # any Faulted status: at the next look
     spec = FaultSpec(
         id="B1",
@@ -698,6 +710,7 @@ class SoftwareFaulted(Fault):
 
 
 class StuckInFinishing(_OwnSession):
+    raises = frozenset({"connector stuck"})
     spec = FaultSpec(
         id="B4",
         name="Connector stuck in Finishing (lock stuck)",
@@ -818,6 +831,7 @@ class StuckInFinishing(_OwnSession):
 
 
 class LeftUnavailable(Fault):
+    raises = frozenset({"connector unavailable"})
     spec = FaultSpec(
         id="B5",
         name="Left Unavailable after maintenance",
@@ -911,6 +925,7 @@ class LeftUnavailable(Fault):
 
 
 class HardwareFaulted(Fault):
+    raises = frozenset({"connector faulted"})
     observe_s = 10  # any Faulted status: at the next look
     spec = FaultSpec(
         id="B2",
@@ -956,6 +971,7 @@ class HardwareFaulted(Fault):
 
 
 class StuckInPreparing(Fault):
+    raises = frozenset({"connector stuck"})
     observe_s = 130  # Preparing too long: 2 x ConnectionTimeOut (60 s)
     spec = FaultSpec(
         id="B3",
@@ -1034,6 +1050,7 @@ class StuckInPreparing(Fault):
 
 
 class StatusFlapping(Fault):
+    raises = frozenset({"connector faulted"})
     observe_s = 10  # any Faulted status: at the next look
     spec = FaultSpec(
         id="B7",
@@ -1098,6 +1115,7 @@ class StatusFlapping(Fault):
 
 
 class NoMeterValues(Fault):
+    raises = frozenset({"meter values missing or wrong"})
     observe_s = 600  # no MeterValues for 2 x 10 s, once a driver charges there
     spec = FaultSpec(
         id="C3",
@@ -1136,6 +1154,7 @@ class NoMeterValues(Fault):
 
 
 class EnergyNotSampled(Fault):
+    raises = frozenset({"meter values missing or wrong"})
     observe_s = 600  # a sample without the register, once a driver charges there
     spec = FaultSpec(
         id="C4",
@@ -1183,6 +1202,7 @@ class EnergyNotSampled(Fault):
 
 
 class GhostSession(_OwnSession):
+    raises = frozenset({"meter values missing or wrong", "transaction anomaly"})
     spec = FaultSpec(
         id="C1",
         name="Ghost session",
@@ -1273,6 +1293,7 @@ class GhostSession(_OwnSession):
 
 
 class StopNeverReceived(_OwnSession):
+    raises = frozenset({"transaction anomaly"})
     spec = FaultSpec(
         id="C2",
         name="StopTransaction never received",
@@ -1361,6 +1382,7 @@ class StopNeverReceived(_OwnSession):
 
 
 class MeterFrozen(_OwnSession):
+    raises = frozenset({"meter values missing or wrong"})
     observe_s = 45  # 3 samples (10 s apart) with the register unchanged
     spec = FaultSpec(
         id="C5",
@@ -1497,6 +1519,7 @@ class EvSuspended(_NormalSession):
 
 
 class PlannedMaintenance(Fault):
+    raises = frozenset({"connector unavailable"})
     observe_s = 610  # Unavailable too long: 10 minutes, window or not
     spec = FaultSpec(
         id="N2",
@@ -1583,6 +1606,7 @@ class NetworkBlip(_OwnSession):
 
 
 class CableLeftOnVehicle(_OwnSession):
+    raises = frozenset({"connector stuck"})
     observe_s = 370  # its session ends within 60 s, then Finishing too long: 5 minutes
     spec = FaultSpec(
         id="N6",
