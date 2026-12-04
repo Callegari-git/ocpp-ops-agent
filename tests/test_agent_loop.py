@@ -187,9 +187,10 @@ async def test_a_connector_left_out_of_service_is_put_back_with_approval(
         _close("resolved", "back in service after its maintenance window"),
     )
     async with faulty(time, sim_csms, entry) as (charger, engine):
-        # Its window lasts 20 to 60 minutes: look after it has ended.
+        # Its window lasts 20 to 60 minutes, and it counts as left out of service 10
+        # minutes after its end: look after that.
         desk, incident = await work_incident(
-            time, sim_csms, charger, engine, tmp_path, model, 61 * 60
+            time, sim_csms, charger, engine, tmp_path, model, 71 * 60
         )
 
         assert model.results(1)[1]["windows"][0]["state"] == "ended"
@@ -602,12 +603,19 @@ async def test_a_refusal_is_a_handover(desk: Desk) -> None:
     assert _last(incident)["cause"] == "model refusal" and model.turns == 2
 
 
-async def test_a_model_call_that_fails_is_a_handover(desk: Desk) -> None:
+@pytest.mark.parametrize(
+    ("transient", "cause"), [(True, "model unavailable"), (False, "error")], ids=["passing", "ours"]
+)
+async def test_a_model_call_that_fails_is_a_handover(
+    desk: Desk, transient: bool, cause: str
+) -> None:
+    """Either way the incident goes to a human. The cause says which kind: the API's own
+    passing failure, or a request it will not accept (a failure of ours)."""
     incident = desk.incident(Symptom.STUCK, 1)
-    model = ScriptedModel([("get_charger", ON)], error("overloaded"))
+    model = ScriptedModel([("get_charger", ON)], error("overloaded", transient))
     await _run(desk, model, incident)
     last = _last(incident)
-    assert last["cause"] == "error" and "the model call failed: overloaded" in last["diagnosis"]
+    assert last["cause"] == cause and "the model call failed: overloaded" in last["diagnosis"]
     assert "On record: nothing yet." in last["diagnosis"]
 
 

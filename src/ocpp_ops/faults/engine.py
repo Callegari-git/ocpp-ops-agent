@@ -68,6 +68,7 @@ class FaultEngine:
                     entry.connector,
                     entry.params,
                     random.Random(fault_seed(seed, entry)),
+                    now,
                 ),
             )
             for entry in entries
@@ -216,4 +217,6 @@ class FaultEngine:
         finally:
             self.injecting -= 1
         placed.injected_at = injected_at
+        if not fault.latent:
+            fault.symptom_at = injected_at  # there is something to see from now on
         await fault.keep_going(charger, self)

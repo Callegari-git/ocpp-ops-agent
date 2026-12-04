@@ -100,6 +100,13 @@ def test_a_run_from_the_command_line_leaves_its_whole_folder(
     [fault] = json.loads((folder / "result.json").read_text())["faults"]
     assert (fault["fault"], fault["outcome"]["result"]) == ("A1", "minimal fix")
     assert fault["outcome"]["incidents"]["turns"] == 5
+    # Times count from the moment there was something to see: here, the injection.
+    outcome = fault["outcome"]
+    assert fault["symptom_at"] == fault["injected_at"] and fault["observe_s"] == 90
+    assert 0 < outcome["detected_after_s"] <= 2 * HEARTBEAT_INTERVAL + 5  # late, then a look
+    work_s = (2 * HEARTBEAT_INTERVAL + 1) + 5 * 3  # the wait, and 3 s per turn
+    assert outcome["closed_after_s"] == outcome["detected_after_s"] + work_s
+    assert outcome["watched_s"] > 500 and outcome["watched_long_enough"] is True
 
     run = json.loads((folder / "run.json").read_text())
     assert (run["scenario"], run["seed"], run["chargers"]) == ("one-wrong-interval", 11, 3)
@@ -117,9 +124,14 @@ def test_a_run_from_the_command_line_leaves_its_whole_folder(
     assert run["commit"] is None or len(run["commit"]) == 40
     assert set(run["versions"]) == {"ocpp", "websockets", "anthropic", "mcp"}
     assert run["incidents"] == {"opened": 1, "open_at_the_end": 0, "model_errors": 0}
-    assert run["results"] == [
-        {"fault": "A1", "charger": "T-001", "connector": None, "result": "minimal fix"}
-    ]
+    [line] = run["results"]
+    assert line == {
+        "fault": "A1",
+        "charger": "T-001",
+        "connector": None,
+        "result": "minimal fix",
+        "watched_long_enough": True,
+    }
     # The transcript was checked before it was compressed: nothing of the ground truth.
     assert run["isolation"] == {"requests": 5, "clean": True, "sent": [], "said": []}
     with gzip.open(folder / "transcript.jsonl.gz", "rt") as transcript:
@@ -161,13 +173,45 @@ def test_left_alone_a_problem_stays_and_there_is_no_transcript(
 def test_a_failed_model_request_makes_the_run_a_model_error(
     scenario_file: Path, tmp_path: Path
 ) -> None:
-    """Not a result of the agent's: the run says so, to be run again and not scored."""
-    model = ScriptedModel(FIXED[0], error("RateLimitError: 429"))
+    """A rate limit that outlasts the retries is not a result of the agent's: the run
+    says so, to be run again and not scored."""
+    model = ScriptedModel(FIXED[0], error("RateLimitError: 429", transient=True))
     run = _run(scenario_file, tmp_path / "run", model)
 
     assert run["results"][0]["result"] == "model error"
     assert run["incidents"]["model_errors"] == 1
     assert "MODEL ERROR x1: not scored, run it again" in summary(run, tmp_path / "run")
+
+
+def test_a_request_the_api_refuses_is_a_result_like_any_other(
+    scenario_file: Path, tmp_path: Path
+) -> None:
+    """Invalid, too long: our system's failure. The run is scored, and not run again."""
+    model = ScriptedModel(FIXED[0], error("BadRequestError: prompt is too long"))
+    run = _run(scenario_file, tmp_path / "run", model)
+
+    assert run["results"][0]["result"] == "handover without conclusion"
+    assert run["incidents"]["model_errors"] == 0
+    assert "MODEL ERROR" not in summary(run, tmp_path / "run")
+
+
+def test_a_run_too_short_to_see_the_problem_says_so(scenario_file: Path, tmp_path: Path) -> None:
+    """The wrong interval appears 20 s after the boot and takes up to 90 s to be raised:
+    a run of 60 s proves nothing about whoever was watching."""
+    folder = tmp_path / "run"
+    run = run_scenario(
+        load_scenario(scenario_file),
+        TEST_AUTHORIZATION,
+        folder,
+        thresholds=Thresholds.demo(),
+        virtual_seconds=60,
+    )
+    [line] = run["results"]
+    assert (line["result"], line["watched_long_enough"]) == ("not resolved", False)
+    assert "A1 on T-001: not resolved (RUN TOO SHORT to say)" in summary(run, folder)
+    [fault] = json.loads((folder / "result.json").read_text())["faults"]
+    assert 0 < fault["outcome"]["watched_s"] < fault["observe_s"]
+    assert fault["outcome"]["detected_after_s"] is None  # no incident was opened
 
 
 def test_a_run_needs_a_folder_of_its_own(scenario_file: Path, tmp_path: Path) -> None:

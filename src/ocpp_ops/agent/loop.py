@@ -175,7 +175,8 @@ class Agent:
             reply = await self._model.turn(self._system, tools, work.messages)
         except ModelError as error:
             self._transcribe(work, sent, None, perf_counter() - asked, error=str(error))
-            self._hand_over(work, EscalationCause.ERROR, f"the model call failed: {error}")
+            cause = EscalationCause.MODEL_UNAVAILABLE if error.transient else EscalationCause.ERROR
+            self._hand_over(work, cause, f"the model call failed: {error}")
             return
         self._count(work, reply)
         self._transcribe(work, sent, reply, perf_counter() - asked)

@@ -169,13 +169,28 @@ async def test_a_failed_model_request_is_a_model_error_not_a_handover(
 ) -> None:
     """The API gave up after its retries (a rate limit, an overload, the connection): no
     decision of the agent's. Its own result, which a campaign does not score."""
-    model = ScriptedModel(LOOK, error("RateLimitError: 429"))
+    model = ScriptedModel(LOOK, error("RateLimitError: 429", transient=True))
     async with faulty(time, sim_csms, B1) as (charger, engine):
         desk, incident = await work_incident(time, sim_csms, charger, engine, tmp_path, model, 1)
         outcome = _outcome(desk, charger, engine)
         assert outcome.result == Result.MODEL_ERROR
-        assert outcome.incidents is not None and outcome.incidents.handover == "error"
+        assert outcome.incidents is not None
+        assert outcome.incidents.handover == "model unavailable"
         assert model_errors(incident.events) == 1
+
+
+async def test_a_request_the_api_refuses_stays_a_scored_handover(
+    time: ManualTime, sim_csms: CsmsHarness, tmp_path: Path
+) -> None:
+    """A request the API will not accept (invalid, too long) is a failure of our system,
+    not of the API: a handover without conclusion, counted like any other."""
+    model = ScriptedModel(LOOK, error("BadRequestError: prompt is too long"))
+    async with faulty(time, sim_csms, B1) as (charger, engine):
+        desk, incident = await work_incident(time, sim_csms, charger, engine, tmp_path, model, 1)
+        outcome = _outcome(desk, charger, engine)
+        assert outcome.result == Result.HANDOVER_WITHOUT_CONCLUSION
+        assert outcome.incidents is not None and outcome.incidents.handover == "error"
+        assert model_errors(incident.events) == 0
 
 
 async def test_closed_as_resolved_while_it_is_not_is_a_wrong_conclusion(

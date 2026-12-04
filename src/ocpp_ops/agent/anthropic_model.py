@@ -92,11 +92,24 @@ class AnthropicModel:
             )
         except anthropic.APIError as error:
             # The SDK has already retried what can be retried (rate limits, 5xx, network).
-            raise ModelError(f"{type(error).__name__}: {error}") from error
+            message = f"{type(error).__name__}: {error}"
+            raise ModelError(message, transient=is_transient(error)) from error
         return _turn(response)
 
     def cost_usd(self, usage: Usage) -> float:
         return cost_usd(self.name, usage)
+
+
+def is_transient(error: anthropic.APIError) -> bool:
+    """Is this failure the API's own, of the kind that passes: no connection or no answer
+    in time, a rate limit (429), a request timeout (408), any server error (5xx, 529
+    "overloaded" included)? Any other status is about the request itself (400 invalid or
+    too long, 401, 403, 404, 413, 422...): ours to fix, not to try again."""
+    if isinstance(error, anthropic.APIConnectionError):  # APITimeoutError is one
+        return True
+    if isinstance(error, anthropic.APIStatusError):
+        return error.status_code in (408, 429) or error.status_code >= 500
+    return False
 
 
 def _turn(response: Any) -> ModelTurn:
