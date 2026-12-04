@@ -97,7 +97,12 @@ async def faulty(
 ) -> AsyncIterator[tuple[VirtualCharger, FaultEngine]]:
     """A booted charger with the fault engine started (faults due at their `at`)."""
     engine = FaultEngine(
-        entries, seed=0, now=time, sleep=time.sleep, maintenance=csms.central_system.maintenance
+        entries,
+        seed=0,
+        now=time,
+        sleep=time.sleep,
+        maintenance=csms.central_system.maintenance,
+        registrations=csms.central_system.registrations,
     )
     charger = make_charger(csms.url, time, hooks=engine, initial_config=initial_config)
     async with running(charger, csms):

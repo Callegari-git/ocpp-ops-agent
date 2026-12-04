@@ -19,6 +19,7 @@ from ocpp.exceptions import OCPPError
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.clock import Clock, Sleep
 from ocpp_ops.csms.maintenance import MaintenanceSchedule
+from ocpp_ops.csms.registration import Registrations
 from ocpp_ops.faults.catalog import FAULTS, Fault, InjectionFailedError
 from ocpp_ops.faults.scenario import FaultEntry
 from ocpp_ops.message_log import Direction, Frame
@@ -57,9 +58,11 @@ class FaultEngine:
         now: Clock,
         sleep: Sleep,
         maintenance: MaintenanceSchedule | None = None,
+        registrations: Registrations | None = None,
     ) -> None:
         """`maintenance`: the CSMS's schedule, where faults book planned maintenance (N2,
-        B5). Required only by those."""
+        B5). `registrations`: the CSMS's list of chargers not accepted yet, where a fault
+        has its charger held (A5). Each is required only by the faults that use it."""
         self.placed = [
             Placed(
                 entry,
@@ -76,6 +79,7 @@ class FaultEngine:
         self._now = now
         self._sleep = sleep
         self._maintenance = maintenance
+        self._registrations = registrations
         # When each charger's first BootNotification was accepted: `at` counts from there.
         self.first_boot: dict[str, datetime] = {}
         # Events of faults waiting for a charger to be ready, set at each status change and
@@ -188,6 +192,11 @@ class FaultEngine:
         for window in windows:
             assert self._maintenance is not None
             self._maintenance.book(window)
+        held_from = fault.registration_held_from(due)
+        if held_from is not None:
+            if self._registrations is None:
+                raise ValueError(f"{fault.spec.id} holds a registration: the engine needs them")
+            self._registrations.hold(fault.charger_id, held_from)
 
     async def _inject(self, placed: Placed, charger: VirtualCharger) -> None:
         """`at` seconds after the charger's first accepted boot, never before it: before its

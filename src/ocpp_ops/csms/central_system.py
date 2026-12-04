@@ -35,6 +35,7 @@ from ocpp_ops.csms.escalation import Escalation, EscalationFamily, escalation_re
 from ocpp_ops.csms.handlers import CsmsChargePoint
 from ocpp_ops.csms.maintenance import MaintenanceSchedule
 from ocpp_ops.csms.reconciliation import reconciliation_record
+from ocpp_ops.csms.registration import Registrations
 from ocpp_ops.csms.registry import ConfigurationKey, FinishedTransaction, Registry
 from ocpp_ops.message_log import Connection, LoggingConnection, MessageLog, describe_close
 from ocpp_ops.timed_calls import seeded_message_id
@@ -92,6 +93,8 @@ class CentralSystem:
         self._charge_points: dict[str, CsmsChargePoint] = {}
         # Planned maintenance, readable by operators (and the week-3 agent).
         self.maintenance = MaintenanceSchedule()
+        # Chargers the back office has not accepted yet: their boot is answered Pending.
+        self.registrations = Registrations(now)
         # Commands sent (or waiting for their turn) and not answered yet. For virtual-time
         # tests: such a command has an answer timer asleep on the injected clock, and time
         # must not move as if everybody were at rest.
@@ -114,6 +117,7 @@ class CentralSystem:
             logging_connection,
             self.registry,
             self._authorization,
+            self.registrations,
             self._heartbeat_interval,
             self._now,
             self._sleep,

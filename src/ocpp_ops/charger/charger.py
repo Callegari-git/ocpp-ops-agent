@@ -80,7 +80,9 @@ class LinkState(StrEnum):
     (a session being torn down still looks booted; a charger connecting has nothing
     asleep): an observer waiting for the charger to be at rest must wait them out."""
 
-    WAITING = "waiting"  # not started yet, or waiting to reconnect or to reboot
+    # Not started yet; waiting to reconnect or to reboot; or connected and not accepted,
+    # waiting to send its BootNotification again (§4.2).
+    WAITING = "waiting"
     CONNECTING = "connecting"  # opening the WebSocket and booting (boot retries included)
     ONLINE = "online"  # booted
     CLOSING = "closing"  # the session is being torn down, until the charger waits
@@ -300,6 +302,13 @@ class VirtualCharger:
         """Transaction-related messages not yet delivered to the CSMS."""
         return len(self._queue)
 
+    @property
+    def connection_timers(self) -> int:
+        """ConnectionTimeOut timers running. Not one per connector in Preparing: a timer
+        that ran out with a tag and a cable changes nothing (the start is imminent), and
+        the connector stays Preparing without one."""
+        return len(self._connection_timers)
+
     # --- Hardware and network conditions (seams for the fault engine and tests) ---
 
     def set_meter_counting(self, connector_id: int, counting: bool) -> None:
@@ -502,8 +511,13 @@ class VirtualCharger:
         )
         response = await charge_point.send(request)
         while response.status != RegistrationStatus.accepted:
-            # OCPP 1.6 §4.2: Pending/Rejected, send nothing else and retry after `interval`.
+            # OCPP 1.6 §4.2: Pending/Rejected, send nothing else (no Heartbeat, no
+            # StatusNotification) and wait at least `interval` before the next
+            # BootNotification. The connection stays open, and the receive loop goes on
+            # answering the CSMS's requests (GetConfiguration, ChangeConfiguration...).
+            self._link = LinkState.WAITING  # at rest from here (same step as the sleep)
             await self._sleep(response.interval or BOOT_RETRY_FALLBACK_SECONDS)
+            self._link = LinkState.CONNECTING
             response = await charge_point.send(request)
         # OCPP 1.6 §4.2: on Accepted, `interval` is the heartbeat interval to use (0: none
         # given, keep ours). The hook is where a firmware can do otherwise.

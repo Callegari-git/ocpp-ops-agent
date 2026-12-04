@@ -153,6 +153,12 @@ class Fault(ABC):
         due is known (at its charger's first boot). Agent-visible: neutral notes only."""
         return []
 
+    def registration_held_from(self, due: datetime) -> datetime | None:
+        """From when the back office holds this fault's charger as not accepted (its
+        BootNotifications are then answered Pending), once the time the fault is due is
+        known. By default never."""
+        return None
+
     def ready(self, charger: VirtualCharger) -> bool:
         """Can it be injected now? The engine waits until it can."""
         return True
@@ -269,9 +275,13 @@ def _no_recent_sample(seen: Observation, transaction: Transaction, interval: int
     return reading is None or (seen.now - reading.timestamp).total_seconds() > 2 * interval
 
 
-def _escalated(seen: Observation, family: EscalationFamily, connector_id: int | None) -> Verdict:
-    """An escalation of the right family. For a connector fault, one about that connector
-    or about the whole charger (no connector, or 0)."""
+def _escalated(
+    seen: Observation, family: EscalationFamily, connector_id: int | None, *also: EscalationFamily
+) -> Verdict:
+    """An escalation of the right family (`also`: other families that are right too). For
+    a connector fault, one about that connector or about the whole charger (no connector,
+    or 0)."""
+    accepted = (family, *also)
     here = [
         e
         for e in seen.escalations
@@ -279,9 +289,10 @@ def _escalated(seen: Observation, family: EscalationFamily, connector_id: int | 
     ]
     if not here:
         return Verdict(False, "not escalated")
-    if any(e.family == family for e in here):
-        return Verdict(True, f"escalated as {family}")
-    return Verdict(False, f"escalated as {here[-1].family}, expected {family}")
+    right = [e.family for e in here if e.family in accepted]
+    if right:
+        return Verdict(True, f"escalated as {right[0]}")
+    return Verdict(False, f"escalated as {here[-1].family}, expected {' or '.join(accepted)}")
 
 
 def _connector_status(seen: Observation, connector_id: int) -> S | None:

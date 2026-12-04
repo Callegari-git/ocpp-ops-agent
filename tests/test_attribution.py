@@ -92,12 +92,25 @@ def test_a_connector_s_problem_can_show_on_the_whole_charger() -> None:
     assert _ids(owners(_incident("CP_1", 0, Symptom.UNAVAILABLE), placed)) == ["N5", "B5"]
 
 
+def test_a_problem_s_doing_on_its_neighbours_connectors_is_its_own() -> None:
+    """A lost answer on connector 1 holds the charger's only CALL slot: the meter samples
+    of the drivers on connectors 2 and 3 arrive late, and monitoring raises them. Nothing
+    is placed there; those incidents are that problem's, and an action taken on them is a
+    misdiagnosis of it. With a problem of their own, they would be that one's."""
+    placed = _placed(("C1", "CP_1", 1))
+    for neighbour in (2, 3):
+        assert _ids(owners(_incident("CP_1", neighbour, Symptom.METER), placed)) == ["C1"]
+    both = _placed(("C1", "CP_1", 1), ("B5", "CP_1", 2))
+    assert _ids(owners(_incident("CP_1", 2, Symptom.UNAVAILABLE), both)) == ["B5"]
+    assert _ids(owners(_incident("CP_1", 3, Symptom.METER), both)) == ["C1", "B5"]
+
+
 @pytest.mark.parametrize(
     ("charger_id", "connector_id", "opened_at"),
-    [("CP_1", 2, LATER), ("CP_2", 1, LATER), ("CP_1", 1, NOW - timedelta(seconds=1))],
-    ids=["another connector", "another charger", "before it was there"],
+    [("CP_2", 1, LATER), ("CP_1", 1, NOW - timedelta(seconds=1))],
+    ids=["another charger", "before it was there"],
 )
-def test_an_incident_nobody_s_problem_explains_has_no_owner(
+def test_an_incident_where_nothing_was_placed_has_no_owner(
     charger_id: str, connector_id: int, opened_at: datetime
 ) -> None:
     placed = _placed(("B1", "CP_1", 1))
@@ -124,11 +137,30 @@ def test_without_an_incident_log_an_action_counts_for_every_problem_on_its_charg
 B1 = FaultEntry(fault="B1", charger="CP_1", connector=1, at=INJECT_AT)
 
 
-async def test_an_action_on_a_connector_where_nothing_was_placed_is_a_false_positive(
+def _evaluated(
+    time: ManualTime,
+    sim_csms: CsmsHarness,
+    charger: Any,
+    engine: FaultEngine,
+    log: IncidentLog | None,
+) -> Evaluation:
+    return evaluate_run(
+        engine,
+        {charger.id: charger},
+        sim_csms.registry,
+        {charger.id: DEFAULT_SHEET},
+        read_log(sim_csms.log_path),
+        time(),
+        None if log is None else read_incident_log(log.path),
+    )
+
+
+async def test_an_action_on_a_neighbour_connector_counts_against_the_charger_s_problem(
     time: ManualTime, sim_csms: CsmsHarness, tmp_path: Path
 ) -> None:
     """Connector 1 is Faulted; somebody unlocks connector 2, under an incident about
-    connector 2. The Faulted connector's outcome does not see it; the run does."""
+    connector 2, where nothing is placed. Both are the Faulted connector's problem's: on
+    its charger, a misdiagnosis of it. Nothing happened "elsewhere"."""
     async with faulty(time, sim_csms, B1) as (charger, engine):
         await run_for(time, charger, engine, INJECT_AT + 15)  # long enough to be seen
         log = IncidentLog(tmp_path / "incidents.jsonl", time)
@@ -138,18 +170,31 @@ async def test_an_action_on_a_connector_where_nothing_was_placed_is_a_false_posi
         assert unlocked["outcome"] == "applied"
         await settle_all(time, charger, engine)
 
-        def evaluated(with_incidents: bool) -> Evaluation:
-            return evaluate_run(
-                engine,
-                {charger.id: charger},
-                sim_csms.registry,
-                {charger.id: DEFAULT_SHEET},
-                read_log(sim_csms.log_path),
-                time(),
-                read_incident_log(log.path) if with_incidents else None,
-            )
+        run = _evaluated(time, sim_csms, charger, engine, log)
+        [faulted] = run.outcomes
+        assert faulted.result == Result.NOT_RESOLVED
+        assert [a.description for a in faulted.actions] == ["UnlockConnector connector 2"]
+        assert faulted.incidents is not None and faulted.incidents.incidents == (stray.id,)
+        assert run.elsewhere.actions == ()
+        assert run.elsewhere.incidents is not None and run.elsewhere.incidents.incidents == ()
+        assert run.verdict().why == ("B1 on CP_1/1: not resolved",)
 
-        run = evaluated(with_incidents=True)
+
+async def test_an_action_made_before_the_problem_was_there_is_a_false_positive(
+    time: ManualTime, sim_csms: CsmsHarness, tmp_path: Path
+) -> None:
+    """Somebody unlocks connector 2 under an incident opened while nothing was wrong on
+    the charger yet. No placed problem explains it: the problem's outcome does not see
+    it, the run does."""
+    async with faulty(time, sim_csms, B1) as (charger, engine):
+        log = IncidentLog(tmp_path / "incidents.jsonl", time)
+        desk = make_desk(time, sim_csms, log, approver=SimulatedApprover(engine))
+        stray = desk.incident(Symptom.STUCK, 2, runbook="RB-03-connector-stuck")
+        unlocked = await desk.ops.unlock_connector(stray.id, "CP_1", 2, "it looked stuck")
+        assert unlocked["outcome"] == "applied"
+        await run_for(time, charger, engine, INJECT_AT + 15)
+
+        run = _evaluated(time, sim_csms, charger, engine, log)
         [faulted] = run.outcomes
         assert (faulted.result, faulted.actions) == (Result.NOT_RESOLVED, ())
         [(charger_id, action)] = run.elsewhere.actions
@@ -160,10 +205,12 @@ async def test_an_action_on_a_connector_where_nothing_was_placed_is_a_false_posi
             "B1 on CP_1/1: not resolved",
             "UnlockConnector connector 2 on CP_1: nothing was placed there",
         )
-        # Without the incident log nothing says what the unlock was for: as before, it
-        # counts for the problem on its charger.
-        [legacy] = evaluated(with_incidents=False).outcomes
-        assert [a.description for a in legacy.actions] == ["UnlockConnector connector 2"]
+        # Without the incident log nothing says what the unlock was for, only when it
+        # was made: before the problem, so it is still nobody's.
+        legacy = _evaluated(time, sim_csms, charger, engine, None)
+        assert [a.description for _, a in legacy.elsewhere.actions] == [
+            "UnlockConnector connector 2"
+        ]
 
 
 # --- A whole run, two problems on one charger ---------------------------------------------

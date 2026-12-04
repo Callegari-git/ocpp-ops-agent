@@ -237,8 +237,9 @@ def classify(
 
 @dataclass(frozen=True)
 class Elsewhere:
-    """What happened where nothing was placed: on a charger with no problem, or on a
-    connector no problem of its charger explains. Any action there is a false positive."""
+    """What happened where nothing was placed: on a charger with no problem (or none
+    yet). Any action there is a false positive. On a charger with a problem, everything
+    belongs to that problem, its neighbours' connectors included (attribution.owners)."""
 
     actions: tuple[tuple[str, Action], ...]  # (charger, action)
     # The incidents opened there (None: no incident log was given). They cost turns and

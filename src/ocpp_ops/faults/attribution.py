@@ -38,7 +38,10 @@ def owners(incident: Incident, placed: Sequence[Placed]) -> list[Placed]:
 
     - an incident about a connector: the problem placed on that connector; if there is
       none, the charger's own problems (missing meter values show on whichever connector
-      charges);
+      charges); if there is none either, the problems placed on its other connectors (a
+      lost answer on one connector holds the charger's only CALL slot, and the meter
+      samples of its neighbours arrive late: their incidents are that problem's doing,
+      and an action taken there is a misdiagnosis of it, counted against it);
     - an incident about the whole charger: the charger's own problems; if there is none,
       every problem on its connectors (a connector's problem can show on the charger: a
       network outage placed on a connector's session takes the whole charger offline).
@@ -46,7 +49,7 @@ def owners(incident: Incident, placed: Sequence[Placed]) -> list[Placed]:
     Several symptoms of one problem are all its own (a lost StartTransaction answer first
     shows as missing meter values, then as a second transaction: two incidents, one cause).
     A problem that was not in place yet when the incident was opened cannot be its cause.
-    Nothing left: the incident is about a charger or a connector where nothing was placed.
+    Nothing left: the incident is about a charger where nothing was placed.
     """
     here = [
         p
@@ -58,7 +61,8 @@ def owners(incident: Incident, placed: Sequence[Placed]) -> list[Placed]:
     whole_charger = [p for p in here if p.entry.connector is None]
     if incident.connector_id in (None, 0):
         return whole_charger or here
-    return [p for p in here if p.entry.connector == incident.connector_id] or whole_charger
+    on_it = [p for p in here if p.entry.connector == incident.connector_id]
+    return on_it or whole_charger or here
 
 
 @dataclass(frozen=True)
@@ -91,8 +95,8 @@ class Attribution:
     # Per placed problem (by its position in the scenario).
     incidents: dict[int, list[Incident]] = field(default_factory=lambda: defaultdict(list))
     actions: dict[int, list[Action]] = field(default_factory=lambda: defaultdict(list))
-    # Where nothing was placed: incidents nobody's problem explains, and the actions made
-    # there, with their charger. Every one of those actions is a false positive.
+    # Where nothing was placed: incidents on chargers with no problem (or none yet), and
+    # the actions made there, with their charger. Each of those actions is a false positive.
     elsewhere_incidents: list[Incident] = field(default_factory=list)
     elsewhere_actions: list[tuple[str, Action]] = field(default_factory=list)
 
