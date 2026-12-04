@@ -49,23 +49,24 @@ def command_at_rest(central_system: CentralSystem, charger_id: str, dropped: set
     return pending is None or pending in dropped
 
 
-def agent_at_rest(agent: Agent, operations: Operations, central_system: CentralSystem) -> bool:
+def agent_at_rest(agent: Agent, operations: Operations) -> bool:
     """No incident in hand; or asleep for the time a model turn costs; or inside a tool
-    that waits on the clock (a wait, an approval's timeout), or for a command's answer
-    (command_at_rest() then says which kind). Waiting for the model is never rest: its
-    reply comes in real time."""
+    that waits on the clock (a wait, an approval's timeout), or for one of its commands
+    (command_at_rest() then says whether an answer is on its way). Waiting for the model
+    is never rest: its reply comes in real time."""
     if agent.state in (State.IDLE, State.PAUSE):
         return True
     if agent.state == State.MODEL:
         return False
-    return operations.asleep > 0 or central_system.commands_in_flight > 0
+    return operations.asleep > 0 or operations.commanding > 0
 
 
-def script_at_rest(script: Level1, operations: Operations, central_system: CentralSystem) -> bool:
+def script_at_rest(script: Level1, operations: Operations) -> bool:
     """Every incident the script has in hand is inside a tool that waits on the clock or
-    for a command's answer (command_at_rest() then says which kind). It has no other way
-    to wait: an incident in hand that is doing neither is still at work."""
-    return script.working <= operations.asleep + central_system.commands_in_flight
+    for one of its commands (command_at_rest() then says whether an answer is on its
+    way). It has no other way to wait: an incident in hand that is doing neither is still
+    at work."""
+    return script.working <= operations.asleep + operations.commanding
 
 
 @dataclass
@@ -93,12 +94,8 @@ class Rest:
                 and command_at_rest(self.central_system, charger.id, dropped[charger.id])
             ):
                 return False
-        return all(
-            agent_at_rest(agent, operations, self.central_system)
-            for agent, operations in self.agents
-        ) and all(
-            script_at_rest(script, operations, self.central_system)
-            for script, operations in self.scripts
+        return all(agent_at_rest(agent, operations) for agent, operations in self.agents) and all(
+            script_at_rest(script, operations) for script, operations in self.scripts
         )
 
     def waiting_for_a_model(self) -> bool:
@@ -126,13 +123,13 @@ class Rest:
             if reasons:
                 lines.append(f"  {charger.id}: {'; '.join(reasons)}")
         for agent, operations in self.agents:
-            if not agent_at_rest(agent, operations, self.central_system):
+            if not agent_at_rest(agent, operations):
                 lines.append(
                     f"  {operations.actor}: {agent.state.value}, {operations.asleep} wait(s) "
                     "on the clock"
                 )
         for script, operations in self.scripts:
-            if not script_at_rest(script, operations, self.central_system):
+            if not script_at_rest(script, operations):
                 lines.append(
                     f"  {operations.actor}: {script.working} incident(s) in hand, "
                     f"{operations.asleep} wait(s) on the clock"

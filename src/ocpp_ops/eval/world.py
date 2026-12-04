@@ -10,14 +10,14 @@ turn that costs a fixed time on the clock (Agent, `turn_seconds`).
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Collection, Sequence
+from collections.abc import AsyncIterator, Collection, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from ocpp_ops.agent.console import Console, build_console
+from ocpp_ops.agent.console import build_agent
 from ocpp_ops.agent.detector import Detector
-from ocpp_ops.agent.incidents import Incident, IncidentLog
+from ocpp_ops.agent.incidents import Incident, IncidentLog, handed_over_by_script
 from ocpp_ops.agent.loop import Limits
 from ocpp_ops.agent.model import ModelClient
 from ocpp_ops.agent.operations import Operations
@@ -58,7 +58,6 @@ class World:
     engine: FaultEngine
     incidents: IncidentLog
     detector: Detector
-    console: Console | None  # None: nobody works the incidents the detector opens
     approver: SimulatedApprover
     message_log: Path
     incident_log: Path
@@ -84,7 +83,8 @@ async def virtual_world(
     first, so each charger closes while the CSMS is still up).
 
     `fleet`: with the seed of the run. `only`: a subset of its chargers. Who works the
-    incidents: the agent with `model`, or the level-1 `script`; neither leaves them open.
+    incidents: the level-1 `script`, the agent with `model`, or both (the script first, the
+    agent for what it hands over); neither leaves them open.
     Logs go to `folder`. Inside the block, time only passes in `await run.run_until(...)`.
     """
     time = run.time
@@ -121,27 +121,32 @@ async def virtual_world(
             )
             chargers = {member.charger.id: member.charger for member in members}
             rest = Rest(time, list(chargers.values()), central_system, engine)
-            console = None
+            # Who works the incidents (the arms of the evaluation): the script, the agent,
+            # or the script with the agent behind it. One detector for all: it hands each
+            # incident to the first level there is, unless that level already gave it up.
+            to_script: asyncio.Queue[Incident] = asyncio.Queue()
+            to_agent: asyncio.Queue[Incident] = asyncio.Queue()
+
+            def route(incident: Incident) -> None:
+                if script and not (model is not None and handed_over_by_script(incident)):
+                    to_script.put_nowait(incident)
+                elif model is not None:
+                    to_agent.put_nowait(incident)
+
+            detector = Detector(
+                specs,
+                central_system.registry,
+                fleet.heartbeat_interval,
+                sheets,
+                incidents,
+                thresholds,
+                time,
+                time.sleep,
+                route,
+            )
+            workers = [detector.run]
             transcript = None
-            if model is not None and script:
-                raise ValueError("the script and the agent together: not yet (the arms)")
-
-            def _detector(hand_over: Callable[[Incident], None]) -> Detector:
-                return Detector(
-                    specs,
-                    central_system.registry,
-                    fleet.heartbeat_interval,
-                    sheets,
-                    incidents,
-                    thresholds,
-                    time,
-                    time.sleep,
-                    hand_over,
-                )
-
             if script:
-                handed: asyncio.Queue[Incident] = asyncio.Queue()
-                detector = _detector(handed.put_nowait)
                 operations = Operations(
                     central_system,
                     specs,
@@ -157,26 +162,20 @@ async def virtual_world(
                     actor=ACTOR,
                     settle=True,
                 )
-                level1 = Level1(operations, incidents, time, RUNBOOKS, thresholds)
+                behind = to_agent.put_nowait if model is not None else None
+                level1 = Level1(operations, incidents, time, RUNBOOKS, thresholds, behind)
                 rest.scripts.append((level1, operations))
-
-                async def watch() -> None:
-                    async with asyncio.TaskGroup() as both:
-                        both.create_task(detector.run())
-                        both.create_task(level1.run(handed))
-
-            elif model is None:
-                detector = _detector(lambda incident: None)
-                watch = detector.run
-            else:
+                workers.append(lambda: level1.run(to_script))
+            if model is not None:
                 transcript = Transcript(folder / TRANSCRIPT)
-                console = build_console(
+                agent, tools = build_agent(
                     central_system,
                     specs,
                     fleet.heartbeat_interval,
                     sheets,
                     message_log,
                     incidents,
+                    detector,
                     model,
                     approver,
                     thresholds,
@@ -188,9 +187,14 @@ async def virtual_world(
                     settle=True,
                     turn_seconds=turn_seconds,
                 )
-                detector = console.detector
-                rest.agents.append((console.agent, console.operations))
-                watch = console.run
+                rest.agents.append((agent, tools))
+                workers.append(lambda: agent.run(to_agent))
+
+            async def watch() -> None:
+                async with asyncio.TaskGroup() as all_of_them:
+                    for worker in workers:
+                        all_of_them.create_task(worker())
+
             run.watch(rest.at_rest, rest.explain, rest.waiting_for_a_model)
             world = World(
                 central_system,
@@ -198,7 +202,6 @@ async def virtual_world(
                 engine,
                 incidents,
                 detector,
-                console,
                 approver,
                 message_log,
                 incident_log,

@@ -21,7 +21,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timedelta
 from functools import wraps
 from pathlib import Path
-from typing import Any, Concatenate, ParamSpec
+from typing import Any, Concatenate, ParamSpec, TypeVar
 
 from ocpp.v16.enums import AvailabilityType, ResetType
 
@@ -96,6 +96,7 @@ def _error(reason: str, **more: Any) -> _Stop:
 
 
 P = ParamSpec("P")
+T = TypeVar("T")
 
 
 def _operation(
@@ -162,11 +163,23 @@ class Operations:
         # explicit state, for a run on virtual time: a tool in progress with this at 0 is
         # waiting for an answer, not for time to pass.
         self.asleep = 0
+        # Commands of these operations that the CSMS has not finished with (sent, or
+        # waiting their turn behind another command to the same charger). Its own count:
+        # a script and an agent share a CSMS, and each must know what it is waiting for.
+        self.commanding = 0
         # Seconds each incident spent waiting for a human: not counted in its time limit.
         self.approval_wait_s: dict[str, float] = defaultdict(float)
         # What the work on an incident has cost so far (turns, tokens...), for its closure.
         # Whoever works the incidents sets it (the agent loop); nothing by default.
         self.usage_of: Callable[[str], Mapping[str, Any]] = lambda incident_id: {}
+
+    async def _command(self, command: Awaitable[T]) -> T:
+        """Every command to the CSMS goes through here (see `commanding`)."""
+        self.commanding += 1
+        try:
+            return await command
+        finally:
+            self.commanding -= 1
 
     async def _clock_sleep(self, seconds: float) -> None:
         """Every wait of the operations on the clock goes through here (see `asleep`)."""
@@ -237,7 +250,7 @@ class Operations:
         """Asks the charger (GetConfiguration): the values it holds now, next to the sheet."""
         wanted = list(keys) if keys else None
         try:
-            result = await self._csms.get_configuration(charger_id, wanted)
+            result = await self._command(self._csms.get_configuration(charger_id, wanted))
         except CommandError as error:
             view = {"outcome": _outcome(_failure(error)), "reason": str(error)}
         else:
@@ -561,7 +574,7 @@ class Operations:
             if isinstance(again, Blocked):
                 return self._block(incident, name, again)
         try:
-            answer_text = await send()
+            answer_text = await self._command(send())
         except CommandError as error:
             answer_text = _failure(error)
         self._record(
@@ -692,7 +705,7 @@ class Operations:
     async def _key(self, charger_id: str, key: str) -> dict[str, ConfigurationKey]:
         """The key as the charger holds it now (empty: it does not know it)."""
         try:
-            result = await self._csms.get_configuration(charger_id, [key])
+            result = await self._command(self._csms.get_configuration(charger_id, [key]))
         except CommandError as error:
             answer = _failure(error)
             raise _Stop(

@@ -4,11 +4,12 @@
   python -m ocpp_ops.eval.run --scenario ... --out ... --model claude-haiku-5-5
 
   python -m ocpp_ops.eval.run --scenario ... --out ... --script
+  python -m ocpp_ops.eval.run --scenario ... --out ... --script --model claude-haiku-5-5
 
-Without --model or --script nobody works the incidents the detector opens: the run shows
-what the scenario looks like when left alone. With --model the agent works them (and the
-run calls the API: it needs the key in OCPP_OPS_ANTHROPIC_KEY); with --script, the level-1
-script does.
+The three arms of the evaluation: --script alone, --model alone (the agent; the run calls
+the API and needs the key in OCPP_OPS_ANTHROPIC_KEY), or both: the script works every
+incident first and the agent takes what it hands over. With neither, nobody works the
+incidents the detector opens: the run shows what the scenario looks like when left alone.
 
 The whole fleet runs for 2 hours of virtual time, with the runbooks' own thresholds. The
 folder then holds:
@@ -93,9 +94,9 @@ def run_scenario(
     """Run the scenario for `virtual_seconds`, evaluate it, and write the folder (which
     must be new or empty: logs are appended to). Returns what went into run.json.
 
-    Who works the incidents: the agent with `model`, or the level-1 `script`; neither:
-    nobody. `scenario_file`: copied into the folder, so that the folder says by itself
-    what was run.
+    Who works the incidents: the level-1 `script`, the agent with `model`, or both (the
+    script first, the agent for what it hands over); neither: nobody. `scenario_file`:
+    copied into the folder, so that the folder says by itself what was run.
     """
     if folder.exists() and any(folder.iterdir()):
         raise FileExistsError(f"{folder} is not empty: a run needs a folder of its own")
@@ -150,6 +151,7 @@ def run_scenario(
         "scenario": name,
         "seed": fleet.seed,
         "chargers": len(world.chargers),
+        "arm": _arm(model, script),
         "worked_by": _worker(model, script),
         "model": None if model is None else model.name,
         "effort": getattr(model, "effort", None),
@@ -178,9 +180,16 @@ def run_scenario(
 
 
 def _worker(model: ModelClient | None, script: bool) -> str:
+    """Who worked the incidents, in the order they get them."""
+    levels = (["script"] if script else []) + ([f"agent:{model.name}"] if model else [])
+    return ", then ".join(levels) or "nobody"
+
+
+def _arm(model: ModelClient | None, script: bool) -> str:
+    """The arm of the evaluation this run belongs to."""
     if script:
-        return "script"
-    return "nobody" if model is None else f"agent:{model.name}"
+        return "script alone" if model is None else "script then agent"
+    return "nobody" if model is None else "agent alone"
 
 
 def _incidents(events: Sequence[IncidentEvent]) -> dict[str, int]:
@@ -273,12 +282,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--scenario", type=Path, required=True, help="the scenario file")
     parser.add_argument("--out", type=Path, required=True, help="the run's folder (new or empty)")
     parser.add_argument("--id-tags", type=Path, default=Path("id_tags.yaml"))
-    worker = parser.add_mutually_exclusive_group()
-    worker.add_argument(
+    parser.add_argument(
         "--model", choices=MODELS, default=None, help="the agent's model (default: no agent)"
     )
-    worker.add_argument(
-        "--script", action="store_true", help="the level-1 script works the incidents"
+    parser.add_argument(
+        "--script",
+        action="store_true",
+        help="the level-1 script works the incidents; with --model, the agent takes what "
+        "the script hands over",
     )
     parser.add_argument("--thresholds", choices=tuple(_THRESHOLDS), default="rb00")
     parser.add_argument("--virtual-seconds", type=float, default=VIRTUAL_SECONDS)

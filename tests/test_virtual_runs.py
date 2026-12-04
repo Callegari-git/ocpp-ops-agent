@@ -33,12 +33,13 @@ from ocpp_ops.agent.thresholds import Thresholds
 from ocpp_ops.charger.charger import LinkState, VirtualCharger
 from ocpp_ops.csms.central_system import CentralSystem
 from ocpp_ops.eval.idle_loop import StuckError, VirtualRun, run_virtual
-from ocpp_ops.eval.rest import Rest, agent_at_rest, command_at_rest
+from ocpp_ops.eval.rest import Rest, agent_at_rest, command_at_rest, script_at_rest
 from ocpp_ops.eval.world import INCIDENT_LOG, MESSAGE_LOG, TRANSCRIPT, virtual_world
 from ocpp_ops.faults.engine import FaultEngine
 from ocpp_ops.faults.scenario import FaultEntry
 from ocpp_ops.fleet.config import ChargerTemplate, Fleet, MinMax
 from ocpp_ops.fleet.config import Usage as Drivers
+from ocpp_ops.level1.script import Level1
 from ocpp_ops.virtual_time import ManualTime
 
 RUNS = int(os.environ.get("OCPP_OPS_PROOF_RUNS", "2"))
@@ -168,14 +169,33 @@ def test_a_command_is_at_rest_only_if_a_fault_dropped_it() -> None:
         (State.IDLE, 0, 0, True),
         (State.MODEL, 0, 0, False),  # the reply comes in real time
         (State.TOOL, 1, 0, True),  # a wait, an approval's timeout: only time ends it
-        (State.TOOL, 0, 1, True),  # a command: command_at_rest() says which kind
+        (State.TOOL, 0, 1, True),  # one of its commands: command_at_rest() says which kind
         (State.TOOL, 0, 0, False),  # a tool at work, e.g. in a thread
     ],
 )
 def test_when_an_agent_is_at_rest(state: State, asleep: int, in_flight: int, at_rest: bool) -> None:
     agent = cast(Agent, SimpleNamespace(state=state))
-    operations = cast(Operations, SimpleNamespace(asleep=asleep))
-    assert agent_at_rest(agent, operations, _csms({}, in_flight)) is at_rest
+    operations = cast(Operations, SimpleNamespace(asleep=asleep, commanding=in_flight))
+    assert agent_at_rest(agent, operations) is at_rest
+
+
+@pytest.mark.parametrize(
+    ("working", "asleep", "commanding", "at_rest"),
+    [
+        (0, 0, 0, True),  # nothing in hand
+        (2, 1, 1, True),  # one waits on the clock, the other for its command
+        (2, 1, 0, False),  # one of the two is still at work
+        (1, 0, 0, False),
+    ],
+)
+def test_when_the_script_is_at_rest(
+    working: int, asleep: int, commanding: int, at_rest: bool
+) -> None:
+    """Each incident in hand is in a tool that waits. The commands counted are its own:
+    the agent's, on the same CSMS, say nothing about the script."""
+    script = cast(Level1, SimpleNamespace(working=working))
+    operations = cast(Operations, SimpleNamespace(asleep=asleep, commanding=commanding))
+    assert script_at_rest(script, operations) is at_rest
 
 
 def test_whoever_is_not_at_rest_is_named() -> None:
@@ -187,7 +207,10 @@ def test_whoever_is_not_at_rest_is_named() -> None:
         id="CP_2", link_state=LinkState.WAITING, connected=False, pending_call=None
     )
     engine = SimpleNamespace(dropped=defaultdict(set), holding=defaultdict(int))
-    agent = (SimpleNamespace(state=State.MODEL), SimpleNamespace(asleep=0, actor="agent:x"))
+    agent = (
+        SimpleNamespace(state=State.MODEL),
+        SimpleNamespace(asleep=0, commanding=0, actor="agent:x"),
+    )
     rest = Rest(
         ManualTime(),
         cast(list[VirtualCharger], [booting, asleep]),
@@ -406,9 +429,14 @@ class ScriptsByCharger:
 
     name = "scripted"
 
-    def __init__(self, delay: Callable[[], float] | None) -> None:
+    def __init__(self, delay: Callable[[], float] | None, behind_the_script: bool = False) -> None:
+        """`behind_the_script`: it only gets what the level-1 script handed over, after
+        whatever the script did. No script of its own then: each incident is looked at
+        and escalated, which can always be done."""
         self._delay = delay
-        self._scripts = {charger: ScriptedModel(*steps) for charger, steps in SCRIPTS.items()}
+        own = {} if behind_the_script else SCRIPTS
+        self._scripts = {charger: ScriptedModel(*steps) for charger, steps in own.items()}
+        self._behind = behind_the_script
 
     async def turn(
         self, system: str, tools: Sequence[ToolSpec], messages: Sequence[Mapping[str, Any]]
@@ -420,9 +448,11 @@ class ScriptsByCharger:
         charger_id = found.group(1)
         if charger_id not in self._scripts:
             look: Step = [("get_charger", _on(charger_id))]
-            self._scripts[charger_id] = ScriptedModel(
-                look, _close("no action needed"), repeat_last=True
-            )
+            tell: Step = [
+                ("escalate", {**_on(charger_id), "family": "other", "diagnosis": "handed to us"})
+            ]
+            then = [tell, _close("escalated")] if self._behind else [_close("no action needed")]
+            self._scripts[charger_id] = ScriptedModel(look, *then, repeat_last=True)
         return await self._scripts[charger_id].turn(system, tools, messages)
 
     def cost_usd(self, usage: Usage) -> float:
@@ -435,6 +465,7 @@ def _run_with_a_model(
     faults: Sequence[FaultEntry] = WORKED,
     seconds: float = 900,
     stuck_after_s: float = 30.0,
+    script: bool = False,
 ) -> tuple[bytes, bytes]:
     async def main(run: VirtualRun) -> None:
         world = virtual_world(
@@ -444,7 +475,8 @@ def _run_with_a_model(
             TEST_AUTHORIZATION,
             folder,
             Thresholds.demo(),
-            model=ScriptsByCharger(delay),
+            model=ScriptsByCharger(delay, behind_the_script=script),
+            script=script,
             runbooks=RUNBOOKS,
         )
         async with world:
@@ -536,3 +568,59 @@ def test_a_model_turn_costs_three_seconds_of_virtual_time(tmp_path: Path) -> Non
     # The real time of each request is on record, apart: the only value that differs.
     assert all(request["latency_s"] >= 0 for request in _requests(instant))
     assert all(request["latency_s"] > 0.02 for request in _requests(slower))
+
+
+# --- The same proofs with the level-1 script, alone and with the agent behind it -----------
+
+
+def _run_with_the_script(folder: Path, seed: int, seconds: float = 900) -> tuple[bytes, bytes]:
+    async def main(run: VirtualRun) -> None:
+        world = virtual_world(
+            run,
+            _fleet(seed),
+            EVERYTHING,
+            TEST_AUTHORIZATION,
+            folder,
+            Thresholds.demo(),
+            script=True,
+            runbooks=RUNBOOKS,
+        )
+        async with world:
+            await run.run_for(seconds)
+
+    run_virtual(main)
+    return _logs(folder)
+
+
+def test_the_script_alone_gives_byte_identical_logs_for_a_seed(tmp_path: Path) -> None:
+    """Ten problems at once, each incident worked in a task of its own: the same seed
+    gives the same CSMS log and the same incident log. It is what lets a run of the script
+    stand for any other run of it (a hybrid run where nothing is handed over is this run)."""
+    runs = [_run_with_the_script(tmp_path / str(n), seed=7) for n in range(RUNS)]
+
+    events = read_incident_log(tmp_path / "0" / INCIDENT_LOG)
+    acted = [e for e in events if e.event == Event.ACTION_APPLIED and e.actor == "script"]
+    handed = [e for e in events if e.event == Event.ESCALATED and e.details["cause"] != "decision"]
+    assert len(acted) >= 5 and len(handed) >= 1  # it worked, and it gave some up
+    for n, other in enumerate(runs[1:], start=1):
+        assert other[1] == runs[0][1], f"run {n}: another incident log"
+        assert other[0] == runs[0][0], f"run {n}: another CSMS log"
+
+
+def test_the_script_with_the_agent_behind_it_does_not_depend_on_the_model_s_time(
+    tmp_path: Path,
+) -> None:
+    """The third arm: what the script hands over goes to a "model" whose replies take 0 to
+    30 ms of real time. The same logs as with instant replies."""
+    instant = _run_with_a_model(tmp_path / "instant", None, EVERYTHING, script=True)
+    delayed = [
+        _run_with_a_model(tmp_path / f"delayed-{n}", _up_to_30_ms(n), EVERYTHING, script=True)
+        for n in range(RUNS)
+    ]
+
+    events = read_incident_log(tmp_path / "instant" / INCIDENT_LOG)
+    actors = {e.actor for e in events}
+    assert {"detector", "script", "agent:scripted"} <= actors  # both levels worked
+    for n, other in enumerate(delayed):
+        assert other[1] == instant[1], f"delayed run {n}: another incident log"
+        assert other[0] == instant[0], f"delayed run {n}: another CSMS log"
