@@ -18,6 +18,7 @@ from ocpp_ops.charger.charger import LinkState, VirtualCharger
 from ocpp_ops.csms.central_system import CentralSystem
 from ocpp_ops.csms.registry import Registry
 from ocpp_ops.faults.engine import FaultEngine
+from ocpp_ops.level1.script import Level1
 from ocpp_ops.virtual_time import ManualTime
 
 
@@ -60,6 +61,13 @@ def agent_at_rest(agent: Agent, operations: Operations, central_system: CentralS
     return operations.asleep > 0 or central_system.commands_in_flight > 0
 
 
+def script_at_rest(script: Level1, operations: Operations, central_system: CentralSystem) -> bool:
+    """Every incident the script has in hand is inside a tool that waits on the clock or
+    for a command's answer (command_at_rest() then says which kind). It has no other way
+    to wait: an incident in hand that is doing neither is still at work."""
+    return script.working <= operations.asleep + central_system.commands_in_flight
+
+
 @dataclass
 class Rest:
     """Everybody whose rest a run depends on. `at_rest` and `explain` go to
@@ -71,6 +79,8 @@ class Rest:
     engine: FaultEngine
     # Whoever works incidents with a model, with the operations its tools call.
     agents: list[tuple[Agent, Operations]] = field(default_factory=list)
+    # The level-1 script, with the operations it calls.
+    scripts: list[tuple[Level1, Operations]] = field(default_factory=list)
 
     def at_rest(self) -> bool:
         dropped, holding = self.engine.dropped, self.engine.holding
@@ -86,6 +96,9 @@ class Rest:
         return all(
             agent_at_rest(agent, operations, self.central_system)
             for agent, operations in self.agents
+        ) and all(
+            script_at_rest(script, operations, self.central_system)
+            for script, operations in self.scripts
         )
 
     def waiting_for_a_model(self) -> bool:
@@ -117,5 +130,11 @@ class Rest:
                 lines.append(
                     f"  {operations.actor}: {agent.state.value}, {operations.asleep} wait(s) "
                     "on the clock"
+                )
+        for script, operations in self.scripts:
+            if not script_at_rest(script, operations, self.central_system):
+                lines.append(
+                    f"  {operations.actor}: {script.working} incident(s) in hand, "
+                    f"{operations.asleep} wait(s) on the clock"
                 )
         return "\n".join(lines)

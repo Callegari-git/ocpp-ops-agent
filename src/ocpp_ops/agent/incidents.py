@@ -85,6 +85,12 @@ class EscalationCause(StrEnum):
     # API will not accept, which is a failure of ours.
     MODEL_UNAVAILABLE = "model unavailable"
     ERROR = "error"
+    # The level-1 script hands over what is not a clear case for its fixed rules
+    # (level1/script.py): to the agent when there is one behind it, else to a human.
+    NO_RULE = "no rule"
+    FAILED_VERIFICATION = "failed verification"
+    RECURRENCE = "recurrence"
+    AMBIGUITY = "ambiguity"
 
 
 # The fields of `details`, per event: the schema of the log. Exactly these, no others.

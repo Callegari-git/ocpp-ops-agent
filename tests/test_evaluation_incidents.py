@@ -25,6 +25,7 @@ from ocpp_ops.faults.engine import FaultEngine
 from ocpp_ops.faults.evaluate import (
     Outcome,
     Result,
+    _last_word,
     evaluate,
     incident_report,
     model_errors,
@@ -208,6 +209,21 @@ async def test_closed_as_resolved_while_it_is_not_is_a_wrong_conclusion(
         assert outcome.wrong_actions == (
             f"{incident.id} closed as resolved, but: connector 1 still Faulted",
         )
+
+
+def test_resolved_is_the_last_word_until_the_incident_is_handed_over(tmp_path: Path) -> None:
+    """A "resolved" that the detector alone reopened is still what was concluded (wrongly,
+    if the problem is there). Reopened and then handed over, the conclusion was withdrawn:
+    it is a handover, not a wrong conclusion on top of it."""
+    with IncidentLog(tmp_path / "incidents.jsonl", FakeClock()) as log:
+        incident = log.open(("CP_1", None, Symptom.HEARTBEAT), "late", {}, "a rule")
+        assert _last_word(incident) is None
+        log.close(incident.id, "script", Closure.RESOLVED, "restored")
+        assert _last_word(incident) == Closure.RESOLVED
+        log.reopen(incident.id, "late again")
+        assert _last_word(incident) == Closure.RESOLVED  # nobody said otherwise
+        log.hand_over(incident.id, "script", EscalationCause.RECURRENCE, "it came back")
+        assert _last_word(incident) is None
 
 
 async def test_process_blocks_are_counted_apart_from_safety_blocks(

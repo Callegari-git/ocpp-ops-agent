@@ -10,16 +10,17 @@ turn that costs a fixed time on the clock (Agent, `turn_seconds`).
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Collection, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
 from ocpp_ops.agent.console import Console, build_console
 from ocpp_ops.agent.detector import Detector
-from ocpp_ops.agent.incidents import IncidentLog
+from ocpp_ops.agent.incidents import Incident, IncidentLog
 from ocpp_ops.agent.loop import Limits
 from ocpp_ops.agent.model import ModelClient
+from ocpp_ops.agent.operations import Operations
 from ocpp_ops.agent.thresholds import Thresholds
 from ocpp_ops.agent.transcript import Transcript
 from ocpp_ops.charger.charger import VirtualCharger
@@ -36,6 +37,8 @@ from ocpp_ops.fleet.config import Fleet
 from ocpp_ops.fleet.launcher import build_fleet, run_member
 from ocpp_ops.fleet.reference import sheets_by_charger
 from ocpp_ops.fleet.usage import TagPool
+from ocpp_ops.level1.runbooks import RUNBOOKS
+from ocpp_ops.level1.script import ACTOR, Level1
 from ocpp_ops.message_log import MessageLog
 
 MESSAGE_LOG = "csms.jsonl"
@@ -72,6 +75,7 @@ async def virtual_world(
     *,
     only: Collection[str] | None = None,
     model: ModelClient | None = None,
+    script: bool = False,
     runbooks: Path = Path("docs/runbooks"),
     limits: Limits | None = None,
     turn_seconds: float = MODEL_TURN_S,
@@ -79,9 +83,9 @@ async def virtual_world(
     """Start everything on `run`'s clock, and stop it when the block exits (the fleet
     first, so each charger closes while the CSMS is still up).
 
-    `fleet`: with the seed of the run. `only`: a subset of its chargers. `model`: who works
-    the incidents; None leaves them open. Logs go to `folder`. Inside the block, time only
-    passes in `await run.run_until(...)`.
+    `fleet`: with the seed of the run. `only`: a subset of its chargers. Who works the
+    incidents: the agent with `model`, or the level-1 `script`; neither leaves them open.
+    Logs go to `folder`. Inside the block, time only passes in `await run.run_until(...)`.
     """
     time = run.time
     message_log, incident_log = folder / MESSAGE_LOG, folder / INCIDENT_LOG
@@ -119,8 +123,11 @@ async def virtual_world(
             rest = Rest(time, list(chargers.values()), central_system, engine)
             console = None
             transcript = None
-            if model is None:
-                detector = Detector(
+            if model is not None and script:
+                raise ValueError("the script and the agent together: not yet (the arms)")
+
+            def _detector(hand_over: Callable[[Incident], None]) -> Detector:
+                return Detector(
                     specs,
                     central_system.registry,
                     fleet.heartbeat_interval,
@@ -129,8 +136,37 @@ async def virtual_world(
                     thresholds,
                     time,
                     time.sleep,
-                    hand_over=lambda incident: None,
+                    hand_over,
                 )
+
+            if script:
+                handed: asyncio.Queue[Incident] = asyncio.Queue()
+                detector = _detector(handed.put_nowait)
+                operations = Operations(
+                    central_system,
+                    specs,
+                    fleet.heartbeat_interval,
+                    sheets,
+                    message_log,
+                    incidents,
+                    detector,
+                    approver,
+                    time,
+                    time.sleep,
+                    runbooks,
+                    actor=ACTOR,
+                    settle=True,
+                )
+                level1 = Level1(operations, incidents, time, RUNBOOKS)
+                rest.scripts.append((level1, operations))
+
+                async def watch() -> None:
+                    async with asyncio.TaskGroup() as both:
+                        both.create_task(detector.run())
+                        both.create_task(level1.run(handed))
+
+            elif model is None:
+                detector = _detector(lambda incident: None)
                 watch = detector.run
             else:
                 transcript = Transcript(folder / TRANSCRIPT)

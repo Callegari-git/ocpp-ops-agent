@@ -131,6 +131,7 @@ def test_a_run_from_the_command_line_leaves_its_whole_folder(
         "charger": "T-001",
         "connector": None,
         "result": "minimal fix",
+        "good_as": "minimal fix",
         "watched_long_enough": True,
     }
     # The transcript was checked before it was compressed: nothing of the ground truth.
