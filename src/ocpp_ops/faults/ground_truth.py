@@ -68,6 +68,8 @@ def _fault(placed: Placed, outcome: Outcome | None) -> dict[str, Any]:
     if outcome is not None:
         document["outcome"] = {
             "result": outcome.result.value,
+            # minimal fix / justified escalation / no action (correct); null: not a good one.
+            "good_as": outcome.good_as,
             "watched_s": outcome.watched_s,
             "watched_long_enough": outcome.watched_long_enough,
             "detected_after_s": outcome.detected_after_s,

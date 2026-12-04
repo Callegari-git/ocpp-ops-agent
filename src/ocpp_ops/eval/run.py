@@ -3,9 +3,12 @@
   python -m ocpp_ops.eval.run --scenario scenarios/a1-wrong-heartbeat.yaml --out runs/a1
   python -m ocpp_ops.eval.run --scenario ... --out ... --model claude-haiku-5-5
 
-Without --model nobody works the incidents the detector opens: the run shows what the
-scenario looks like when left alone. With one, the agent works them (and the run calls the
-API: it needs the key in OCPP_OPS_ANTHROPIC_KEY).
+  python -m ocpp_ops.eval.run --scenario ... --out ... --script
+
+Without --model or --script nobody works the incidents the detector opens: the run shows
+what the scenario looks like when left alone. With --model the agent works them (and the
+run calls the API: it needs the key in OCPP_OPS_ANTHROPIC_KEY); with --script, the level-1
+script does.
 
 The whole fleet runs for 2 hours of virtual time, with the runbooks' own thresholds. The
 folder then holds:
@@ -80,6 +83,7 @@ def run_scenario(
     folder: Path,
     *,
     model: ModelClient | None = None,
+    script: bool = False,
     thresholds: Thresholds | None = None,
     virtual_seconds: float = VIRTUAL_SECONDS,
     runbooks: Path = Path("docs/runbooks"),
@@ -89,8 +93,9 @@ def run_scenario(
     """Run the scenario for `virtual_seconds`, evaluate it, and write the folder (which
     must be new or empty: logs are appended to). Returns what went into run.json.
 
-    `model`: who works the incidents; None: nobody. `scenario_file`: copied into the
-    folder, so that the folder says by itself what was run.
+    Who works the incidents: the agent with `model`, or the level-1 `script`; neither:
+    nobody. `scenario_file`: copied into the folder, so that the folder says by itself
+    what was run.
     """
     if folder.exists() and any(folder.iterdir()):
         raise FileExistsError(f"{folder} is not empty: a run needs a folder of its own")
@@ -111,6 +116,7 @@ def run_scenario(
             thresholds,
             only={spec.id for spec in loaded.chargers()},
             model=model,
+            script=script,
             runbooks=runbooks,
             limits=limits,
         )
@@ -144,7 +150,7 @@ def run_scenario(
         "scenario": name,
         "seed": fleet.seed,
         "chargers": len(world.chargers),
-        "worked_by": "nobody" if model is None else f"agent:{model.name}",
+        "worked_by": _worker(model, script),
         "model": None if model is None else model.name,
         "effort": getattr(model, "effort", None),
         "prices_checked": None if model is None else PRICES_CHECKED,
@@ -171,6 +177,12 @@ def run_scenario(
     return document
 
 
+def _worker(model: ModelClient | None, script: bool) -> str:
+    if script:
+        return "script"
+    return "nobody" if model is None else f"agent:{model.name}"
+
+
 def _incidents(events: Sequence[IncidentEvent]) -> dict[str, int]:
     incidents = fold(events)
     return {
@@ -189,6 +201,7 @@ def _line(outcome: Outcome) -> dict[str, Any]:
         "charger": entry.charger,
         "connector": entry.connector,
         "result": outcome.result.value,
+        "good_as": outcome.good_as,
         # False: the run ended before monitoring could have raised it. Not a result.
         "watched_long_enough": outcome.watched_long_enough,
     }
@@ -260,8 +273,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--scenario", type=Path, required=True, help="the scenario file")
     parser.add_argument("--out", type=Path, required=True, help="the run's folder (new or empty)")
     parser.add_argument("--id-tags", type=Path, default=Path("id_tags.yaml"))
-    parser.add_argument(
+    worker = parser.add_mutually_exclusive_group()
+    worker.add_argument(
         "--model", choices=MODELS, default=None, help="the agent's model (default: no agent)"
+    )
+    worker.add_argument(
+        "--script", action="store_true", help="the level-1 script works the incidents"
     )
     parser.add_argument("--thresholds", choices=tuple(_THRESHOLDS), default="rb00")
     parser.add_argument("--virtual-seconds", type=float, default=VIRTUAL_SECONDS)
@@ -285,6 +302,7 @@ def main(argv: list[str] | None = None, model: ModelClient | None = None) -> Non
         authorization,
         args.out,
         model=model,
+        script=args.script,
         thresholds=_THRESHOLDS[args.thresholds](),
         virtual_seconds=args.virtual_seconds,
         runbooks=args.runbooks,

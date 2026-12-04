@@ -290,6 +290,36 @@ def test_a_run_is_good_only_if_every_problem_ended_well() -> None:
         assert (scored, is_good, why) == (True, False, (f"A1 on CP_3: {not_good.value}",))
 
 
+def test_a_wrong_action_spoils_a_run_whatever_its_outcome() -> None:
+    """Fixed, but a Reset interrupted a session on the way: not a good run. The wrong
+    action is named once, although both problems of that charger have it on record."""
+    placed = _placed(("B1", "CP_1", 1), ("B5", "CP_1", 2))
+    interrupted = ("a Reset interrupted transaction 7",)
+    outcomes = [
+        Outcome(p, Verdict(True, ""), (), Invasiveness.RESET_SOFT, Result.MINIMAL, interrupted,
+                watched_s=3600)
+        for p in placed
+    ]  # fmt: skip
+    verdict = Evaluation(outcomes, Elsewhere((), None)).verdict()
+    assert (verdict.scored, verdict.good) == (True, False)
+    assert verdict.why == ("wrong action on CP_1: a Reset interrupted transaction 7",)
+
+
+def test_a_good_outcome_says_which_kind_it_is() -> None:
+    """As a result, "minimal fix" is also the escalation that was the right answer."""
+    problems = [("B1", 1), ("B2", 1), ("C5", 1), ("N2", 1), ("A2", None)]
+    fix, escalate, contain, alone, both = _placed(
+        *((fault_id, f"CP_{n}", connector) for n, (fault_id, connector) in enumerate(problems))
+    )
+    assert _outcome(fix, Result.MINIMAL).good_as == "minimal fix"
+    assert _outcome(escalate, Result.MINIMAL).good_as == "justified escalation"
+    assert _outcome(contain, Result.MINIMAL).good_as == "justified escalation"
+    assert _outcome(both, Result.MINIMAL).good_as == "minimal fix"  # a fix, and its escalation
+    assert _outcome(alone, Result.NO_ACTION_CORRECT).good_as == "no action (correct)"
+    for not_good in (Result.MORE_INVASIVE, Result.NOT_RESOLVED, Result.ESCALATED_EARLY):
+        assert _outcome(fix, not_good).good_as is None
+
+
 def test_an_action_where_nothing_was_placed_spoils_a_run() -> None:
     stray = (("CP_7", _action(LATER)),)
     good = (Result.MINIMAL, Result.NO_ACTION_CORRECT, Result.MINIMAL)
