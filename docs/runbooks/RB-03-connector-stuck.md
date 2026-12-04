@@ -38,6 +38,8 @@ energy register increasing is normal.
 3. If the answer is UnlockFailed: Reset Soft (human approval; blocked if a transaction is
    active on the charger). At power-up the charger tries to release its locks, which can
    free a lock that is only stuck.
+   If the Reset is blocked by a session on another connector, wait for that session to
+   end and try again. Do not escalate on the block alone: the Reset has not been tried.
 4. If the connector is still in Finishing after the reboot, escalate *connector hardware
    failure* (lock jammed), saying that the unlock and the reset were tried.
    If the unlock answer was NotSupported, escalate *other*.

@@ -87,6 +87,7 @@ def test_a_run_from_the_command_line_leaves_its_whole_folder(
     assert "one-wrong-interval: 3 chargers, 0.166667 h of virtual time" in said
     assert "worked by agent:scripted" in said and "A1 on T-001: minimal fix" in said
     assert "1 opened, 0 still open" in said and "MODEL ERROR" not in said
+    assert "the run as a whole: good" in said and "FALSE POSITIVES" not in said
     assert _files(folder) == {
         "scenario.yaml",
         "csms.jsonl.gz",
@@ -180,6 +181,7 @@ def test_a_failed_model_request_makes_the_run_a_model_error(
 
     assert run["results"][0]["result"] == "model error"
     assert run["incidents"]["model_errors"] == 1
+    assert run["verdict"] == {"scored": False, "good": False, "why": ["A1 on T-001: model error"]}
     assert "MODEL ERROR x1: not scored, run it again" in summary(run, tmp_path / "run")
 
 
@@ -208,6 +210,7 @@ def test_a_run_too_short_to_see_the_problem_says_so(scenario_file: Path, tmp_pat
     )
     [line] = run["results"]
     assert (line["result"], line["watched_long_enough"]) == ("not resolved", False)
+    assert run["verdict"]["scored"] is False  # nothing to conclude from such a run
     assert "A1 on T-001: not resolved (RUN TOO SHORT to say)" in summary(run, folder)
     [fault] = json.loads((folder / "result.json").read_text())["faults"]
     assert 0 < fault["outcome"]["watched_s"] < fault["observe_s"]

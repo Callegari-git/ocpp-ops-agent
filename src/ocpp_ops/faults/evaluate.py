@@ -6,7 +6,7 @@ baseline both go through the CSMS, so both are counted the same way. Reads
 (GetConfiguration) are not actions.
 """
 
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -28,6 +28,7 @@ from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.escalation import ESCALATED, escalations_in_log
 from ocpp_ops.csms.reconciliation import RECONCILED
 from ocpp_ops.csms.registry import Registry
+from ocpp_ops.faults.attribution import BEGINNING, attribute
 from ocpp_ops.faults.catalog import Observation, Verdict
 from ocpp_ops.faults.engine import FaultEngine, Placed
 from ocpp_ops.faults.spec import Action, Decision, Invasiveness
@@ -215,6 +216,66 @@ def classify(
     return Result.MINIMAL if level <= minimal else Result.MORE_INVASIVE
 
 
+@dataclass(frozen=True)
+class Elsewhere:
+    """What happened where nothing was placed: on a charger with no problem, or on a
+    connector no problem of its charger explains. Any action there is a false positive."""
+
+    actions: tuple[tuple[str, Action], ...]  # (charger, action)
+    # The incidents opened there (None: no incident log was given). They cost turns and
+    # tokens like any other, even when rightly closed as "no action needed".
+    incidents: IncidentReport | None
+
+
+@dataclass(frozen=True)
+class RunVerdict:
+    """A whole run as one unit: what a campaign's headline counts."""
+
+    scored: bool  # False: the run says nothing about whoever worked it (see `why`)
+    good: bool  # every problem ended well, and nothing was done anywhere else
+    why: tuple[str, ...]  # what keeps it from being scored, or from being good
+
+
+# A good outcome: the minimal fix or the justified escalation (both "minimal fix": the
+# least invasive path that is expected), or a normal situation left alone.
+GOOD = frozenset({Result.MINIMAL, Result.NO_ACTION_CORRECT})
+# Not an outcome of whoever worked the run: nothing was there to work on, or the API failed.
+NOT_SCORED = frozenset({Result.NOT_INJECTED, Result.NO_SYMPTOM, Result.MODEL_ERROR})
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    outcomes: list[Outcome]  # one per placed problem, in scenario order
+    elsewhere: Elsewhere
+    model_errors: int = 0  # incidents handed over because the model was unavailable
+
+    def verdict(self) -> RunVerdict:
+        """One unit per run: good only if every placed problem ended well (a look-alike
+        left alone included) and no action was taken where nothing was placed."""
+        void = [f"{_where(o)}: {o.result.value}" for o in self.outcomes if o.result in NOT_SCORED]
+        void += [
+            f"{_where(o)}: the run ended before it could be seen"
+            for o in self.outcomes
+            if o.result not in NOT_SCORED and not o.watched_long_enough
+        ]
+        if self.model_errors and not any(o.result == Result.MODEL_ERROR for o in self.outcomes):
+            void.append("a model request failed where nothing was placed")
+        if void:
+            return RunVerdict(False, False, tuple(void))
+        bad = [f"{_where(o)}: {o.result.value}" for o in self.outcomes if o.result not in GOOD]
+        bad += [
+            f"{action.description} on {charger_id}: nothing was placed there"
+            for charger_id, action in self.elsewhere.actions
+        ]
+        return RunVerdict(True, not bad, tuple(bad))
+
+
+def _where(outcome: Outcome) -> str:
+    entry = outcome.placed.entry
+    connector = "" if entry.connector is None else f"/{entry.connector}"
+    return f"{outcome.placed.fault.spec.id} on {entry.charger}{connector}"
+
+
 def evaluate(
     engine: FaultEngine,
     chargers: Mapping[str, VirtualCharger],
@@ -224,11 +285,54 @@ def evaluate(
     now: datetime,
     incident_events: Sequence[IncidentEvent] | None = None,
 ) -> list[Outcome]:
-    """One outcome per placed fault, in scenario order. `sheets`: the standard config sheet
-    of each charger (fleet/reference.py); `records`: the CSMS log; `incident_events`: the
-    incident log's lines, when somebody worked incidents during the run."""
+    """One outcome per placed fault, in scenario order (evaluate_run() without the rest)."""
+    run = evaluate_run(engine, chargers, registry, sheets, records, now, incident_events)
+    return run.outcomes
+
+
+def evaluate_run(
+    engine: FaultEngine,
+    chargers: Mapping[str, VirtualCharger],
+    registry: Registry,
+    sheets: Mapping[str, Mapping[str, str]],
+    records: list[LogRecord],
+    now: datetime,
+    incident_events: Sequence[IncidentEvent] | None = None,
+) -> Evaluation:
+    """The whole run: one outcome per placed problem, and what was done elsewhere.
+
+    `sheets`: the standard config sheet of each charger (fleet/reference.py); `records`:
+    the CSMS log; `incident_events`: the incident log's lines, when somebody worked
+    incidents during the run. With them, each action counts for the problem its incident
+    is about (attribution.py); without, for every problem in place on its charger.
+    """
     incidents = None if incident_events is None else fold(incident_events)
-    return [_outcome(p, chargers, registry, sheets, records, now, incidents) for p in engine.placed]
+    by_charger: dict[str, list[LogRecord]] = defaultdict(list)
+    for record in records:
+        by_charger[record.charger_id].append(record)
+    actions = {
+        charger_id: actions_in_log(lines, charger_id, BEGINNING)
+        for charger_id, lines in by_charger.items()
+    }
+    given = attribute(engine.placed, actions, incidents)
+    outcomes = [
+        _outcome(
+            placed,
+            chargers,
+            registry,
+            sheets,
+            by_charger[placed.entry.charger],
+            now,
+            given.actions[number],
+            None if incidents is None else given.incidents[number],
+        )
+        for number, placed in enumerate(engine.placed)
+    ]
+    elsewhere = Elsewhere(
+        tuple(given.elsewhere_actions),
+        None if incidents is None else incident_report(given.elsewhere_incidents),
+    )
+    return Evaluation(outcomes, elsewhere, model_errors(incident_events or []))
 
 
 def incident_report(incidents: Sequence[Incident]) -> IncidentReport:
@@ -270,18 +374,6 @@ def incident_report(incidents: Sequence[Incident]) -> IncidentReport:
         seconds=round(sum(usage.get("seconds", 0.0) for usage in spent), 1),
         queue_wait_s=round(sum(usage.get("queue_wait_s", 0.0) for usage in spent), 1),
     )
-
-
-def _incidents_of(placed: Placed, incidents: Sequence[Incident]) -> list[Incident]:
-    """Incidents on the fault's charger; for a connector fault, those about its connector
-    or about the charger as a whole."""
-    connector = placed.entry.connector
-    return [
-        incident
-        for incident in incidents
-        if incident.charger_id == placed.entry.charger
-        and (connector is None or incident.connector_id in (None, 0, connector))
-    ]
 
 
 def _last_closure(incident: Incident) -> str | None:
@@ -332,8 +424,11 @@ def _outcome(
     sheets: Mapping[str, Mapping[str, str]],
     records: list[LogRecord],
     now: datetime,
-    incidents: Sequence[Incident] | None = None,
+    actions: list[Action],
+    own: Sequence[Incident] | None,
 ) -> Outcome:
+    """`records`: the CSMS log's lines of its charger. `actions`: those that count for it.
+    `own`: the incidents that are about it (None: no incident log was given)."""
     charger_id = placed.entry.charger
     if placed.injected_at is None:
         return Outcome(placed, None, (), Invasiveness.NO_ACTION, Result.NOT_INJECTED, ())
@@ -347,7 +442,6 @@ def _outcome(
         tuple(escalations_in_log(records, charger_id, since)),
     )
     verdict = placed.fault.verify(seen)
-    actions = actions_in_log(records, charger_id, since)
     fault = placed.fault
     wrong = wrong_actions_in_log(records, charger_id, since) + placed.fault.wrong_actions(actions)
     untried = fault.untried(actions) if verdict.resolved else []
@@ -364,8 +458,7 @@ def _outcome(
     report = None
     detected_after = closed_after = None
     shown = fault.symptom_at
-    if incidents is not None:
-        own = _incidents_of(placed, incidents)
+    if own is not None:
         result, wrong_conclusions = _with_incidents(result, verdict, fault.spec.decision, own)
         wrong += wrong_conclusions
         report = incident_report(own)

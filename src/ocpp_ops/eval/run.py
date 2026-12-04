@@ -60,7 +60,7 @@ from ocpp_ops.eval.world import (
     World,
     virtual_world,
 )
-from ocpp_ops.faults.evaluate import Outcome, evaluate, model_errors
+from ocpp_ops.faults.evaluate import Outcome, evaluate_run, model_errors
 from ocpp_ops.faults.ground_truth import ground_truth, write_ground_truth
 from ocpp_ops.faults.scenario import LoadedScenario, ScenarioFileError, load_scenario
 from ocpp_ops.fleet.reference import sheets_by_charger
@@ -124,7 +124,7 @@ def run_scenario(
     # Evaluated once everything has stopped, as a real-time run is: the chargers, the
     # registry and the logs are as the end of the run left them.
     events = read_incident_log(world.incident_log)
-    outcomes = evaluate(
+    evaluation = evaluate_run(
         world.engine,
         world.chargers,
         world.central_system.registry,
@@ -134,9 +134,10 @@ def run_scenario(
         events,
     )
     name = loaded.scenario.name
-    write_ground_truth(
-        folder / RESULT, ground_truth(name, fleet.seed, world.engine.placed, outcomes)
-    )
+    outcomes, elsewhere = evaluation.outcomes, evaluation.elsewhere
+    truth = ground_truth(name, fleet.seed, world.engine.placed, outcomes, elsewhere)
+    write_ground_truth(folder / RESULT, truth)
+    verdict = evaluation.verdict()
     if scenario_file is not None:
         shutil.copyfile(scenario_file, folder / SCENARIO)
     document = {
@@ -158,7 +159,11 @@ def run_scenario(
         "sleeps_woken": sleeps_woken,
         **_code(),
         "incidents": _incidents(events),
+        # The run as one unit (what a campaign's headline counts), then problem by problem.
+        "verdict": {"scored": verdict.scored, "good": verdict.good, "why": list(verdict.why)},
         "results": [_line(outcome) for outcome in outcomes],
+        # Actions where nothing was placed: each one a false positive (result.json lists them).
+        "actions_elsewhere": len(elsewhere.actions),
         "isolation": _transcript(folder, name),
     }
     write_ground_truth(folder / RUN, document)  # the same writer: indented JSON
@@ -307,6 +312,13 @@ def summary(document: dict[str, Any], folder: Path) -> str:
     lines.append(
         f"  incidents: {incidents['opened']} opened, {incidents['open_at_the_end']} still open"
     )
+    if document["actions_elsewhere"]:
+        lines.append(
+            f"  FALSE POSITIVES: {document['actions_elsewhere']} action(s) where nothing was placed"
+        )
+    verdict = document["verdict"]
+    word = "good" if verdict["good"] else "not good" if verdict["scored"] else "not scored"
+    lines.append(f"  the run as a whole: {word}" + "".join(f"\n    {w}" for w in verdict["why"]))
     if incidents["model_errors"]:
         lines.append(f"  MODEL ERROR x{incidents['model_errors']}: not scored, run it again")
     lines.append(f"  folder: {folder}/")

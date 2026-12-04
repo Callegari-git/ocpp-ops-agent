@@ -12,18 +12,36 @@ from pathlib import Path
 from typing import Any
 
 from ocpp_ops.faults.engine import Placed
-from ocpp_ops.faults.evaluate import Outcome
+from ocpp_ops.faults.evaluate import Elsewhere, Outcome
 
 
 def ground_truth(
-    scenario: str, seed: int, placed: Sequence[Placed], outcomes: Sequence[Outcome] | None = None
+    scenario: str,
+    seed: int,
+    placed: Sequence[Placed],
+    outcomes: Sequence[Outcome] | None = None,
+    elsewhere: Elsewhere | None = None,
 ) -> dict[str, Any]:
+    """`elsewhere`: what was done where nothing was placed, when the whole run was
+    evaluated (evaluate_run)."""
     by_fault = {id(o.placed): o for o in outcomes or []}
-    return {
+    document: dict[str, Any] = {
         "scenario": scenario,
         "seed": seed,
         "faults": [_fault(p, by_fault.get(id(p))) for p in placed],
     }
+    if elsewhere is not None:
+        document["elsewhere"] = {
+            # Every one a false positive: nothing was placed there.
+            "actions": [
+                {"charger": charger_id, "at": _time(a.at), "action": a.description}
+                for charger_id, a in elsewhere.actions
+            ],
+            "incidents": (
+                None if elsewhere.incidents is None else dataclasses.asdict(elsewhere.incidents)
+            ),
+        }
+    return document
 
 
 def _fault(placed: Placed, outcome: Outcome | None) -> dict[str, Any]:
