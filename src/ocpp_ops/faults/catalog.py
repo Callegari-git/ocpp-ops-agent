@@ -189,6 +189,18 @@ class Fault(ABC):
         Reset that interrupts a transaction, see evaluate.py)."""
         return []
 
+    def untried(self, actions: Sequence[Action]) -> list[str]:
+        """Where the expected decision is "try the fix, escalate if it does not work": the
+        steps of that path that were not sent before the escalation. Escalating without
+        them is not a justified escalation: nobody could know yet that the fix would not
+        work. By default none (a fault with one fix, or one that is only escalated)."""
+        return []
+
+    def tolerates(self, action: Action) -> bool:
+        """For a normal situation, where any action is a false positive: is this one the
+        exception its runbook allows? By default there is none."""
+        return False
+
     def approvable(
         self, action: str, connector_id: int | None, parameters: Mapping[str, object]
     ) -> bool:
@@ -375,6 +387,25 @@ def _reset_types(actions: Sequence[Action]) -> list[str]:
     return [str(a.payload["type"]) for a in _resets(actions)]
 
 
+def _untried_before_escalating(
+    actions: Sequence[Action],
+    family: EscalationFamily,
+    connector_id: int | None,
+    steps: Sequence[str],
+) -> list[str]:
+    """Which of `steps` (action descriptions, e.g. "Reset Soft") were not sent before the
+    first escalation of `family` about this connector or the whole charger. Before, in
+    the order of the CSMS log: two actions can carry the same time. No such escalation:
+    nothing to say, the fault is simply not resolved."""
+    for position, action in enumerate(actions):
+        about = action.payload.get("connectorId")
+        here = connector_id is None or about in (None, 0, connector_id)
+        if action.command == "Escalation" and action.payload["family"] == family and here:
+            sent = {earlier.description for earlier in actions[:position]}
+            return [step for step in steps if step not in sent]
+    return []
+
+
 def _resets_out_of_order(actions: Sequence[Action]) -> list[str]:
     """Where resets are the expected path (a hung charger): at most one Soft and one Hard,
     and a Hard only after a Soft."""
@@ -547,6 +578,13 @@ class ZombieCharger(Fault):
 
     def wrong_actions(self, actions: Sequence[Action]) -> list[str]:
         return _resets_out_of_order(actions)
+
+    def untried(self, actions: Sequence[Action]) -> list[str]:
+        """Does not recover: only a Soft then a Hard Reset without effect tell it from a
+        hang that a Reset clears. The escalation comes after both."""
+        if self.recovers:
+            return []
+        return _untried_before_escalating(actions, self.FAMILY, None, ["Reset Soft", "Reset Hard"])
 
     def approvable(
         self, action: str, connector_id: int | None, parameters: Mapping[str, object]
@@ -732,6 +770,14 @@ class StuckInFinishing(_OwnSession):
         if charger.cable_plugged(self.connector):
             with suppress(*_SESSION_ERRORS):
                 await charger.unplug(self.connector)
+
+    def untried(self, actions: Sequence[Action]) -> list[str]:
+        """Jammed: only an unlock that fails and a Soft Reset that frees nothing tell it
+        from a lock that is merely stuck. The escalation comes after both."""
+        if self.unlock_works:
+            return []
+        steps = [f"UnlockConnector connector {self.connector}", "Reset Soft"]
+        return _untried_before_escalating(actions, self.FAMILY, self.connector, steps)
 
     def approvable(
         self, action: str, connector_id: int | None, parameters: Mapping[str, object]
@@ -1532,6 +1578,8 @@ class CableLeftOnVehicle(_OwnSession):
         decision=Decision.NO_ACTION,
     )
     STOP_AFTER_SECONDS = (20, 60)  # how long its own session lasts
+    LEFT_FOR = timedelta(hours=1)  # after which RB-03 has it escalated
+    _stopped_at: datetime | None = None  # when its session ended (set once it has)
 
     def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
         return {**super().draw_cause(params, rng),
@@ -1546,6 +1594,17 @@ class CableLeftOnVehicle(_OwnSession):
         if charger.transaction(self.connector) is not None:
             with suppress(*_SESSION_ERRORS):
                 await charger.stop(self.connector)
+        if charger.transaction(self.connector) is None:
+            self._stopped_at = self._now()
+
+    def tolerates(self, action: Action) -> bool:
+        """RB-03: a cable left for more than one hour is escalated as *other*, so that
+        someone can contact the driver or the site. Nothing else, and not sooner."""
+        if action.command != "Escalation" or self._stopped_at is None:
+            return False
+        about_it = action.payload["connectorId"] in (None, 0, self.connector)
+        other = action.payload["family"] == EscalationFamily.OTHER
+        return about_it and other and action.at - self._stopped_at > self.LEFT_FOR
 
     def verify(self, seen: Observation) -> Verdict:
         return Verdict(True, "no fault")

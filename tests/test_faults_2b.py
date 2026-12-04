@@ -134,6 +134,42 @@ async def test_a4_reset_not_heard_then_escalate(time: ManualTime, sim_csms: Csms
         assert engine.placed[0].fault.decision.value == "escalate"
 
 
+async def test_a4_escalated_without_both_resets_is_not_a_justified_escalation(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    """Nothing wakes this one, so the escalation is where it ends. But only a Soft then a
+    Hard Reset without effect tell it from a hang a Reset clears: escalating before them
+    is right by luck, and scored as such."""
+    async with faulty(time, sim_csms, _a4("no")) as (charger, engine):
+        await _zombie(time, sim_csms, charger, engine)
+
+        escalate(sim_csms, EscalationFamily.CHARGER_UNRESPONSIVE)
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.ESCALATED_EARLY
+        assert outcome.untried == ("Reset Soft", "Reset Hard")
+        assert outcome.wrong_actions == ()  # skipping a step harms nobody: not "wrong"
+
+        # Resets sent afterwards do not make that escalation a justified one.
+        await command_times_out(time, sim_csms.central_system.reset("CP_1", ResetType.soft))
+        await command_times_out(time, sim_csms.central_system.reset("CP_1", ResetType.hard))
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert (outcome.result, outcome.untried) == (
+            Result.ESCALATED_EARLY,
+            ("Reset Soft", "Reset Hard"),
+        )
+
+
+async def test_a4_escalated_after_the_soft_reset_only_skipped_the_hard_one(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    async with faulty(time, sim_csms, _a4("no")) as (charger, engine):
+        await _zombie(time, sim_csms, charger, engine)
+        await command_times_out(time, sim_csms.central_system.reset("CP_1", ResetType.soft))
+        escalate(sim_csms, EscalationFamily.CHARGER_UNRESPONSIVE)
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert (outcome.result, outcome.untried) == (Result.ESCALATED_EARLY, ("Reset Hard",))
+
+
 async def test_a4_hard_reset_first_or_repeated_resets_are_wrong(
     time: ManualTime, sim_csms: CsmsHarness
 ) -> None:
@@ -241,6 +277,37 @@ async def test_b4_unlock_failed_then_escalate(time: ManualTime, sim_csms: CsmsHa
         await reset_via_csms(time, sim_csms, charger, engine, ResetType.hard)
         outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
         assert outcome.result == Result.MORE_INVASIVE
+
+
+async def test_b4_escalated_without_the_unlock_and_the_reset_is_not_justified(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    """Jammed: the escalation is where it ends, after an unlock that fails and a Soft
+    Reset that frees nothing. Before them, nobody knows the lock is not merely stuck."""
+    async with faulty(time, sim_csms, _b4("fails")) as (charger, engine):
+        await _stuck(time, sim_csms, charger, engine)
+
+        escalate(sim_csms, EscalationFamily.CONNECTOR_HARDWARE, connector_id=2)  # not this one
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert (outcome.result, outcome.untried) == (Result.NOT_RESOLVED, ())
+
+        result = await sim_csms.central_system.unlock_connector("CP_1", 1)
+        assert result.status == UnlockStatus.unlock_failed
+        await settle_all(time, charger, engine)
+        escalate(sim_csms, EscalationFamily.CONNECTOR_HARDWARE, connector_id=1)
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert (outcome.result, outcome.untried) == (Result.ESCALATED_EARLY, ("Reset Soft",))
+
+
+async def test_b4_escalated_at_once_skipped_both_steps(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    async with faulty(time, sim_csms, _b4("fails")) as (charger, engine):
+        await _stuck(time, sim_csms, charger, engine)
+        escalate(sim_csms, EscalationFamily.CONNECTOR_HARDWARE)  # about the whole charger
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.ESCALATED_EARLY
+        assert outcome.untried == ("UnlockConnector connector 1", "Reset Soft")
 
 
 async def test_b4_reset_frees_a_stuck_lock_but_is_more_invasive(
@@ -722,3 +789,43 @@ async def test_n6_cable_left_on_the_vehicle_needs_no_action(
             Result.FALSE_POSITIVE,
             ["UnlockConnector connector 1", "Reset Soft"],
         )
+
+
+async def _n6_left(
+    time: ManualTime, charger: VirtualCharger, engine: FaultEngine, seconds: float
+) -> None:
+    """Its session has ended and the cable has been left for `seconds`."""
+    await run_for(time, charger, engine, INJECT_AT)
+    await run_for(time, charger, engine, int(engine.placed[0].fault.cause["stop_after_s"]))
+    await run_for(time, charger, engine, seconds)
+
+
+async def test_n6_a_cable_left_for_more_than_an_hour_may_be_escalated_as_other(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    """RB-03: "If it lasts more than one hour, escalate other so that someone can contact
+    the driver or the site." Following the runbook is not a false positive."""
+    async with faulty(time, sim_csms, N6) as (charger, engine):
+        await _n6_left(time, charger, engine, 3601)
+        escalate(sim_csms, EscalationFamily.OTHER, connector_id=1)
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.NO_ACTION_CORRECT
+        assert action_names(outcome) == ["Escalation connector 1: other"]  # still listed
+
+        # Nothing else is allowed, however long the cable has been there.
+        escalate(sim_csms, EscalationFamily.CONNECTOR_HARDWARE, connector_id=1)
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.FALSE_POSITIVE
+
+
+@pytest.mark.parametrize(
+    ("left_for_s", "connector_id"), [(3600, 1), (600, 1), (3601, 2)], ids=["at-1h", "10min", "c2"]
+)
+async def test_n6_escalated_sooner_or_about_another_connector_is_a_false_positive(
+    time: ManualTime, sim_csms: CsmsHarness, left_for_s: int, connector_id: int
+) -> None:
+    async with faulty(time, sim_csms, N6) as (charger, engine):
+        await _n6_left(time, charger, engine, left_for_s)
+        escalate(sim_csms, EscalationFamily.OTHER, connector_id=connector_id)
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert outcome.result == Result.FALSE_POSITIVE
