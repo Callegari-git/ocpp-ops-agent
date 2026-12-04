@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from fakes import ACCEPTED_TAG, TEST_AUTHORIZATION
+from ocpp_ops.agent.incidents import Event, read_incident_log
 from ocpp_ops.agent.thresholds import Thresholds
 from ocpp_ops.eval.run import run_scenario
 from ocpp_ops.faults.catalog import FAULTS
@@ -85,3 +86,15 @@ def test_monitoring_raises_each_problem_within_its_observation_time(tmp_path: Pa
     # B5 was raised while it was still planned work (before it counted as forgotten).
     [b5] = [fault for fault in faults if fault["fault"] == "B5"]
     assert b5["outcome"]["detected_after_s"] < 0
+
+    # What monitoring raised for each is among the symptom families its catalog entry
+    # names (the scenario generator relies on them to keep two problems apart).
+    opened = {
+        event.incident_id: event.details["symptom"]
+        for event in read_incident_log(folder / "incidents.jsonl")
+        if event.event == Event.OPENED
+    }
+    for fault in faults:
+        seen = {opened[incident] for incident in fault["outcome"]["incidents"]["incidents"]}
+        assert seen <= FAULTS[fault["fault"]].raises, (fault["fault"], seen)
+        assert bool(seen) == (fault["observe_s"] is not None), fault["fault"]

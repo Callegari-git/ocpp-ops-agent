@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from ocpp_ops.agent.incidents import Symptom
 from ocpp_ops.faults.catalog import (
     FAULTS,
     LeftUnavailable,
@@ -391,3 +392,16 @@ def test_the_cable_left_escalation_is_accepted_on_an_abandoned_cable_too() -> No
     assert not fault.tolerates(escalation(2 * hour, connector=2))
     reset = Action(now + 2 * hour, "Reset", {"type": "Soft"}, "Reset Soft", I.RESET_SOFT)
     assert not fault.tolerates(reset)
+
+
+def test_what_each_problem_raises_is_named_in_the_runbooks_own_words() -> None:
+    """The symptom families of the incident log. A problem raises at least one; a normal
+    situation raises one only if monitoring opens an incident for it (it has an
+    observation time then)."""
+    families = {symptom.value for symptom in Symptom}
+    for fault_id, fault in FAULTS.items():
+        assert fault.raises <= families, fault_id
+        assert bool(fault.raises) == (fault.observe_s is not None), fault_id
+    assert [fault_id for fault_id, fault in FAULTS.items() if fault.plays_a_session] == [
+        "B4", "C1", "C2", "C5", "N3", "N4", "N5", "N6",
+    ]  # fmt: skip
