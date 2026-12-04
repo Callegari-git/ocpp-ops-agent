@@ -14,7 +14,6 @@ from fakes import HEARTBEAT_INTERVAL, TEST_AUTHORIZATION
 from ocpp_ops.csms.authorization import AuthorizationList, load_authorization_list
 from ocpp_ops.eval import generator
 from ocpp_ops.eval.generator import DEV, DEV_SEED, HELD_OUT, TEST, MakeUp, Slot
-from ocpp_ops.faults.catalog import FAULTS
 from ocpp_ops.faults.scenario import load_scenario
 from ocpp_ops.fleet.config import load_fleet
 from ocpp_ops.fleet.usage import TagPool
@@ -45,11 +44,6 @@ def test_the_test_set_s_make_up_is_60_scenarios() -> None:
         5,
         60,
     )
-    if not set(HELD_OUT) <= set(FAULTS):
-        # Until the held-out types exist, a test set cannot be drawn at all.
-        with pytest.raises(ValueError, match="not in the catalog yet"):
-            generator.slots(1, TEST)
-        return
     made = generator.slots(1, TEST)
     singles = Counter(slot.faults[0] for slot in made if slot.kind == "single")
     assert all(singles[fault_id] >= 2 for fault_id in generator.known())

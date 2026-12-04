@@ -375,14 +375,11 @@
       ],
       "placed": [
         "C1",
-        "N2",
-        "N5"
+        "N6",
+        "N4"
       ],
-      "draws": 3,
-      "drawn_again_because": [
-        "draw 1: 2 incident(s) where nothing was placed",
-        "draw 2: 1 incident(s) where nothing was placed"
-      ]
+      "draws": 1,
+      "drawn_again_because": []
     },
     {
       "name": "dev-029",

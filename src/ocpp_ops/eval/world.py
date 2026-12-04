@@ -100,7 +100,12 @@ async def virtual_world(
             command_id_seed=fleet.seed,
         )
         engine = FaultEngine(
-            faults, fleet.seed, now=time, sleep=time.sleep, maintenance=central_system.maintenance
+            faults,
+            fleet.seed,
+            now=time,
+            sleep=time.sleep,
+            maintenance=central_system.maintenance,
+            registrations=central_system.registrations,
         )
         specs = [spec for spec in fleet.chargers() if only is None or spec.id in only]
         approver = SimulatedApprover(engine)

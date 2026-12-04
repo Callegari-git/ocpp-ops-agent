@@ -179,7 +179,12 @@ async def _run(
     fleet = _fleet(seed, drivers=drivers)
     async with running_csms(time, run_dir / "csms.jsonl") as csms:
         engine = FaultEngine(
-            entries, seed, now=time, sleep=time.sleep, maintenance=csms.central_system.maintenance
+            entries,
+            seed,
+            now=time,
+            sleep=time.sleep,
+            maintenance=csms.central_system.maintenance,
+            registrations=csms.central_system.registrations,
         )
         members = build_fleet(
             fleet,

@@ -23,6 +23,7 @@ from websockets.exceptions import ConnectionClosed
 
 from ocpp_ops.clock import Clock, Sleep
 from ocpp_ops.csms.authorization import AuthorizationList
+from ocpp_ops.csms.registration import Registrations
 from ocpp_ops.csms.registry import MeterReading, Registry
 from ocpp_ops.message_log import Connection
 from ocpp_ops.timed_calls import TimedCallsChargePoint
@@ -41,6 +42,7 @@ class CsmsChargePoint(TimedCallsChargePoint):
         connection: Connection,
         registry: Registry,
         authorization: AuthorizationList,
+        registrations: Registrations,
         heartbeat_interval: int,
         now: Clock,
         sleep: Sleep,
@@ -49,6 +51,7 @@ class CsmsChargePoint(TimedCallsChargePoint):
         super().__init__(charger_id, connection, sleep, call_timeout)
         self._registry = registry
         self._authorization = authorization
+        self._registrations = registrations
         self._heartbeat_interval = heartbeat_interval
         self._now = now
         # Taken by CentralSystem._call() so commands to this charger go out in the order
@@ -78,11 +81,19 @@ class CsmsChargePoint(TimedCallsChargePoint):
     def on_boot_notification(
         self, charge_point_vendor: str, charge_point_model: str, **_: Any
     ) -> call_result.BootNotification:
-        self._registry.record_boot(self.id, vendor=charge_point_vendor, model=charge_point_model)
+        status = self._registrations.status(self.id)
+        if status == RegistrationStatus.accepted:
+            # Only an accepted boot is a boot for the registry: a charger held as Pending
+            # is connected, and not in service (OCPP 1.6 §4.2).
+            self._registry.record_boot(
+                self.id, vendor=charge_point_vendor, model=charge_point_model
+            )
+        # §4.2: Accepted, `interval` is the heartbeat interval; otherwise it is the least
+        # time the charger waits before its next BootNotification. The same value for both.
         return call_result.BootNotification(
             current_time=self._now().isoformat(),
             interval=self._heartbeat_interval,
-            status=RegistrationStatus.accepted,
+            status=status,
         )
 
     @on(Action.heartbeat)

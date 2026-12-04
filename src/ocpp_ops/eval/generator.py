@@ -37,6 +37,7 @@ from ocpp_ops.agent.thresholds import Thresholds
 from ocpp_ops.csms.authorization import AuthorizationList, load_authorization_list
 from ocpp_ops.eval.run import RESULT, VIRTUAL_SECONDS, run_scenario
 from ocpp_ops.eval.world import MESSAGE_LOG
+from ocpp_ops.faults import held_out
 from ocpp_ops.faults.catalog import FAULTS, Fault
 from ocpp_ops.faults.scenario import load_scenario
 from ocpp_ops.faults.spec import Target
@@ -44,7 +45,8 @@ from ocpp_ops.fleet.config import ChargerSpec, Fleet, load_fleet
 from ocpp_ops.fleet.usage import TagPool
 
 DEV_SEED = 20261204  # public: the development set can be generated again by anybody
-HELD_OUT = ("A5", "C6")  # never in a development set
+# The held-out types (faults/held_out.py): never in a development set.
+HELD_OUT = tuple(fault.spec.id for fault in held_out.HELD_OUT)
 # The normal situations that look like a problem, the two monitoring raises first.
 LOOK_ALIKES = ("N2", "N6", "N4", "N5", "N3", "N1")
 # A silent charger hides everything else on it: never paired.
@@ -122,8 +124,6 @@ def slots(set_seed: int, make_up: MakeUp) -> list[Slot]:
         one, other = rng.sample(types, 2)
         if can_share_a_charger(one, other):
             pairs.append((one, other))
-    if make_up.held_out and not set(HELD_OUT) <= set(FAULTS):
-        raise ValueError(f"the held-out types {HELD_OUT} are not in the catalog yet")
     held = [HELD_OUT[n % len(HELD_OUT)] for n in range(make_up.held_out)]
     made = (
         [Slot("single", (fault_id,)) for fault_id in singles]

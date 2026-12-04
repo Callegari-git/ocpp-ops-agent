@@ -15,13 +15,13 @@ from ocpp_ops.faults.catalog import FAULTS
 from ocpp_ops.faults.scenario import load_scenario
 
 # The settings of fleet.yaml that the observation times depend on (a Heartbeat every 30 s,
-# a meter sample every 10 s, ConnectionTimeOut left at 60 s) and its drivers, on 20 chargers.
+# a meter sample every 10 s, ConnectionTimeOut left at 60 s) and its drivers, on 22 chargers.
 FLEET = """
 seed: 1
 heartbeat_interval: 30
 startup_jitter_seconds: 10
 templates:
-  - {id_prefix: T-, vendor: V, model: M, connectors: 2, count: 20, current: AC}
+  - {id_prefix: T-, vendor: V, model: M, connectors: 2, count: 22, current: AC}
 charger_config:
   MeterValueSampleInterval: 10
 usage:
@@ -34,7 +34,7 @@ usage:
 """
 # One of each, on a charger of its own, 60 s after its boot. B5's maintenance window is
 # shortened to 3 minutes so that the run can see it end.
-CHARGER_LEVEL = ("A1", "A2", "A4", "C3", "C4", "N1")
+CHARGER_LEVEL = ("A1", "A2", "A4", "A5", "C3", "C4", "N1")
 PARAMS: dict[str, dict[str, Any]] = {"B5": {"window_minutes": 3}}
 MINUTES = 30
 
@@ -94,7 +94,13 @@ def test_monitoring_raises_each_problem_within_its_observation_time(tmp_path: Pa
         for event in read_incident_log(folder / "incidents.jsonl")
         if event.event == Event.OPENED
     }
+    raised_as = {}
     for fault in faults:
         seen = {opened[incident] for incident in fault["outcome"]["incidents"]["incidents"]}
         assert seen <= FAULTS[fault["fault"]].raises, (fault["fault"], seen)
         assert bool(seen) == (fault["observe_s"] is not None), fault["fault"]
+        raised_as[fault["fault"]] = seen
+    # The two held-out types are raised by the rules written for the others: nothing was
+    # added to monitoring for them.
+    assert "heartbeat late or missing" in raised_as["A5"]
+    assert raised_as["C6"] == {"connector stuck"}

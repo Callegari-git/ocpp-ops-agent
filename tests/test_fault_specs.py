@@ -403,5 +403,5 @@ def test_what_each_problem_raises_is_named_in_the_runbooks_own_words() -> None:
         assert fault.raises <= families, fault_id
         assert bool(fault.raises) == (fault.observe_s is not None), fault_id
     assert [fault_id for fault_id, fault in FAULTS.items() if fault.plays_a_session] == [
-        "B4", "C1", "C2", "C5", "N3", "N4", "N5", "N6",
+        "B4", "C1", "C2", "C5", "N3", "N4", "N5", "N6", "C6",
     ]  # fmt: skip
