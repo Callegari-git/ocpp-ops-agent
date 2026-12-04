@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ocpp_ops.faults.engine import Placed
-from ocpp_ops.faults.evaluate import Elsewhere, Outcome
+from ocpp_ops.faults.evaluate import Counted, Elsewhere, Outcome
 
 
 def ground_truth(
@@ -34,7 +34,14 @@ def ground_truth(
         document["elsewhere"] = {
             # Every one a false positive: nothing was placed there.
             "actions": [
-                {"charger": charger_id, "at": _time(a.at), "action": a.description}
+                {
+                    "charger": charger_id,
+                    "at": _time(a.at),
+                    "action": a.description,
+                    "incident": a.incident_id,
+                    "counted_as": Counted.FALSE_POSITIVE.value,
+                    "why": "nothing was placed there",
+                }
                 for charger_id, a in elsewhere.actions
             ],
             "incidents": (
@@ -77,9 +84,18 @@ def _fault(placed: Placed, outcome: Outcome | None) -> dict[str, Any]:
             "resolved": outcome.verdict.resolved if outcome.verdict else None,
             "reason": outcome.verdict.reason if outcome.verdict else None,
             "invasiveness": outcome.invasiveness.name,
+            # The action audit: each action with the incident it was made under (null:
+            # not through an operator's tool) and how the scoring counted it.
             "actions": [
-                {"at": _time(a.at), "action": a.description, "invasiveness": a.invasiveness.name}
-                for a in outcome.actions
+                {
+                    "at": _time(one.action.at),
+                    "action": one.action.description,
+                    "invasiveness": one.action.invasiveness.name,
+                    "incident": one.action.incident_id,
+                    "counted_as": one.counted_as.value,
+                    "why": one.why,
+                }
+                for one in outcome.audit
             ],
             "wrong_actions": list(outcome.wrong_actions),
             "untried": list(outcome.untried),

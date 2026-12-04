@@ -81,3 +81,6 @@ class Action:
     payload: Mapping[str, Any]
     description: str  # e.g. "Reset Soft", "ChangeConfiguration HeartbeatInterval=30"
     invasiveness: Invasiveness
+    # The incident it was made under, once the run's incident log has been read
+    # (attribution.py). None: no log, or not made through an operator's tool.
+    incident_id: str | None = None
