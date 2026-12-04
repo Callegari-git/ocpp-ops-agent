@@ -105,7 +105,9 @@ DETAILS: Mapping[Event, frozenset[str]] = {
     Event.ACTION_REFUSED: frozenset({"action", "approver"}),
     Event.ACTION_BLOCKED: frozenset({"action", "rule", "reason"}),
     Event.ACTION_APPLIED: frozenset({"action", "parameters", "answer"}),
-    Event.VERIFICATION: frozenset({"checked", "passed", "waited_s"}),
+    # `symptom_present`: whether monitoring still saw the incident's symptom at its last
+    # look, as a fact next to the claim (`passed`).
+    Event.VERIFICATION: frozenset({"checked", "passed", "waited_s", "symptom_present"}),
     Event.ESCALATED: frozenset({"cause", "family", "diagnosis", "usage"}),
     Event.CLOSED: frozenset({"outcome", "summary", "check_again_at", "usage"}),
     Event.REOPENED: frozenset({"reason", "previous_outcome"}),

@@ -387,7 +387,13 @@ def test_incident_history_says_what_was_tried(tmp_path: Path, clock: FakeClock) 
             answer="Accepted",
         )  # fmt: skip
         log.record(
-            incident.id, Event.VERIFICATION, agent, checked="Available", passed=True, waited_s=60
+            incident.id,
+            Event.VERIFICATION,
+            agent,
+            checked="Available",
+            passed=True,
+            waited_s=60,
+            symptom_present=False,
         )
         log.close(incident.id, agent, Closure.RESOLVED, "Available again after a Soft Reset")
         log.reopen(incident.id, "connector 1 Faulted (ConnectorLockFailure)")
