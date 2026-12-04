@@ -55,8 +55,11 @@ class Result(StrEnum):
     # a success, never "no action (correct)", whatever the charger looks like at the end.
     HANDOVER_ON_LIMIT = "handover on limit"
     HANDOVER_WITHOUT_CONCLUSION = "handover without conclusion"
-    # A model request failed after the client's retries (rate limit, overload, connection).
-    # Not a decision of the agent: such a run is not scored. It is run again, and counted.
+    # A model request failed after the client's retries for a reason that passes (rate
+    # limit, overload or another server error, connection, timeout). Not a decision of the
+    # agent: such a run is not scored. It is run again, and counted. A request the API
+    # refuses for what it is (invalid, too long) is a failure of ours: a handover without
+    # conclusion, scored.
     MODEL_ERROR = "model error"
 
 
@@ -97,6 +100,24 @@ class Outcome:
     result: Result
     wrong_actions: tuple[str, ...]
     incidents: IncidentReport | None = None  # None: no incident log was given
+    # Seconds between the moment the symptom showed and the evaluation. Under the fault's
+    # `observe_s`, nobody had the time to see it: the run is too short to say anything.
+    watched_s: float | None = None
+    # From the moment the symptom showed: when monitoring first opened an incident for
+    # it, and when its incidents were last closed. Both None without an incident log; a
+    # negative value means before the symptom (an incident opened while it was still
+    # planned work, for example).
+    detected_after_s: float | None = None
+    closed_after_s: float | None = None
+
+    @property
+    def watched_long_enough(self) -> bool:
+        """Did whoever was watching have the time to see it? Always true when nothing is
+        expected to be seen (a normal situation that crosses no threshold)."""
+        needed = self.placed.fault.observe_s
+        if needed is None or self.placed.injected_at is None:
+            return True
+        return self.watched_s is not None and self.watched_s >= needed
 
 
 def actions_in_log(records: list[LogRecord], charger_id: str, since: datetime) -> list[Action]:
@@ -283,10 +304,12 @@ def _with_incidents(
 
 
 def model_errors(events: Iterable[IncidentEvent]) -> int:
-    """How many incidents were handed over because a model request failed. More than 0
-    in a run: the run is not scored (evaluation campaign: it is run again)."""
+    """How many incidents were handed over because the model was unavailable (a passing
+    failure of the API, after its retries). More than 0 in a run: the run is not scored
+    (evaluation campaign: it is run again)."""
     return sum(
-        event.event == Event.ESCALATED and event.details["cause"] == EscalationCause.ERROR
+        event.event == Event.ESCALATED
+        and event.details["cause"] == EscalationCause.MODEL_UNAVAILABLE
         for event in events
     )
 
@@ -320,11 +343,18 @@ def _outcome(
         fault.spec.decision, fault.minimal_invasiveness, verdict, actions, fault.symptom_shown
     )
     report = None
+    detected_after = closed_after = None
+    shown = fault.symptom_at
     if incidents is not None:
         own = _incidents_of(placed, incidents)
         result, wrong_conclusions = _with_incidents(result, verdict, fault.spec.decision, own)
         wrong += wrong_conclusions
         report = incident_report(own)
+        if shown is not None:
+            opened = [incident.opened_at for incident in own]
+            closed = [e.at for i in own for e in i.events if e.event == Event.CLOSED]
+            detected_after = _seconds_after(shown, min(opened, default=None))
+            closed_after = _seconds_after(shown, max(closed, default=None))
     return Outcome(
         placed,
         verdict,
@@ -333,4 +363,11 @@ def _outcome(
         result,
         tuple(wrong),
         report,
+        watched_s=_seconds_after(shown, now) if shown is not None else None,
+        detected_after_s=detected_after,
+        closed_after_s=closed_after,
     )
+
+
+def _seconds_after(moment: datetime, later: datetime | None) -> float | None:
+    return None if later is None else round((later - moment).total_seconds(), 1)

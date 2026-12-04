@@ -168,16 +168,15 @@ def _engine(*placed: tuple[str, int | None, Mapping[str, str]]) -> FaultEngine:
 
 
 def _show(placed: Placed) -> None:
-    """Make a latent fault's symptom count as shown, the way its own run would."""
+    """Make a fault's symptom count as shown, the way its own run would."""
     fault: Any = placed.fault
     spec_id = fault.spec.id
-    if spec_id == "B4":
-        fault._shown = True
-    elif spec_id == "C1":
-        fault.orphan, fault._resent = 6, True
+    if spec_id == "C1":
+        fault.orphan = 6
     elif spec_id == "C2":
         fault._transaction = type("T", (), {"transaction_id": 9})()
         fault.cause["lost_transaction"] = "9"
+    fault.symptom_at = NOW
     assert placed.fault.symptom_shown
 
 
@@ -248,7 +247,7 @@ async def test_nothing_is_approved_before_the_problem_is_there_or_shows() -> Non
 
     latent = _engine(("B4", 1, {"unlock": "fails"}))
     fault: Any = latent.placed[0].fault
-    fault._shown = False  # its session has not ended yet: nothing to see
+    fault.symptom_at = None  # its session has not ended yet: nothing to see
     assert await _answers(latent, SOFT) == [NO]
 
 
@@ -258,5 +257,5 @@ def test_every_fault_says_what_it_would_approve_with_plain_values() -> None:
     for fault_class in FAULTS.values():
         connector = 1 if fault_class.spec.target.value == "connector" else None
         params = {"id_tag": "T"} if "id_tag" in fault_class.required_params else {}
-        fault: Fault = fault_class("CP_1", connector, params, random.Random(0))
+        fault: Fault = fault_class("CP_1", connector, params, random.Random(0), ManualTime())
         assert fault.approvable("no_such_action", None, {}) is False

@@ -102,7 +102,16 @@ class ModelTurn:
 
 class ModelError(Exception):
     """The model could not be reached or answered with an error, after the client's own
-    retries."""
+    retries.
+
+    `transient`: the failure is the API's, and the same request may well succeed later (a
+    rate limit, an overload, a server error, the connection, a timeout). Otherwise it is
+    the request itself that the API refuses (invalid, too long...): a failure of ours,
+    which trying again would not change."""
+
+    def __init__(self, message: str, transient: bool = False) -> None:
+        super().__init__(message)
+        self.transient = transient
 
 
 class ModelClient(Protocol):

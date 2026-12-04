@@ -1,12 +1,18 @@
 # B5 (docs/faults/catalog.md) for a run of a few minutes in real time: the same problem as
 # b5-left-unavailable.yaml, with a maintenance window of 1 minute instead of 20-60 drawn.
-# The connector goes Unavailable 20 s after the boot; its window ends at 1 min 20 s; from
-# then on it is a connector somebody forgot to put back in service.
+# The connector goes Unavailable 20 s after the boot; its window ends at 1 min 20 s; 30 s
+# later (the demo thresholds' "left out of service", 10 minutes in RB-00) it is a connector
+# somebody forgot to put back in service.
 # Ground truth: which fault is on which charger. Never shown to the agent.
 name: b5-left-unavailable-short-window
 seed: 105
 fleet: ../fleet.yaml
 faults:
   # `at`: seconds after the charger's first accepted boot. `window_minutes`: how long the
-  # booked maintenance lasts.
-  - {fault: B5, charger: NWT-AC-002, connector: 2, at: 20, params: {window_minutes: 1}}
+  # booked maintenance lasts. `after_window_s`: how long after it the connector counts as
+  # forgotten (as --thresholds demo says).
+  - fault: B5
+    charger: NWT-AC-002
+    connector: 2
+    at: 20
+    params: {window_minutes: 1, after_window_s: 30}

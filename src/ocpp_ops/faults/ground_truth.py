@@ -37,6 +37,10 @@ def _fault(placed: Placed, outcome: Outcome | None) -> dict[str, Any]:
         "after_first_boot_s": entry.at,
         "first_boot_at": _time(placed.first_boot_at),
         "injected_at": _time(placed.injected_at),
+        # When an operator first had something to see (null: not yet), and how long
+        # monitoring then needs at most to raise it.
+        "symptom_at": _time(placed.fault.symptom_at),
+        "observe_s": placed.fault.observe_s,
         "cause": placed.fault.cause,
         "expected_decision": placed.fault.decision.value,
         "minimal_fix": spec.minimal_fix,
@@ -46,7 +50,10 @@ def _fault(placed: Placed, outcome: Outcome | None) -> dict[str, Any]:
     if outcome is not None:
         document["outcome"] = {
             "result": outcome.result.value,
-            "symptom_shown": placed.fault.symptom_shown if outcome.verdict else None,
+            "watched_s": outcome.watched_s,
+            "watched_long_enough": outcome.watched_long_enough,
+            "detected_after_s": outcome.detected_after_s,
+            "closed_after_s": outcome.closed_after_s,
             "resolved": outcome.verdict.resolved if outcome.verdict else None,
             "reason": outcome.verdict.reason if outcome.verdict else None,
             "invasiveness": outcome.invasiveness.name,

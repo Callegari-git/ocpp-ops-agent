@@ -184,6 +184,8 @@ def _line(outcome: Outcome) -> dict[str, Any]:
         "charger": entry.charger,
         "connector": entry.connector,
         "result": outcome.result.value,
+        # False: the run ended before monitoring could have raised it. Not a result.
+        "watched_long_enough": outcome.watched_long_enough,
     }
 
 
@@ -299,7 +301,8 @@ def summary(document: dict[str, Any], folder: Path) -> str:
     ]
     for result in document["results"]:
         where = result["charger"] + (f"/{result['connector']}" if result["connector"] else "")
-        lines.append(f"  {result['fault']} on {where}: {result['result']}")
+        short = "" if result["watched_long_enough"] else " (RUN TOO SHORT to say)"
+        lines.append(f"  {result['fault']} on {where}: {result['result']}{short}")
     incidents = document["incidents"]
     lines.append(
         f"  incidents: {incidents['opened']} opened, {incidents['open_at_the_end']} still open"

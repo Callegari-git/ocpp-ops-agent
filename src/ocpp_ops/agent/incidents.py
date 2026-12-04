@@ -80,6 +80,10 @@ class EscalationCause(StrEnum):
     TIME_LIMIT = "time limit"
     MODEL_REFUSAL = "model refusal"
     NO_CONCLUSION = "no conclusion"
+    # A model request failed after its retries. Two kinds (model.ModelError): the API's
+    # own passing failure (rate limit, overload, connection, timeout), or a request the
+    # API will not accept, which is a failure of ours.
+    MODEL_UNAVAILABLE = "model unavailable"
     ERROR = "error"
 
 
