@@ -10,7 +10,8 @@ The verdict of a hypothesis stated on a difference follows the pre-registered wo
   above 0; inconclusive otherwise.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from ocpp_ops.eval.campaign import AGENT, HARD, HYBRID, SCRIPT
 from ocpp_ops.eval.tally import (
@@ -112,7 +113,7 @@ def hypotheses(campaign: Campaign) -> list[tuple[str, str, str]]:
         ("H2", _beats(whole), _h2(whole, script, hybrid)),
         _h3(campaign),
         _h4(script, agent, hybrid),
-        ("H5", "pending", "needs the hand scores of the escalation review"),
+        _h5(campaign.review),
         _h6(agent, hybrid),
         (
             "H7",
@@ -183,3 +184,37 @@ def _h6(agent: Sequence[Run], hybrid: Sequence[Run]) -> tuple[str, str, str]:
         f"model cost per incident: script then agent {number(ours, '${:.4f}')}, "
         f"agent alone {number(theirs, '${:.4f}')}",
     )
+
+
+# The two criteria H5 is about; the third (right symptom) is reported beside them.
+_H5 = ("evidence_cited", "clear_ask")
+
+
+def _h5(review: Mapping[str, Any] | None) -> tuple[str, str, str]:
+    """The agent's escalations score higher than the script's on "evidence cited" and on
+    "clear ask": the share of yes, strictly higher on both. Hand scores of a sample of
+    about 30: no interval was pre-registered for it, so the shares are compared as they
+    are, with their counts. Blinding between the script and the agent is partial (the
+    script writes from templates)."""
+    if review is None:
+        return ("H5", "pending", "needs the hand scores (python -m ocpp_ops.eval.review score)")
+    counts = review["summary"]
+    if "script" not in counts or "agent" not in counts:
+        return ("H5", "no data", "the review has escalations of only one writer")
+
+    def share(writer: str, criterion: str) -> float:
+        one = counts[writer][criterion]
+        return one["yes"] / one["of"]
+
+    higher = all(share("agent", c) > share("script", c) for c in _H5)
+    said = "; ".join(
+        f"{criterion.replace('_', ' ')}: "
+        + ", ".join(
+            f"{writer} {counts[writer][criterion]['yes']}/{counts[writer][criterion]['of']} "
+            f"({share(writer, criterion):.0%})"
+            for writer in ("agent", "script")
+        )
+        for criterion in (*_H5, "right_symptom")
+    )
+    verdict = "supported" if higher else "not supported"
+    return ("H5", verdict, said + "; blinding between script and agent partial (templates)")

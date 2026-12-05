@@ -26,6 +26,8 @@ from ocpp_ops.eval.campaign import AGENT, CAMPAIGN, HYBRID, NO_MODEL, SCRIPT, re
 from ocpp_ops.eval.run import RESULT
 
 DRAWS = 10_000
+# The escalation review joined to its key (eval/review.py): read for H5 when it is there.
+REVIEW = "review.json"
 BOOTSTRAP_SEED = 20261204
 _ARMS = {SCRIPT: "script alone", AGENT: "agent alone", HYBRID: "script then agent"}
 
@@ -74,6 +76,7 @@ class Campaign:
     runs: list[Run]  # usable ones
     unusable: list[str]  # folders whose isolation check failed
     model_errors: Mapping[Column, int]  # runs set aside
+    review: Mapping[str, Any] | None = None  # the scored escalation review, once joined
 
 
 def load(folder: Path) -> Campaign:
@@ -107,6 +110,9 @@ def load(folder: Path) -> Campaign:
         runs,
         unusable,
         model_errors,
+        json.loads(review.read_text(encoding="utf-8"))
+        if (review := folder / REVIEW).exists()
+        else None,
     )
 
 
