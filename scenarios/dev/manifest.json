@@ -1,0 +1,412 @@
+{
+  "set_seed": 20261204,
+  "make_up": {
+    "single": 20,
+    "look-alike": 5,
+    "pair": 5,
+    "held-out": 0
+  },
+  "scenarios": [
+    {
+      "name": "dev-001",
+      "kind": "single",
+      "problems": [
+        "A4"
+      ],
+      "placed": [
+        "A4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-002",
+      "kind": "single",
+      "problems": [
+        "A4"
+      ],
+      "placed": [
+        "A4",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-003",
+      "kind": "single",
+      "problems": [
+        "A2"
+      ],
+      "placed": [
+        "A2",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-004",
+      "kind": "single",
+      "problems": [
+        "B3"
+      ],
+      "placed": [
+        "B3",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-005",
+      "kind": "single",
+      "problems": [
+        "B4"
+      ],
+      "placed": [
+        "B4",
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-006",
+      "kind": "pair",
+      "problems": [
+        "B7",
+        "A1"
+      ],
+      "placed": [
+        "B7",
+        "A1",
+        "N2",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-007",
+      "kind": "single",
+      "problems": [
+        "B1"
+      ],
+      "placed": [
+        "B1",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-008",
+      "kind": "single",
+      "problems": [
+        "B7"
+      ],
+      "placed": [
+        "B7",
+        "N2",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-009",
+      "kind": "single",
+      "problems": [
+        "C4"
+      ],
+      "placed": [
+        "C4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-010",
+      "kind": "pair",
+      "problems": [
+        "C2",
+        "B4"
+      ],
+      "placed": [
+        "C2",
+        "B4"
+      ],
+      "draws": 2,
+      "drawn_again_because": [
+        "draw 1: B4 on VTX-AC-024: jammed, and no 120 s without a session on its charger within 900 s of the symptom: its Reset could not be tried"
+      ]
+    },
+    {
+      "name": "dev-011",
+      "kind": "look-alike",
+      "problems": [
+        "N6"
+      ],
+      "placed": [
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-012",
+      "kind": "single",
+      "problems": [
+        "B4"
+      ],
+      "placed": [
+        "B4",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-013",
+      "kind": "look-alike",
+      "problems": [
+        "N5"
+      ],
+      "placed": [
+        "N5",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-014",
+      "kind": "single",
+      "problems": [
+        "C2"
+      ],
+      "placed": [
+        "C2",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-015",
+      "kind": "pair",
+      "problems": [
+        "B4",
+        "B1"
+      ],
+      "placed": [
+        "B4",
+        "B1",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-016",
+      "kind": "single",
+      "problems": [
+        "B2"
+      ],
+      "placed": [
+        "B2",
+        "N3",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-017",
+      "kind": "look-alike",
+      "problems": [
+        "N3"
+      ],
+      "placed": [
+        "N3",
+        "N4",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-018",
+      "kind": "single",
+      "problems": [
+        "B3"
+      ],
+      "placed": [
+        "B3",
+        "N6",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-019",
+      "kind": "single",
+      "problems": [
+        "B5"
+      ],
+      "placed": [
+        "B5",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-020",
+      "kind": "single",
+      "problems": [
+        "C4"
+      ],
+      "placed": [
+        "C4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-021",
+      "kind": "single",
+      "problems": [
+        "C1"
+      ],
+      "placed": [
+        "C1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-022",
+      "kind": "pair",
+      "problems": [
+        "B7",
+        "C2"
+      ],
+      "placed": [
+        "B7",
+        "C2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-023",
+      "kind": "pair",
+      "problems": [
+        "C5",
+        "A1"
+      ],
+      "placed": [
+        "C5",
+        "A1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-024",
+      "kind": "look-alike",
+      "problems": [
+        "N2"
+      ],
+      "placed": [
+        "N2",
+        "N5",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-025",
+      "kind": "look-alike",
+      "problems": [
+        "N4"
+      ],
+      "placed": [
+        "N4",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-026",
+      "kind": "single",
+      "problems": [
+        "C5"
+      ],
+      "placed": [
+        "C5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-027",
+      "kind": "single",
+      "problems": [
+        "C3"
+      ],
+      "placed": [
+        "C3",
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-028",
+      "kind": "single",
+      "problems": [
+        "C1"
+      ],
+      "placed": [
+        "C1",
+        "N6",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-029",
+      "kind": "single",
+      "problems": [
+        "C3"
+      ],
+      "placed": [
+        "C3",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "dev-030",
+      "kind": "single",
+      "problems": [
+        "A1"
+      ],
+      "placed": [
+        "A1",
+        "N5",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    }
+  ]
+}

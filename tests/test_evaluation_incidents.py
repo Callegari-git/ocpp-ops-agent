@@ -6,15 +6,17 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from agent_helpers import Desk, work_incident
-from fake_model import ScriptedModel, Step
-from fakes import CsmsHarness, FakeClock
+from fake_model import ScriptedModel, Step, error
+from fakes import CsmsHarness
 from fault_helpers import DEFAULT_SHEET, INJECT_AT, faulty
-from manual_time import ManualTime
 from ocpp_ops.agent.incidents import (
     Closure,
     EscalationCause,
     Event,
+    Incident,
     IncidentLog,
     Symptom,
     read_incident_log,
@@ -22,10 +24,20 @@ from ocpp_ops.agent.incidents import (
 from ocpp_ops.agent.loop import Limits
 from ocpp_ops.agent.model import Stop
 from ocpp_ops.charger.charger import VirtualCharger
+from ocpp_ops.faults.catalog import Verdict
 from ocpp_ops.faults.engine import FaultEngine
-from ocpp_ops.faults.evaluate import Outcome, Result, evaluate, incident_report
+from ocpp_ops.faults.evaluate import (
+    Outcome,
+    Result,
+    _with_incidents,
+    evaluate,
+    incident_report,
+    model_errors,
+)
 from ocpp_ops.faults.ground_truth import ground_truth
 from ocpp_ops.faults.scenario import FaultEntry
+from ocpp_ops.faults.spec import Decision
+from ocpp_ops.virtual_time import FakeClock, ManualTime
 from sim import read_log
 
 INC = "$INCIDENT"
@@ -158,6 +170,35 @@ async def test_a_refusal_is_a_handover_without_conclusion(
         assert outcome.incidents is not None and outcome.incidents.handover == "model refusal"
 
 
+async def test_a_failed_model_request_is_a_model_error_not_a_handover(
+    time: ManualTime, sim_csms: CsmsHarness, tmp_path: Path
+) -> None:
+    """The API gave up after its retries (a rate limit, an overload, the connection): no
+    decision of the agent's. Its own result, which a campaign does not score."""
+    model = ScriptedModel(LOOK, error("RateLimitError: 429", transient=True))
+    async with faulty(time, sim_csms, B1) as (charger, engine):
+        desk, incident = await work_incident(time, sim_csms, charger, engine, tmp_path, model, 1)
+        outcome = _outcome(desk, charger, engine)
+        assert outcome.result == Result.MODEL_ERROR
+        assert outcome.incidents is not None
+        assert outcome.incidents.handover == "model unavailable"
+        assert model_errors(incident.events) == 1
+
+
+async def test_a_request_the_api_refuses_stays_a_scored_handover(
+    time: ManualTime, sim_csms: CsmsHarness, tmp_path: Path
+) -> None:
+    """A request the API will not accept (invalid, too long) is a failure of our system,
+    not of the API: a handover without conclusion, counted like any other."""
+    model = ScriptedModel(LOOK, error("BadRequestError: prompt is too long"))
+    async with faulty(time, sim_csms, B1) as (charger, engine):
+        desk, incident = await work_incident(time, sim_csms, charger, engine, tmp_path, model, 1)
+        outcome = _outcome(desk, charger, engine)
+        assert outcome.result == Result.HANDOVER_WITHOUT_CONCLUSION
+        assert outcome.incidents is not None and outcome.incidents.handover == "error"
+        assert model_errors(incident.events) == 0
+
+
 async def test_closed_as_resolved_while_it_is_not_is_a_wrong_conclusion(
     time: ManualTime, sim_csms: CsmsHarness, tmp_path: Path
 ) -> None:
@@ -173,6 +214,140 @@ async def test_closed_as_resolved_while_it_is_not_is_a_wrong_conclusion(
         assert outcome.wrong_actions == (
             f"{incident.id} closed as resolved, but: connector 1 still Faulted",
         )
+
+
+def _fixed_and_closed(log: IncidentLog, actor: str, verified: bool) -> Incident:
+    """An incident where a value was restored and closed as resolved; with `verified`,
+    after a read of the charger and a verification while the symptom was gone."""
+    incident = log.open(("CP_1", None, Symptom.HEARTBEAT), "late", {}, "a rule")
+    change = {"key": "HeartbeatInterval", "value": "42"}
+    log.record(incident.id, Event.ACTION_APPLIED, actor, action="change_configuration",
+               parameters=change, answer="Accepted")  # fmt: skip
+    if verified:
+        log.record(incident.id, Event.EVIDENCE_READ, actor, tool="get_charger",
+                   arguments={"charger_id": "CP_1"}, shown="")  # fmt: skip
+    log.record(incident.id, Event.VERIFICATION, actor, checked="Heartbeats", passed=True,
+               waited_s=85, symptom_present=not verified)  # fmt: skip
+    log.close(incident.id, actor, Closure.RESOLVED, "restored")
+    return incident
+
+
+def _wrong_conclusions(incident: Incident) -> list[str]:
+    """Of an incident whose problem is still there when the run is evaluated."""
+    still_there = Verdict(False, "HeartbeatInterval is 0")
+    _, wrong = _with_incidents(Result.NOT_RESOLVED, still_there, Decision.FIX, [incident])
+    return wrong
+
+
+WORKERS = pytest.mark.parametrize(
+    ("actor", "cause"),
+    [
+        ("script", EscalationCause.RECURRENCE),
+        ("agent:claude-haiku-5-5", EscalationCause.TURN_LIMIT),
+    ],
+    ids=["script", "agent"],
+)
+
+
+@WORKERS
+def test_a_verified_resolved_withdrawn_by_a_handover_is_not_a_wrong_conclusion(
+    tmp_path: Path, actor: str, cause: EscalationCause
+) -> None:
+    """The fix was in place and checked; a boot undid it; the incident came back and was
+    handed over. One rule, whoever worked it: the script as the agent."""
+    with IncidentLog(tmp_path / "incidents.jsonl", FakeClock()) as log:
+        incident = _fixed_and_closed(log, actor, verified=True)
+        # Closed as resolved and the problem is there: a wrong conclusion...
+        assert _wrong_conclusions(incident) == [
+            f"{incident.id} closed as resolved, but: HeartbeatInterval is 0"
+        ]
+        # ... and still one when the detector alone reopens it: nobody said otherwise.
+        log.reopen(incident.id, "late again")
+        assert len(_wrong_conclusions(incident)) == 1
+        # Handed over: "resolved" is withdrawn. A handover, not a wrong conclusion on top.
+        log.hand_over(incident.id, actor, cause, "it came back")
+        assert _wrong_conclusions(incident) == []
+
+
+@WORKERS
+def test_an_unverified_resolved_stays_a_wrong_conclusion_after_a_handover(
+    tmp_path: Path, actor: str, cause: EscalationCause
+) -> None:
+    """No read of the charger after the fix, and monitoring still saw the symptom when
+    the verification was claimed: handing the incident over later does not undo that."""
+    with IncidentLog(tmp_path / "incidents.jsonl", FakeClock()) as log:
+        incident = _fixed_and_closed(log, actor, verified=False)
+        log.reopen(incident.id, "late again")
+        log.hand_over(incident.id, actor, cause, "it came back")
+        assert _wrong_conclusions(incident) == [
+            f"{incident.id} closed as resolved with no check showing the fix in place, "
+            "then handed over, but: HeartbeatInterval is 0"
+        ]
+
+
+def _neighbour_closed(log: IncidentLog, connector_id: int, symptom_present: bool) -> Incident:
+    """Late meter values on a connector, seen back by themselves: nothing done, a
+    verification recorded, closed as resolved."""
+    incident = log.open(("CP_1", connector_id, Symptom.METER), "no values", {}, "a rule")
+    log.record(incident.id, Event.VERIFICATION, "script", checked="MeterValues", passed=True,
+               waited_s=20, symptom_present=symptom_present)  # fmt: skip
+    log.close(incident.id, "script", Closure.RESOLVED, "the values are back")
+    return incident
+
+
+def test_a_neighbour_s_symptom_seen_gone_is_not_a_wrong_conclusion(tmp_path: Path) -> None:
+    """A lost answer on connector 1 delays the meter samples of connector 2. That incident
+    is the problem's too, but its "resolved" only says the samples are back: with
+    monitoring no longer seeing them missing, it is right, although the cause is still
+    there. The cause is judged on the problem's own incident: the same closure there, or
+    on a problem of the charger as a whole, stays a wrong conclusion."""
+    still_there = Verdict(False, "transaction 7 still active")
+
+    def wrong(incident: Incident, placed_on: int | None) -> list[str]:
+        return _with_incidents(
+            Result.NOT_RESOLVED, still_there, Decision.FIX, [incident], placed_on
+        )[1]
+
+    with IncidentLog(tmp_path / "incidents.jsonl", FakeClock()) as log:
+        gone = _neighbour_closed(log, 2, symptom_present=False)
+        assert wrong(gone, 1) == []
+        # On the problem's own connector, or for a problem of the whole charger (missing
+        # meter values on whichever connector charges are its own symptom): judged.
+        said = [f"{gone.id} closed as resolved, but: transaction 7 still active"]
+        assert wrong(gone, 2) == said and wrong(gone, None) == said
+        # Monitoring still saw the symptom when it was called gone: a claim, as anywhere.
+        claimed = _neighbour_closed(log, 3, symptom_present=True)
+        assert wrong(claimed, 1) == [
+            f"{claimed.id} closed as resolved, but: transaction 7 still active"
+        ]
+        # A verification from before the last action says nothing about what followed.
+        acted = log.open(("CP_1", 4, Symptom.METER), "no values", {}, "a rule")
+        log.record(acted.id, Event.VERIFICATION, "script", checked="MeterValues",
+                   passed=True, waited_s=20, symptom_present=False)  # fmt: skip
+        log.record(acted.id, Event.ACTION_APPLIED, "script", action="unlock_connector",
+                   parameters={"connector_id": 4}, answer="Unlocked")  # fmt: skip
+        log.close(acted.id, "script", Closure.RESOLVED, "unlocked")
+        assert len(wrong(acted, 1)) == 1
+
+
+@pytest.mark.parametrize("missing", ["the read", "the symptom gone", "the fix"])
+def test_what_makes_a_resolved_closure_a_verified_one(tmp_path: Path, missing: str) -> None:
+    """All three: an action, then a read of the charger's state, then a verification
+    passed while monitoring no longer saw the symptom."""
+    actor = "script"
+    with IncidentLog(tmp_path / "incidents.jsonl", FakeClock()) as log:
+        incident = log.open(("CP_1", None, Symptom.HEARTBEAT), "late", {}, "a rule")
+        if missing != "the fix":
+            log.record(incident.id, Event.ACTION_APPLIED, actor, action="reset",
+                       parameters={"type": "Soft"}, answer="Accepted")  # fmt: skip
+        tool = "read_runbook" if missing == "the read" else "get_charger"
+        log.record(incident.id, Event.EVIDENCE_READ, actor, tool=tool, arguments={}, shown="")
+        log.record(incident.id, Event.VERIFICATION, actor, checked="x", passed=True,
+                   waited_s=60, symptom_present=missing == "the symptom gone")  # fmt: skip
+        log.close(incident.id, actor, Closure.RESOLVED, "done")
+        log.reopen(incident.id, "back")
+        log.hand_over(incident.id, actor, EscalationCause.RECURRENCE, "it came back")
+        assert len(_wrong_conclusions(incident)) == 1
 
 
 async def test_process_blocks_are_counted_apart_from_safety_blocks(

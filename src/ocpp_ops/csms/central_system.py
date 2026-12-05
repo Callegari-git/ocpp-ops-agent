@@ -1,5 +1,8 @@
 """The Central System: serves charger connections and sends commands to chargers."""
 
+import hashlib
+import random
+import uuid
 from datetime import timedelta
 from typing import Any
 
@@ -32,8 +35,19 @@ from ocpp_ops.csms.escalation import Escalation, EscalationFamily, escalation_re
 from ocpp_ops.csms.handlers import CsmsChargePoint
 from ocpp_ops.csms.maintenance import MaintenanceSchedule
 from ocpp_ops.csms.reconciliation import reconciliation_record
+from ocpp_ops.csms.registration import Registrations
 from ocpp_ops.csms.registry import ConfigurationKey, FinishedTransaction, Registry
 from ocpp_ops.message_log import Connection, LoggingConnection, MessageLog, describe_close
+from ocpp_ops.timed_calls import seeded_message_id
+
+
+def command_id_seed(seed: int, charger_id: str) -> int:
+    """The seed of the ids of the commands sent to one charger, like charger_seed()
+    (fleet/launcher.py). One stream per charger, not one for the CSMS: with a shared
+    stream, a command to one charger would shift the ids of every later command to the
+    others."""
+    digest = hashlib.sha256(f"{seed}/csms/{charger_id}".encode()).digest()
+    return int.from_bytes(digest[:8], "big")
 
 
 class CentralSystem:
@@ -56,9 +70,14 @@ class CentralSystem:
         sleep: Sleep,
         authorization: AuthorizationList,
         call_timeout: float = 30.0,
+        command_id_seed: int | None = None,
     ) -> None:
         """`now` and `sleep`: the clock, injected like the charger's. A command's wait for
-        its answer is a sleep of `call_timeout` on it (timed_calls.py)."""
+        its answer is a sleep of `call_timeout` on it (timed_calls.py).
+
+        `command_id_seed`: with a seed (a simulated fleet's), the message ids of our
+        commands are drawn from it, so the same seed gives the same log. None: random ids
+        (uuid4), for a CSMS that serves real chargers and may be restarted."""
         self.registry = registry
         self._authorization = authorization
         self._log = log
@@ -66,14 +85,24 @@ class CentralSystem:
         self._now = now
         self._sleep = sleep
         self._call_timeout = call_timeout
+        self._command_id_seed = command_id_seed
+        # One id stream per charger, kept for the life of the CSMS (not of a connection:
+        # a charger that reconnects must not get the same ids again).
+        self._command_ids: dict[str, random.Random] = {}
         # The live session for each charger id: where commands are sent.
         self._charge_points: dict[str, CsmsChargePoint] = {}
         # Planned maintenance, readable by operators (and the week-3 agent).
         self.maintenance = MaintenanceSchedule()
+        # Chargers the back office has not accepted yet: their boot is answered Pending.
+        self.registrations = Registrations(now)
         # Commands sent (or waiting for their turn) and not answered yet. For virtual-time
         # tests: such a command has an answer timer asleep on the injected clock, and time
         # must not move as if everybody were at rest.
         self.commands_in_flight = 0
+        # The message id of the command each charger has not answered yet (one at a time
+        # per charger). For runs on virtual time, which must tell an answer that is on its
+        # way from one that will never come (a fault dropped the command).
+        self.pending_commands: dict[str, str] = {}
 
     async def handle_connection(self, connection: Connection, charger_id: str) -> None:
         """Serve one charger from connect to disconnect."""
@@ -88,6 +117,7 @@ class CentralSystem:
             logging_connection,
             self.registry,
             self._authorization,
+            self.registrations,
             self._heartbeat_interval,
             self._now,
             self._sleep,
@@ -190,6 +220,15 @@ class CentralSystem:
         self._log.write(escalation_record(escalation))
         return escalation
 
+    def _new_command_id(self, charger_id: str) -> str:
+        if self._command_id_seed is None:
+            return str(uuid.uuid4())
+        rng = self._command_ids.get(charger_id)
+        if rng is None:
+            rng = random.Random(command_id_seed(self._command_id_seed, charger_id))
+            self._command_ids[charger_id] = rng
+        return seeded_message_id(rng)
+
     async def _call(self, charger_id: str, request: Any) -> Any:
         """Send one CALL and return the charger's response payload, or raise a CommandError."""
         charge_point = self._charge_points.get(charger_id)
@@ -202,7 +241,12 @@ class CentralSystem:
             # when one payload takes longer to validate (see CsmsChargePoint.command_lock).
             async with charge_point.command_lock:
                 # A CALLERROR raises; the wait for the answer runs on our clock.
-                response = await charge_point.timed_call(request)
+                # The id is drawn once the lock is ours: ids follow the sending order.
+                command_id = self.pending_commands[charger_id] = self._new_command_id(charger_id)
+                try:
+                    response = await charge_point.timed_call(request, unique_id=command_id)
+                finally:
+                    del self.pending_commands[charger_id]
         except TimeoutError as error:
             raise CommandTimeoutError(charger_id, action, self._call_timeout) from error
         except ConnectionClosed as error:

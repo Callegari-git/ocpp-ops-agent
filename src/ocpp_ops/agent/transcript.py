@@ -77,14 +77,19 @@ class Transcript:
         sent: Sequence[Mapping[str, Any]],
         reply: ModelTurn | None,
         cost_usd: float,
+        latency_s: float,
         error: str | None = None,
     ) -> None:
-        """`reply` is None when the request failed (`error` says how)."""
+        """`reply` is None when the request failed (`error` says how). `latency_s`: how
+        long the request took in *real* seconds, retries included. The only value here
+        that is not on the run's clock: on a virtual clock a turn costs a fixed time, and
+        this says what it really took."""
         line: dict[str, Any] = {
             "kind": "request",
             "at": at.isoformat(),
             "incident_id": incident_id,
             "turn": turn,
+            "latency_s": round(latency_s, 3),
             "sent": list(sent),
         }
         if reply is None:

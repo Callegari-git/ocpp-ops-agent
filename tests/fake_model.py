@@ -125,5 +125,6 @@ def _fill(arguments: Mapping[str, Any], incident_id: str) -> dict[str, Any]:
     return {key: incident_id if value == "$INCIDENT" else value for key, value in arguments.items()}
 
 
-def error(message: str = "connection reset") -> ModelError:
-    return ModelError(message)
+def error(message: str = "connection reset", transient: bool = False) -> ModelError:
+    """A model request that failed. `transient`: for a reason that passes (see ModelError)."""
+    return ModelError(message, transient)

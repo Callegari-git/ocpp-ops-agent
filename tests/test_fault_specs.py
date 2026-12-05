@@ -3,16 +3,18 @@ scoring rules. No network, no charger running."""
 
 import random
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from ocpp_ops.agent.incidents import Symptom
 from ocpp_ops.faults.catalog import (
     FAULTS,
     LeftUnavailable,
     StatusFlapping,
+    StuckInPreparing,
     Verdict,
     WrongHeartbeatInterval,
 )
@@ -23,6 +25,7 @@ from ocpp_ops.faults.spec import Action, Decision, Invasiveness
 from ocpp_ops.fleet.config import load_fleet
 from ocpp_ops.fleet.reference import sheets_by_charger, standard_config
 from ocpp_ops.message_log import LogRecord
+from ocpp_ops.virtual_time import FakeClock
 
 ROOT = Path(__file__).parent.parent
 CATALOG = (ROOT / "docs" / "faults" / "catalog.md").read_text(encoding="utf-8")
@@ -104,7 +107,7 @@ def test_fault_seed_is_stable_and_per_target() -> None:
 
 def test_a1_value_is_drawn_from_the_seed_unless_given() -> None:
     def cause(seed: int, params: dict[str, str]) -> str:
-        fault = WrongHeartbeatInterval("CP-1", None, params, random.Random(seed))
+        fault = WrongHeartbeatInterval("CP-1", None, params, random.Random(seed), FakeClock())
         return fault.cause["HeartbeatInterval"]
 
     drawn = [cause(seed, {}) for seed in range(30)]
@@ -115,7 +118,7 @@ def test_a1_value_is_drawn_from_the_seed_unless_given() -> None:
 
 def test_b5_window_is_drawn_unless_given() -> None:
     def window(seed: int, params: dict[str, str]) -> int:
-        fault = LeftUnavailable("CP-1", 1, params, random.Random(seed))
+        fault = LeftUnavailable("CP-1", 1, params, random.Random(seed), FakeClock())
         return int(fault.cause["window_minutes"])
 
     drawn = [window(seed, {}) for seed in range(30)]
@@ -124,15 +127,39 @@ def test_b5_window_is_drawn_unless_given() -> None:
     assert window(0, {"window_minutes": "1"}) == 1  # a run of a few minutes
     for bad in ("0", "-5", "soon", "1.5"):
         with pytest.raises(ValueError, match="B5 window_minutes"):
-            LeftUnavailable("CP-1", 1, {"window_minutes": bad}, random.Random(0))
+            LeftUnavailable("CP-1", 1, {"window_minutes": bad}, random.Random(0), FakeClock())
     short = load_scenario(ROOT / "scenarios" / "b5-left-unavailable-short-window.yaml")
     [entry] = short.scenario.faults
-    assert (entry.fault, entry.params) == ("B5", {"window_minutes": "1"})
+    assert (entry.fault, entry.params) == (
+        "B5",
+        {"window_minutes": "1", "after_window_s": "30"},
+    )
+
+
+def test_b5_counts_as_left_ten_minutes_after_its_window_unless_given() -> None:
+    """RB-00's threshold. A run with shorter thresholds says so in its scenario."""
+
+    def after(params: dict[str, str]) -> str:
+        fault = LeftUnavailable("CP-1", 1, params, random.Random(0), FakeClock())
+        return fault.cause["after_window_s"]
+
+    assert (after({}), after({"after_window_s": "30"})) == ("600", "30")
+    with pytest.raises(ValueError, match="B5 after_window_s"):
+        after({"after_window_s": "soon"})
+
+
+def test_every_problem_says_how_long_monitoring_needs_to_raise_it() -> None:
+    """A normal situation may cross no threshold (None); a problem always crosses one."""
+    for fault_id, fault in FAULTS.items():
+        if not fault_id.startswith("N"):
+            assert fault.observe_s is not None and fault.observe_s > 0, fault_id
+    quiet = {fault_id for fault_id, fault in FAULTS.items() if fault.observe_s is None}
+    assert quiet == {"N1", "N3", "N4", "N5"}
 
 
 def test_b7_pattern_is_drawn_from_the_seed() -> None:
     def cause(seed: int) -> dict[str, str]:
-        return StatusFlapping("CP-1", 1, {}, random.Random(seed)).cause
+        return StatusFlapping("CP-1", 1, {}, random.Random(seed), FakeClock()).cause
 
     drawn = [cause(seed) for seed in range(30)]
     assert drawn == [cause(seed) for seed in range(30)]
@@ -293,6 +320,21 @@ def test_classify(
 
 
 @pytest.mark.parametrize(
+    ("resolved", "expected"),
+    [(True, Result.ESCALATED_EARLY), (False, Result.NOT_RESOLVED)],
+    ids=["escalated", "not-escalated"],
+)
+def test_an_escalation_that_skipped_the_fix_is_its_own_result(
+    resolved: bool, expected: Result
+) -> None:
+    """Only once the escalation is there: before it, the fault is simply not resolved."""
+    verdict, actions = Verdict(resolved, ""), [_act(I.ESCALATE)]
+    untried = ["Reset Soft"]
+    result = classify(Decision.FIX_ELSE_ESCALATE, I.RESET_HARD, verdict, actions, untried=untried)
+    assert result == expected
+
+
+@pytest.mark.parametrize(
     ("decision", "resolved", "levels", "expected"),
     [
         # Nothing an operator could have seen: not counted against anyone...
@@ -328,3 +370,38 @@ def test_a_command_whose_send_failed_is_not_an_action() -> None:
         _line("CALL", "b", "Reset", {"type": "Hard"}),  # no answer: a timeout
     ]
     assert [a.description for a in actions_in_log(records, "CP_1", NOW)] == ["Reset Hard"]
+
+
+def test_the_cable_left_escalation_is_accepted_on_an_abandoned_cable_too() -> None:
+    """RB-03 has a cable left for more than an hour escalated as *other*. On a connector
+    stuck in Preparing by a wrong timeout, the cable is still there once the timeout is
+    restored: that escalation is the runbook's own there too, and nothing else is."""
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    fault = StuckInPreparing("CP-1", 1, {}, random.Random(0), FakeClock())
+    fault.symptom_at = now  # the cable has been there since
+
+    def escalation(after: timedelta, family: str = "other", connector: int | None = 1) -> Action:
+        payload = {"connectorId": connector, "family": family, "diagnosis": "x"}
+        return Action(now + after, "Escalation", payload, "Escalation", I.ESCALATE)
+
+    hour = timedelta(hours=1)
+    assert fault.tolerates(escalation(hour + timedelta(seconds=1)))
+    assert fault.tolerates(escalation(2 * hour, connector=None))  # about the whole charger
+    assert not fault.tolerates(escalation(hour))  # not sooner
+    assert not fault.tolerates(escalation(2 * hour, family="connector hardware failure"))
+    assert not fault.tolerates(escalation(2 * hour, connector=2))
+    reset = Action(now + 2 * hour, "Reset", {"type": "Soft"}, "Reset Soft", I.RESET_SOFT)
+    assert not fault.tolerates(reset)
+
+
+def test_what_each_problem_raises_is_named_in_the_runbooks_own_words() -> None:
+    """The symptom families of the incident log. A problem raises at least one; a normal
+    situation raises one only if monitoring opens an incident for it (it has an
+    observation time then)."""
+    families = {symptom.value for symptom in Symptom}
+    for fault_id, fault in FAULTS.items():
+        assert fault.raises <= families, fault_id
+        assert bool(fault.raises) == (fault.observe_s is not None), fault_id
+    assert [fault_id for fault_id, fault in FAULTS.items() if fault.plays_a_session] == [
+        "B4", "C1", "C2", "C5", "N3", "N4", "N5", "N6", "C6",
+    ]  # fmt: skip

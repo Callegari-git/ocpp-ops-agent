@@ -164,6 +164,8 @@ async def run_embedded(
             now=utc_now,
             sleep=asyncio.sleep,
             authorization=authorization,
+            # Part of the seeded run, like the chargers' own message ids.
+            command_id_seed=fleet.seed,
         )
         engine = None
         if scenario is not None:
@@ -173,6 +175,7 @@ async def run_embedded(
                 now=utc_now,
                 sleep=asyncio.sleep,
                 maintenance=central_system.maintenance,
+                registrations=central_system.registrations,
             )
         server = await start_server(central_system, "127.0.0.1", port)
         async with server:

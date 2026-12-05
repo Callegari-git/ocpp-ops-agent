@@ -3,8 +3,8 @@ from pathlib import Path
 
 import pytest
 
-from fakes import CsmsHarness, FakeClock, running_csms
-from manual_time import ManualTime
+from fakes import CsmsHarness, running_csms
+from ocpp_ops.virtual_time import FakeClock, ManualTime
 
 # Dumps every stack and exits if the whole run hangs (see session_watchdog.py).
 pytest_plugins = ["session_watchdog"]

@@ -13,13 +13,13 @@ from ocpp.v16.enums import ChargePointStatus as S
 from pydantic import ValidationError
 from websockets.exceptions import ConnectionClosed
 
-from fakes import ACCEPTED_TAG, CsmsHarness, FakeClock, wait_until
-from manual_time import ManualTime
+from fakes import ACCEPTED_TAG, CsmsHarness, wait_until
 from ocpp_ops.charger.charger import LockCondition, SessionError, VirtualCharger
 from ocpp_ops.charger.meter import EnergyMeter
 from ocpp_ops.csms.maintenance import MaintenanceSchedule, MaintenanceWindow
 from ocpp_ops.csms.registry import MeterReading, Registry, UnknownTransactionError
 from ocpp_ops.message_log import Direction, Frame
+from ocpp_ops.virtual_time import FakeClock, ManualTime
 from session_helpers import IDLE, boot, calls, charger_state, settle, start_session
 from sim import REBOOT_DELAY, asleep, make_charger, read_log, running
 

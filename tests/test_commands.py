@@ -1,14 +1,23 @@
 """Outbound commands (CSMS -> charger) against a fake charger over a real WebSocket."""
 
 import asyncio
+import itertools
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
 from ocpp.v16.enums import AvailabilityType, ConfigurationStatus, ResetStatus, ResetType
 from websockets.asyncio.client import connect
 
-from fakes import OCPP16, CsmsHarness, fake_charger, hold_validation, wait_until
+from fakes import (
+    OCPP16,
+    CsmsHarness,
+    fake_charger,
+    hold_validation,
+    running_csms,
+    wait_until,
+)
 from ocpp_ops.csms.commands import (
     ChargerCallError,
     ChargerNotConnectedError,
@@ -16,7 +25,8 @@ from ocpp_ops.csms.commands import (
 )
 from ocpp_ops.csms.handlers import CsmsChargePoint
 from ocpp_ops.csms.registry import ChargerState, ConfigurationKey
-from ocpp_ops.message_log import LogRecord
+from ocpp_ops.message_log import LogRecord, read_log
+from ocpp_ops.virtual_time import FakeClock
 
 
 def _charger(csms: CsmsHarness, charger_id: str = "CP_1") -> ChargerState:
@@ -292,3 +302,75 @@ async def test_an_answer_sent_just_before_a_close_is_not_lost(
     ]
     assert records[-1].message_type == "DISCONNECTED"
     assert records[-1].payload["reason"] == "clean"  # the charger's own close, not an error
+
+
+# --- Command ids -------------------------------------------------------------------
+
+_LOG_NUMBERS = itertools.count()
+
+
+async def _command_ids(
+    tmp_path: Path, seed: int | None, sent_to: list[str], reconnect_after: int | None = None
+) -> dict[str, list[str]]:
+    """A CSMS with this seed sends one GetConfiguration to each charger of `sent_to`, in
+    that order. Returns the message ids it used, per charger, read from its log.
+    `reconnect_after`: CP_1 drops its connection and comes back after that many commands."""
+    path = tmp_path / f"csms-{next(_LOG_NUMBERS)}.jsonl"  # one log per CSMS
+    split = len(sent_to) if reconnect_after is None else reconnect_after
+    async with (
+        running_csms(FakeClock(), path, command_id_seed=seed) as csms,
+        fake_charger(csms.url, "CP_2") as cp_2,
+    ):
+        await cp_2.boot()
+        for batch in (sent_to[:split], sent_to[split:]):  # CP_1 connects anew for each
+            async with fake_charger(csms.url, "CP_1") as cp_1:
+                await cp_1.boot()
+                for charger_id in batch:
+                    await csms.central_system.get_configuration(charger_id)
+            await wait_until(lambda: not _charger(csms, "CP_1").connected)
+    ids: dict[str, list[str]] = {"CP_1": [], "CP_2": []}
+    for record in read_log(path):
+        if (record.direction, record.message_type) == ("out", "CALL"):
+            assert record.message_id is not None
+            ids[record.charger_id].append(record.message_id)
+    return ids
+
+
+async def test_the_same_seed_gives_the_same_command_ids(tmp_path: Path) -> None:
+    """The CSMS's own message ids are part of a seeded run, like the chargers'."""
+    one = await _command_ids(tmp_path, 7, ["CP_1", "CP_1", "CP_2"])
+    again = await _command_ids(tmp_path, 7, ["CP_1", "CP_1", "CP_2"])
+    other_seed = await _command_ids(tmp_path, 8, ["CP_1", "CP_1", "CP_2"])
+
+    assert one == again
+    everything = one["CP_1"] + one["CP_2"]
+    assert len(set(everything)) == 3  # no id used twice, across chargers either
+    assert set(everything).isdisjoint(other_seed["CP_1"] + other_seed["CP_2"])
+
+
+async def test_command_ids_of_a_charger_do_not_depend_on_the_other_chargers(
+    tmp_path: Path,
+) -> None:
+    """One id stream per charger: commands to CP_2 in between shift nothing for CP_1."""
+    alone = await _command_ids(tmp_path, 7, ["CP_1", "CP_1", "CP_1"])
+    mixed = await _command_ids(tmp_path, 7, ["CP_2", "CP_1", "CP_2", "CP_1", "CP_2", "CP_1"])
+
+    assert mixed["CP_1"] == alone["CP_1"]
+
+
+async def test_command_ids_are_not_used_again_after_a_reconnect(tmp_path: Path) -> None:
+    """The stream belongs to the charger, not to a connection: the evaluation matches a
+    command and its SEND_FAILED line by id over the whole log."""
+    straight = await _command_ids(tmp_path, 7, ["CP_1", "CP_1"])
+    reconnected = await _command_ids(tmp_path, 7, ["CP_1", "CP_1"], reconnect_after=1)
+
+    assert reconnected["CP_1"] == straight["CP_1"]
+    assert len(set(reconnected["CP_1"])) == 2
+
+
+async def test_without_a_seed_command_ids_are_random(tmp_path: Path) -> None:
+    """A CSMS for real chargers (no seed) must not send the same ids after a restart."""
+    one = await _command_ids(tmp_path, None, ["CP_1"])
+    again = await _command_ids(tmp_path, None, ["CP_1"])
+
+    assert one["CP_1"] != again["CP_1"]

@@ -11,7 +11,6 @@ from ocpp.v16.enums import AuthorizationStatus, Reason
 from ocpp.v16.enums import ChargePointErrorCode as E
 from ocpp.v16.enums import ChargePointStatus as S
 
-from fakes import FakeClock
 from ocpp_ops.agent.incidents import Closure, Event, IncidentLog, Symptom
 from ocpp_ops.agent.views import (
     MAX_MESSAGES,
@@ -40,6 +39,7 @@ from ocpp_ops.fleet.config import ChargerSpec
 from ocpp_ops.fleet.reference import standard_sheet
 from ocpp_ops.fleet.status_rows import rows_from_registry
 from ocpp_ops.message_log import LogRecord
+from ocpp_ops.virtual_time import FakeClock
 
 RUNBOOKS = Path(__file__).parent.parent / "docs" / "runbooks"
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
@@ -301,6 +301,38 @@ def test_transaction_view_with_the_last_samples(clock: FakeClock) -> None:
     assert transaction_view(registry.get("CP_1"), records, connector_id=1)["finished"] == []
 
 
+@pytest.mark.parametrize("taken", [1, 2, 3, 4, 5, 6])
+def test_transaction_view_shows_every_sample_when_there_are_fewer_than_five(
+    clock: FakeClock, taken: int
+) -> None:
+    """With 4 samples it showed the last one only, with 3 the last two: a session's first
+    minutes looked emptier than they were (a frozen register needs 3 samples to be seen)."""
+    registry = Registry(clock)
+    _booted(registry, "CP_1")
+    running = registry.start_transaction(
+        "CP_1", 1, "TAG-B", AuthorizationStatus.accepted, 0, clock()
+    )
+    records = [_meter(10 * n, running, 30 * n) for n in range(1, taken + 1)]
+    [active] = transaction_view(registry.get("CP_1"), records)["active"]
+    assert len(active["last_samples"]) == min(taken, 5)
+
+
+@pytest.mark.parametrize("ended", [1, 3, 4, 7])
+def test_transaction_view_shows_every_finished_transaction_up_to_five(
+    clock: FakeClock, ended: int
+) -> None:
+    registry = Registry(clock)
+    _booted(registry, "CP_1")
+    for _ in range(ended):
+        done = registry.start_transaction(
+            "CP_1", 1, "TAG-A", AuthorizationStatus.accepted, 0, clock()
+        )
+        registry.stop_transaction("CP_1", done, 900, clock(), Reason.local)
+    view = transaction_view(registry.get("CP_1"), [])
+    assert len(view["finished"]) == min(ended, 5)
+    assert view["shown"] == f"{ended} finished transactions, {min(ended, 5)} shown"
+
+
 # --- Configuration, sheet, maintenance ----------------------------------------------------
 
 
@@ -387,7 +419,13 @@ def test_incident_history_says_what_was_tried(tmp_path: Path, clock: FakeClock) 
             answer="Accepted",
         )  # fmt: skip
         log.record(
-            incident.id, Event.VERIFICATION, agent, checked="Available", passed=True, waited_s=60
+            incident.id,
+            Event.VERIFICATION,
+            agent,
+            checked="Available",
+            passed=True,
+            waited_s=60,
+            symptom_present=False,
         )
         log.close(incident.id, agent, Closure.RESOLVED, "Available again after a Soft Reset")
         log.reopen(incident.id, "connector 1 Faulted (ConnectorLockFailure)")

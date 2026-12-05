@@ -24,11 +24,11 @@ from fakes import (
     running_csms,
     wait_until,
 )
-from manual_time import ManualTime
 from ocpp_ops.charger.charger import SessionError, VirtualCharger
 from ocpp_ops.charger.transactions import UNKNOWN_TRANSACTION_ID
 from ocpp_ops.csms.server import start_server
 from ocpp_ops.message_log import Direction, Frame, LogRecord, MessageLog
+from ocpp_ops.virtual_time import ManualTime
 from session_helpers import (
     CHARGING,
     IDLE,

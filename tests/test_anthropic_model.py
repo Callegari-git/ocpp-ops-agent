@@ -1,7 +1,8 @@
 """The Anthropic client of the agent, without the network: what it sends, how it reads a
 reply, what a request costs, and where the API key comes from. No real call anywhere."""
 
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import anthropic
 import pytest
@@ -12,6 +13,7 @@ from ocpp_ops.agent.anthropic_model import (
     MODELS,
     AnthropicModel,
     MissingKeyError,
+    is_transient,
     key_from_environment,
 )
 from ocpp_ops.agent.model import (
@@ -156,6 +158,70 @@ async def test_an_api_error_becomes_a_model_error() -> None:
         await model.turn("s", TOOLS, MESSAGES)
 
 
+def _status(error_class: type[anthropic.APIStatusError], status: int) -> anthropic.APIError:
+    """The SDK's own exception for an HTTP status, as it raises it once its retries are
+    used up. The response is a stand-in with just what the exception reads."""
+    response = SimpleNamespace(status_code=status, request=None, headers={})
+    return error_class(f"HTTP {status}", response=cast(Any, response), body=None)
+
+
+_REQUEST = cast(Any, None)  # the exceptions only keep it
+# Failures of the API that pass: the same request may succeed later. Not scored.
+PASSING = [
+    _status(anthropic.RateLimitError, 429),
+    _status(anthropic.RequestTimeoutError, 408),
+    _status(anthropic.InternalServerError, 500),
+    _status(anthropic.InternalServerError, 502),  # the class of any 5xx without its own
+    _status(anthropic.ServiceUnavailableError, 503),
+    _status(anthropic.GatewayTimeoutError, 504),
+    _status(anthropic.OverloadedError, 529),
+    anthropic.APIConnectionError(request=_REQUEST),
+    anthropic.APITimeoutError(request=_REQUEST),
+]
+# The API refuses the request for what it is: a failure of ours, which stays scored.
+OURS = [
+    _status(anthropic.BadRequestError, 400),  # invalid request, context too long
+    _status(anthropic.AuthenticationError, 401),
+    _status(anthropic.PermissionDeniedError, 403),
+    _status(anthropic.NotFoundError, 404),
+    _status(anthropic.ConflictError, 409),
+    _status(anthropic.ContentTooLargeError, 413),
+    _status(anthropic.UnprocessableEntityError, 422),
+    _status(anthropic.APIStatusError, 418),  # a 4xx the SDK has no class for
+    anthropic.APIResponseValidationError(
+        cast(Any, SimpleNamespace(status_code=200, request=None, headers={})), body=None
+    ),
+]
+
+
+def _named(error: anthropic.APIError) -> str:
+    status = getattr(error, "status_code", None)
+    return type(error).__name__ + (f"-{status}" if status else "")
+
+
+@pytest.mark.parametrize("failure", PASSING, ids=_named)
+async def test_a_passing_failure_of_the_api_is_a_transient_model_error(
+    failure: anthropic.APIError,
+) -> None:
+    """A rate limit, a timeout, a server error (529 "overloaded" included), no connection."""
+    assert is_transient(failure)
+    model = AnthropicModel(HAIKU, "key", client=_Client(failure))
+    with pytest.raises(ModelError, match=type(failure).__name__) as raised:
+        await model.turn("s", TOOLS, MESSAGES)
+    assert raised.value.transient
+
+
+@pytest.mark.parametrize("failure", OURS, ids=_named)
+async def test_a_request_the_api_refuses_is_not_transient(failure: anthropic.APIError) -> None:
+    """A 4xx about the request itself, or an answer the SDK cannot read: trying again
+    would give the same."""
+    assert not is_transient(failure)
+    model = AnthropicModel(HAIKU, "key", client=_Client(failure))
+    with pytest.raises(ModelError, match=type(failure).__name__) as raised:
+        await model.turn("s", TOOLS, MESSAGES)
+    assert not raised.value.transient
+
+
 # --- Cost ---------------------------------------------------------------------------------
 
 
@@ -210,3 +276,13 @@ def test_the_key_is_passed_explicitly_to_the_client(monkeypatch: pytest.MonkeyPa
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
     model = AnthropicModel(HAIKU, "sk-ours")  # a real client object; no request is made
     assert model._client.api_key == "sk-ours"
+
+
+def test_retries_are_the_sdk_s_unless_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A request that fails on a rate limit, an overload or the connection is retried by
+    the SDK. Its default stays, unless a caller asks for more (the evaluation campaign)."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    default = AnthropicModel(HAIKU, "sk-ours")  # real client objects; no request is made
+    patient = AnthropicModel(HAIKU, "sk-ours", max_retries=5)
+    assert default._client.max_retries == anthropic.DEFAULT_MAX_RETRIES == 2
+    assert patient._client.max_retries == 5

@@ -10,7 +10,6 @@ from typing import Any
 from fakes import HEARTBEAT_INTERVAL, CsmsHarness, wait_until
 from fault_helpers import CP_1, DEFAULT_SHEET, INJECT_AT, expected_timers, run_for
 from ground_truth_guard import ground_truth_in, ground_truth_in_jsonl
-from manual_time import ManualTime
 from ocpp_ops.agent.approval import Answer, ApprovalRequest
 from ocpp_ops.agent.detector import Detector
 from ocpp_ops.agent.incidents import Event, Incident, IncidentLog, Symptom
@@ -23,10 +22,12 @@ from ocpp_ops.agent.thresholds import Thresholds
 from ocpp_ops.agent.transcript import Transcript
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.eval.approver import SimulatedApprover
+from ocpp_ops.eval.rest import link_at_rest
 from ocpp_ops.faults.engine import FaultEngine
 from ocpp_ops.message_log import LogRecord
+from ocpp_ops.virtual_time import ManualTime
 from session_helpers import IDLE
-from sim import asleep, link_at_rest, read_log
+from sim import asleep, read_log
 
 RUNBOOKS = Path(__file__).parent.parent / "docs" / "runbooks"
 YES, NO = Answer.APPROVED, Answer.DECLINED

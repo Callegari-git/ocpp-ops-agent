@@ -6,8 +6,6 @@ from ocpp.v16.enums import AuthorizationStatus
 from ocpp.v16.enums import ChargePointErrorCode as E
 from ocpp.v16.enums import ChargePointStatus as S
 
-from fakes import FakeClock
-from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.registry import MeterReading, Registry, SampledValue
 from ocpp_ops.fleet.config import ChargerSpec
@@ -22,6 +20,7 @@ from ocpp_ops.fleet.status_rows import (
     rows_from_registry,
     sessions_and_power,
 )
+from ocpp_ops.virtual_time import FakeClock, ManualTime
 from status_helpers import INTERVAL, NOW, row
 
 

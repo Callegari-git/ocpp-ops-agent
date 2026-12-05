@@ -1,7 +1,7 @@
 import pytest
 
-from fakes import FakeClock
 from ocpp_ops.charger.meter import EnergyMeter
+from ocpp_ops.virtual_time import FakeClock
 
 
 def test_energy_is_power_times_time() -> None:

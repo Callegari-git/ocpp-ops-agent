@@ -80,8 +80,28 @@ class EscalationCause(StrEnum):
     TIME_LIMIT = "time limit"
     MODEL_REFUSAL = "model refusal"
     NO_CONCLUSION = "no conclusion"
+    # A model request failed after its retries. Two kinds (model.ModelError): the API's
+    # own passing failure (rate limit, overload, connection, timeout), or a request the
+    # API will not accept, which is a failure of ours.
+    MODEL_UNAVAILABLE = "model unavailable"
     ERROR = "error"
+    # The level-1 script hands over what is not a clear case for its fixed rules
+    # (level1/script.py): to the agent when there is one behind it, else to a human.
+    NO_RULE = "no rule"
+    FAILED_VERIFICATION = "failed verification"
+    RECURRENCE = "recurrence"
+    AMBIGUITY = "ambiguity"
 
+
+# Why the level-1 script hands an incident over: to the agent behind it, or to a human.
+SCRIPT_HANDOVERS = frozenset(
+    {
+        EscalationCause.NO_RULE,
+        EscalationCause.FAILED_VERIFICATION,
+        EscalationCause.RECURRENCE,
+        EscalationCause.AMBIGUITY,
+    }
+)
 
 # The fields of `details`, per event: the schema of the log. Exactly these, no others.
 DETAILS: Mapping[Event, frozenset[str]] = {
@@ -95,7 +115,9 @@ DETAILS: Mapping[Event, frozenset[str]] = {
     Event.ACTION_REFUSED: frozenset({"action", "approver"}),
     Event.ACTION_BLOCKED: frozenset({"action", "rule", "reason"}),
     Event.ACTION_APPLIED: frozenset({"action", "parameters", "answer"}),
-    Event.VERIFICATION: frozenset({"checked", "passed", "waited_s"}),
+    # `symptom_present`: whether monitoring still saw the incident's symptom at its last
+    # look, as a fact next to the claim (`passed`).
+    Event.VERIFICATION: frozenset({"checked", "passed", "waited_s", "symptom_present"}),
     Event.ESCALATED: frozenset({"cause", "family", "diagnosis", "usage"}),
     Event.CLOSED: frozenset({"outcome", "summary", "check_again_at", "usage"}),
     Event.REOPENED: frozenset({"reason", "previous_outcome"}),
@@ -421,7 +443,10 @@ def on_symptom(previous: Incident | None, now: datetime, cleared_since: bool) ->
     - Resolved, and it is there again within the hour: it was not resolved. Reopen.
     - Escalated or handed over: a human has it. Nothing while the symptom lasts. A new
       episode (gone, then back: an intermittent problem) is added to the incident as
-      evidence for an hour, without waking anybody; after that hour, it reopens it.
+      evidence, without waking anybody: for as long as the escalation stands (closed as
+      escalated: a technician is asked for, and an intermittent fault keeps flapping
+      until one comes; reopening it would undo a justified escalation); for an hour after
+      a handover without a conclusion, which then reopens it.
     - No action needed: nothing while the symptom lasts, until the follow-up asked at the
       closure (check_again_at) is due.
     - Resolved or no action needed, gone, then back: a recurrence. Within the hour,
@@ -437,9 +462,19 @@ def on_symptom(previous: Incident | None, now: datetime, cleared_since: bool) ->
     if with_a_human:
         if not cleared_since:
             return Step.SUPPRESS
-        return Step.NOTE if recent else Step.REOPEN
+        escalation_stands = previous.outcome == Closure.ESCALATED
+        return Step.NOTE if escalation_stands or recent else Step.REOPEN
     if cleared_since or previous.outcome == Closure.RESOLVED:
         return Step.REOPEN if recent else Step.OPEN
     if previous.check_again_at is not None and now >= previous.check_again_at:
         return Step.REOPEN
     return Step.SUPPRESS
+
+
+def handed_over_by_script(incident: Incident) -> bool:
+    """Did the level-1 script already give this incident up? Then it is the next level's
+    from there on, whenever it comes back."""
+    return any(
+        event.event == Event.ESCALATED and event.details["cause"] in SCRIPT_HANDOVERS
+        for event in incident.events
+    )

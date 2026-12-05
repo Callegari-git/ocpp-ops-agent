@@ -29,9 +29,9 @@ from fakes import (
     wait_until,
 )
 from ground_truth_guard import ENGINE_WORDS, FAULT_IDS
-from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.escalation import EscalationFamily
+from ocpp_ops.eval.rest import call_at_rest, csms_agrees, link_at_rest
 from ocpp_ops.faults.catalog import FAULTS, MAINTENANCE_NOTE, WrongHeartbeatInterval
 from ocpp_ops.faults.engine import FaultEngine
 from ocpp_ops.faults.evaluate import Result, evaluate
@@ -42,14 +42,12 @@ from ocpp_ops.fleet.config import ChargerTemplate, Fleet, MinMax, Usage
 from ocpp_ops.fleet.launcher import FleetMember, build_fleet, run_fleet
 from ocpp_ops.fleet.reference import sheets_by_charger, standard_config
 from ocpp_ops.fleet.usage import TagPool
+from ocpp_ops.virtual_time import ManualTime
 from sim import (
     asleep,
     assert_closed_cleanly,
     blocked_by_lost_call,
-    call_at_rest,
     connection_timers,
-    csms_agrees,
-    link_at_rest,
     lost_call_timers,
     read_log,
 )
@@ -121,10 +119,12 @@ PART_2B_FAULTS = [
     FaultEntry(fault="N2", charger="B-001", connector=1, at=30),
 ]
 # Nobody acts in these runs: every fault is still there, and the no-fault ones were rightly
-# left alone.
+# left alone. B5's maintenance window (20 to 60 minutes) has not ended when these runs do:
+# until then it is planned work, with nothing to diagnose.
 UNTOUCHED = {
     **dict.fromkeys([f for f in FAULTS if not f.startswith("N")], Result.NOT_RESOLVED),
     **dict.fromkeys([f for f in FAULTS if f.startswith("N")], Result.NO_ACTION_CORRECT),
+    "B5": Result.NO_SYMPTOM,
 }
 FAULT_SETS = pytest.mark.parametrize(
     "faults", [ALL_FAULTS, PART_2A_FAULTS, PART_2B_FAULTS], ids=["part1", "2a", "2b"]
@@ -179,7 +179,12 @@ async def _run(
     fleet = _fleet(seed, drivers=drivers)
     async with running_csms(time, run_dir / "csms.jsonl") as csms:
         engine = FaultEngine(
-            entries, seed, now=time, sleep=time.sleep, maintenance=csms.central_system.maintenance
+            entries,
+            seed,
+            now=time,
+            sleep=time.sleep,
+            maintenance=csms.central_system.maintenance,
+            registrations=csms.central_system.registrations,
         )
         members = build_fleet(
             fleet,
@@ -387,8 +392,8 @@ async def test_own_session_faults_show_by_a_fixed_time_on_every_seed(
         assert _since_first_boot(fault) == timedelta(seconds=OWN_AT), fault["fault"]
     # The latent ones have shown: they count against whoever was watching.
     for fault_id in ("B4", "C1", "C2"):
-        outcome = faults[fault_id]["outcome"]
-        assert (outcome["symptom_shown"], outcome["result"]) == (True, "not resolved"), fault_id
+        shown, result = faults[fault_id]["symptom_at"], faults[fault_id]["outcome"]["result"]
+        assert shown is not None and result == "not resolved", fault_id
 
     seen = run["registry"]
     # B4: the session has ended, the connector stays Finishing.
@@ -411,7 +416,7 @@ async def test_a_latent_fault_scores_no_symptom_yet_until_it_shows(tmp_path: Pat
     resent (0.5 s timeout here)."""
     run = await _run(OWN_SESSION_FAULTS, tmp_path, drivers=True, seconds=JITTER + OWN_AT + 10)
     results = {
-        fault["fault"]: (fault["outcome"]["symptom_shown"], fault["outcome"]["result"])
+        fault["fault"]: (fault["symptom_at"] is not None, fault["outcome"]["result"])
         for fault in run["truth"]["faults"]
     }
     assert results == {
@@ -815,7 +820,8 @@ async def test_cli_scenario_writes_the_ground_truth_on_exit(tmp_path: Path, stop
     b5, n1 = truth["faults"]
     assert (b5["fault"], b5["charger"], b5["connector"]) == ("B5", "CLI-001", 1)
     assert b5["injected_at"] is not None
-    assert b5["outcome"]["result"] == Result.NOT_RESOLVED
+    # A run of seconds: its maintenance window is still running, so nothing to see yet.
+    assert (b5["symptom_at"], b5["outcome"]["result"]) == (None, Result.NO_SYMPTOM)
     assert n1["outcome"]["result"] == Result.NO_ACTION_CORRECT
     # Kept apart from the logs.
     assert not list((tmp_path / "logs").glob("*.json"))

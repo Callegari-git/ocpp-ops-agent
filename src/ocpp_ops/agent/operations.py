@@ -21,7 +21,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timedelta
 from functools import wraps
 from pathlib import Path
-from typing import Any, Concatenate, ParamSpec
+from typing import Any, Concatenate, ParamSpec, TypeVar
 
 from ocpp.v16.enums import AvailabilityType, ResetType
 
@@ -96,6 +96,7 @@ def _error(reason: str, **more: Any) -> _Stop:
 
 
 P = ParamSpec("P")
+T = TypeVar("T")
 
 
 def _operation(
@@ -106,9 +107,15 @@ def _operation(
     @wraps(method)
     async def run(self: "Operations", *args: P.args, **kwargs: P.kwargs) -> View:
         try:
-            return await method(self, *args, **kwargs)
+            view = await method(self, *args, **kwargs)
         except _Stop as stop:
-            return stop.view
+            view = stop.view
+        if self._settle:
+            # On virtual time, a sleep of 0 s only ends once the run is at rest again:
+            # what the charger does after its answer (a StatusNotification, a reboot) is
+            # then on record before the next tool reads anything.
+            await self._clock_sleep(0)
+        return view
 
     return run
 
@@ -130,9 +137,13 @@ class Operations:
         actor: str,
         approval_timeout_s: float = APPROVAL_TIMEOUT_S,
         reboot_wait_s: float = 180.0,
+        settle: bool = False,
     ) -> None:
         """`sheets`: each charger's standard sheet. `message_log`: the CSMS's JSONL log.
-        `actor`: who works the incidents ("agent:<model>", "script"), for the log."""
+        `actor`: who works the incidents ("agent:<model>", "script"), for the log.
+        `settle`: for runs on virtual time. Every operation then ends with a sleep of 0 s
+        on the clock, so the next one never depends on how fast the machine delivered what
+        the charger sent meanwhile. Off in real time, where nothing waits for it."""
         self._csms = central_system
         self._specs = list(specs)
         self._heartbeat_interval = heartbeat_interval
@@ -147,11 +158,36 @@ class Operations:
         self.actor = actor
         self._approval_timeout_s = approval_timeout_s
         self._reboot_wait_s = reboot_wait_s
+        self._settle = settle
+        # Operations waiting on the clock right now (a wait, an approval's timeout). An
+        # explicit state, for a run on virtual time: a tool in progress with this at 0 is
+        # waiting for an answer, not for time to pass.
+        self.asleep = 0
+        # Commands of these operations that the CSMS has not finished with (sent, or
+        # waiting their turn behind another command to the same charger). Its own count:
+        # a script and an agent share a CSMS, and each must know what it is waiting for.
+        self.commanding = 0
         # Seconds each incident spent waiting for a human: not counted in its time limit.
         self.approval_wait_s: dict[str, float] = defaultdict(float)
         # What the work on an incident has cost so far (turns, tokens...), for its closure.
         # Whoever works the incidents sets it (the agent loop); nothing by default.
         self.usage_of: Callable[[str], Mapping[str, Any]] = lambda incident_id: {}
+
+    async def _command(self, command: Awaitable[T]) -> T:
+        """Every command to the CSMS goes through here (see `commanding`)."""
+        self.commanding += 1
+        try:
+            return await command
+        finally:
+            self.commanding -= 1
+
+    async def _clock_sleep(self, seconds: float) -> None:
+        """Every wait of the operations on the clock goes through here (see `asleep`)."""
+        self.asleep += 1
+        try:
+            await self._sleep(seconds)
+        finally:
+            self.asleep -= 1
 
     # --- Reads: free, bounded, on record ---
 
@@ -214,7 +250,7 @@ class Operations:
         """Asks the charger (GetConfiguration): the values it holds now, next to the sheet."""
         wanted = list(keys) if keys else None
         try:
-            result = await self._csms.get_configuration(charger_id, wanted)
+            result = await self._command(self._csms.get_configuration(charger_id, wanted))
         except CommandError as error:
             view = {"outcome": _outcome(_failure(error)), "reason": str(error)}
         else:
@@ -266,7 +302,7 @@ class Operations:
         incident = self._incident(incident_id)
         seconds = max(1.0, min(float(seconds), MAX_WAIT_S))
         started = self._now()
-        await self._sleep(seconds)
+        await self._clock_sleep(seconds)
         meanwhile = [
             record.action or record.message_type
             for record in read_log(self._message_log)
@@ -314,6 +350,8 @@ class Operations:
         last = _last_change(incident)
         waited = 0.0 if last is None else (self._now() - last.at).total_seconds()
         needed = _settle_seconds(last)
+        if last is not None:
+            await self._look_after(last.at)
         if passed and waited < needed:
             key = last.details["parameters"]["key"] if last else ""
             early = Blocked(
@@ -329,8 +367,22 @@ class Operations:
             checked=checked,
             passed=bool(passed),
             waited_s=round(waited),
+            symptom_present=self._detector.present(incident.key),
         )
         return {"outcome": "recorded", "passed": bool(passed), "waited_s": round(waited)}
+
+    async def _look_after(self, moment: datetime) -> None:
+        """Wait until monitoring has looked after `moment`, so that what it saw is about
+        the charger as the last action left it, not as it was just before. At most one
+        period of the detector (a few seconds). Nothing to wait for when the detector is
+        not running: its last look is then all there is."""
+        while (due := self._detector.next_look_at) is not None:
+            looked = self._detector.looked_at
+            if looked is not None and looked > moment:
+                return
+            # To the next look, and at least a little: in real time the detector's own
+            # sleep and this one end in no fixed order.
+            await self._clock_sleep(max((due - self._now()).total_seconds(), 0.1))
 
     @_operation
     async def close_incident(
@@ -499,12 +551,19 @@ class Operations:
         send: Callable[[], Awaitable[str]],
     ) -> View:
         name = action.kind.value
+        # On record: the parameters and, for an action on a connector, which one (0: the
+        # whole charger). An incident's line only says which connector the incident is
+        # about; the audit trail must also say where the action went, and monitoring
+        # reads it (a connector taken out of service under an escalation).
+        on_record = dict(parameters)
+        if action.connector_id is not None:
+            on_record.setdefault("connector_id", action.connector_id)
         decision = decide(action, await facts())
         self._record(
             incident,
             Event.ACTION_PROPOSED,
             action=name,
-            parameters=dict(parameters),
+            parameters=on_record,
             reason=reason,
             dry_run=False,
             needs_approval=isinstance(decision, NeedsApproval),
@@ -522,14 +581,14 @@ class Operations:
             if isinstance(again, Blocked):
                 return self._block(incident, name, again)
         try:
-            answer_text = await send()
+            answer_text = await self._command(send())
         except CommandError as error:
             answer_text = _failure(error)
         self._record(
             incident,
             Event.ACTION_APPLIED,
             action=name,
-            parameters=dict(parameters),
+            parameters=on_record,
             answer=answer_text,
         )
         return {"outcome": _outcome(answer_text), "action": name, "answer": answer_text}
@@ -572,7 +631,7 @@ class Operations:
             reason,
         )
         asked_at = self._now()
-        answer = await ask(self._approver, request, self._sleep, self._approval_timeout_s)
+        answer = await ask(self._approver, request, self._clock_sleep, self._approval_timeout_s)
         self.approval_wait_s[incident.id] += (self._now() - asked_at).total_seconds()
         return answer
 
@@ -653,7 +712,7 @@ class Operations:
     async def _key(self, charger_id: str, key: str) -> dict[str, ConfigurationKey]:
         """The key as the charger holds it now (empty: it does not know it)."""
         try:
-            result = await self._csms.get_configuration(charger_id, [key])
+            result = await self._command(self._csms.get_configuration(charger_id, [key]))
         except CommandError as error:
             answer = _failure(error)
             raise _Stop(

@@ -10,8 +10,8 @@ from ocpp.v16.enums import ChargePointStatus as S
 from ocpp.v16.enums import ResetType
 
 from fakes import ACCEPTED_TAG, CsmsHarness, wait_until
-from manual_time import ManualTime
 from ocpp_ops.charger.charger import SessionError, VirtualCharger
+from ocpp_ops.virtual_time import ManualTime
 from session_helpers import CHARGING, IDLE, boot, calls, charger_state, settle
 from sim import (
     REBOOT_DELAY,

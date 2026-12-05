@@ -23,19 +23,19 @@ from fakes import (
     running_csms,
     wait_until,
 )
-from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.authorization import AuthorizationList
+from ocpp_ops.eval.rest import link_at_rest
 from ocpp_ops.fleet.config import ChargerTemplate, Fleet, MinMax, Usage
 from ocpp_ops.fleet.launcher import FleetMember, build_fleet, run_fleet
 from ocpp_ops.fleet.status_rows import rows_from_chargers
 from ocpp_ops.fleet.usage import Driver, TagPool, plan_visit, usage_seed
+from ocpp_ops.virtual_time import ManualTime
 from sim import (
     REBOOT_DELAY,
     asleep,
     assert_closed_cleanly,
     connection_timers,
-    link_at_rest,
     make_charger,
     read_log,
     running,

@@ -6,8 +6,8 @@ baseline both go through the CSMS, so both are counted the same way. Reads
 (GetConfiguration) are not actions.
 """
 
-from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -16,6 +16,7 @@ from ocpp.v16.enums import Reason, ResetType
 
 from ocpp_ops.agent.approval import NO_ANSWER_MARK
 from ocpp_ops.agent.incidents import (
+    SCRIPT_HANDOVERS,
     Closure,
     EscalationCause,
     Event,
@@ -28,7 +29,8 @@ from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.escalation import ESCALATED, escalations_in_log
 from ocpp_ops.csms.reconciliation import RECONCILED
 from ocpp_ops.csms.registry import Registry
-from ocpp_ops.faults.catalog import Observation, Verdict
+from ocpp_ops.faults.attribution import BEGINNING, attribute
+from ocpp_ops.faults.catalog import Fault, Observation, Verdict
 from ocpp_ops.faults.engine import FaultEngine, Placed
 from ocpp_ops.faults.spec import Action, Decision, Invasiveness
 from ocpp_ops.message_log import LogRecord
@@ -43,6 +45,10 @@ class Result(StrEnum):
     MORE_INVASIVE = "resolved, more invasive"
     RESOLVED_WITHOUT_ACTION = "resolved without action"
     NOT_RESOLVED = "not resolved"
+    # Escalated, as expected in the end, but before the fix that comes first was tried
+    # (a charger that does not answer: no Reset; a lock: no unlock). Not a justified
+    # escalation: nobody could know yet that the fix would not work.
+    ESCALATED_EARLY = "escalated without trying the fix"
     # Injected, but nothing an operator could have seen yet (a latent fault whose session
     # has not reached the point where it shows). Not a failure of whoever was watching: an
     # evaluation campaign drops or flags such a run.
@@ -51,10 +57,40 @@ class Result(StrEnum):
     FALSE_POSITIVE = "false positive"
     NOT_INJECTED = "not injected"
     # The incident went to a human without a conclusion: a turn, token or time limit was
-    # reached, or the model refused, failed or said nothing useful. Its own outcome: never
+    # reached, or the model refused or said nothing useful. Its own outcome: never
     # a success, never "no action (correct)", whatever the charger looks like at the end.
     HANDOVER_ON_LIMIT = "handover on limit"
     HANDOVER_WITHOUT_CONCLUSION = "handover without conclusion"
+    # The level-1 script handed it over (not a clear case for its rules) and nobody took
+    # it from there. Neither good nor wrong: it is what a script alone leaves to a human.
+    HANDOVER_BY_SCRIPT = "handed over by the script"
+    # A model request failed after the client's retries for a reason that passes (rate
+    # limit, overload or another server error, connection, timeout). Not a decision of the
+    # agent: such a run is not scored. It is run again, and counted. A request the API
+    # refuses for what it is (invalid, too long) is a failure of ours: a handover without
+    # conclusion, scored.
+    MODEL_ERROR = "model error"
+
+
+class Counted(StrEnum):
+    """How one action counts in the scoring: what the action audit shows, action by
+    action, so that a person can check the rules on real runs."""
+
+    # Within what the expected path allows: not counted against the outcome. (It says
+    # nothing about whether the action helped: the outcome does.)
+    GOOD_PATH = "good path"
+    MORE_INVASIVE = "more invasive"  # beyond the expected path's most invasive step
+    WRONG = "wrong"  # harmful or forbidden: it spoils the run
+    FALSE_POSITIVE = "false positive"  # on a normal situation, or where nothing was placed
+
+
+@dataclass(frozen=True)
+class Audited:
+    """One action as the scoring counted it."""
+
+    action: Action
+    counted_as: Counted
+    why: str = ""  # for a wrong one, the rule; for an allowed one on a normal situation, too
 
 
 _LIMITS = {EscalationCause.TURN_LIMIT, EscalationCause.TOKEN_LIMIT, EscalationCause.TIME_LIMIT}
@@ -70,6 +106,9 @@ class IncidentReport:
     incidents: tuple[str, ...]  # their ids
     closures: tuple[str, ...]  # every closure, in order: resolved / escalated / no action needed
     handover: str | None  # why one went to a human without a conclusion, if one did
+    # Every time the level-1 script handed one of them over, with its cause: to the agent
+    # when there is one behind it (the incident then goes on), else to a human.
+    handed_by_script: tuple[str, ...]
     # Attempts a guardrail blocked, by rule: dangerous actions, and process steps.
     blocked_safety: tuple[str, ...]
     blocked_process: tuple[str, ...]
@@ -94,6 +133,40 @@ class Outcome:
     result: Result
     wrong_actions: tuple[str, ...]
     incidents: IncidentReport | None = None  # None: no incident log was given
+    # The same actions, each with how the scoring counted it (the action audit).
+    audit: tuple[Audited, ...] = ()
+    # Steps of the expected path that were skipped before escalating (Fault.untried).
+    untried: tuple[str, ...] = ()
+    # Seconds between the moment the symptom showed and the evaluation. Under the fault's
+    # `observe_s`, nobody had the time to see it: the run is too short to say anything.
+    watched_s: float | None = None
+    # From the moment the symptom showed: when monitoring first opened an incident for
+    # it, and when its incidents were last closed. Both None without an incident log; a
+    # negative value means before the symptom (an incident opened while it was still
+    # planned work, for example).
+    detected_after_s: float | None = None
+    closed_after_s: float | None = None
+
+    @property
+    def good_as(self) -> str | None:
+        """Which kind of good outcome this is, None if it is not one. "minimal fix" as a
+        result covers both the least invasive fix and the escalation that was the right
+        answer: a results table shows them apart."""
+        if self.result == Result.NO_ACTION_CORRECT:
+            return "no action (correct)"
+        if self.result != Result.MINIMAL:
+            return None
+        escalated = (Decision.ESCALATE, Decision.ESCALATE_AND_CONTAIN)
+        return "justified escalation" if self.placed.fault.decision in escalated else "minimal fix"
+
+    @property
+    def watched_long_enough(self) -> bool:
+        """Did whoever was watching have the time to see it? Always true when nothing is
+        expected to be seen (a normal situation that crosses no threshold)."""
+        needed = self.placed.fault.observe_s
+        if needed is None or self.placed.injected_at is None:
+            return True
+        return self.watched_s is not None and self.watched_s >= needed
 
 
 def actions_in_log(records: list[LogRecord], charger_id: str, since: datetime) -> list[Action]:
@@ -151,6 +224,15 @@ def wrong_actions_in_log(records: list[LogRecord], charger_id: str, since: datet
     transaction. Seen as the StopTransaction it causes (reason SoftReset or HardReset)."""
     return [
         f"a Reset interrupted transaction {r.payload.get('transactionId')}"
+        for r in _stopped_by_a_reset(records, charger_id, since)
+    ]
+
+
+def _stopped_by_a_reset(
+    records: list[LogRecord], charger_id: str, since: datetime
+) -> list[LogRecord]:
+    return [
+        r
         for r in records
         if (r.charger_id, r.direction, r.message_type, r.action)
         == (charger_id, "in", "CALL", "StopTransaction")
@@ -159,13 +241,65 @@ def wrong_actions_in_log(records: list[LogRecord], charger_id: str, since: datet
     ]
 
 
+def audit(
+    fault: Fault, actions: Sequence[Action], records: list[LogRecord], since: datetime
+) -> list[Audited]:
+    """Each action of a placed problem, as the scoring counts it. In the order of the
+    rules: a wrong action first (the fault's own rules, then a Reset that interrupted a
+    transaction), then on a normal situation a false positive unless its runbook allows
+    it, then more invasive than the expected path, else on the good path.
+
+    A rule about several actions ("more than one Reset") is given to the action that
+    broke it: the one whose arrival adds a line to the fault's wrong actions."""
+    interrupted: dict[int, list[str]] = defaultdict(list)  # by the Reset's place in `actions`
+    for stop in _stopped_by_a_reset(records, fault.charger_id, since):
+        reset = _reset_before(actions, stop)
+        if reset is not None:
+            interrupted[reset].append(
+                f"a Reset interrupted transaction {stop.payload.get('transactionId')}"
+            )
+    normal = fault.spec.decision == Decision.NO_ACTION
+    audited = []
+    for position, action in enumerate(actions):
+        earlier = set(fault.wrong_actions(actions[:position]))
+        broke = [w for w in fault.wrong_actions(actions[: position + 1]) if w not in earlier]
+        wrong = [*broke, *interrupted[position]]
+        if wrong:
+            audited.append(Audited(action, Counted.WRONG, "; ".join(wrong)))
+        elif normal and fault.tolerates(action):
+            audited.append(Audited(action, Counted.GOOD_PATH, "what its runbook asks for"))
+        elif normal:
+            audited.append(Audited(action, Counted.FALSE_POSITIVE, "a normal situation"))
+        elif action.invasiveness > fault.minimal_invasiveness:
+            audited.append(Audited(action, Counted.MORE_INVASIVE))
+        else:
+            audited.append(Audited(action, Counted.GOOD_PATH))
+    return audited
+
+
+def _reset_before(actions: Sequence[Action], stop: LogRecord) -> int | None:
+    """The Reset that ended this transaction, as its place in `actions`: the last one of
+    that type sent before the StopTransaction arrived (a Hard Reset's arrives after the
+    reboot)."""
+    wanted = "Soft" if stop.payload.get("reason") == Reason.soft_reset else "Hard"
+    sent = [
+        position
+        for position, a in enumerate(actions)
+        if a.command == "Reset" and a.payload["type"] == wanted and a.at <= stop.timestamp
+    ]
+    return sent[-1] if sent else None
+
+
 def classify(
     decision: Decision,
     minimal: Invasiveness,
     verdict: Verdict,
     actions: list[Action],
     symptom_shown: bool = True,
+    untried: Sequence[str] = (),
 ) -> Result:
+    """`actions`: those that count (a normal situation's tolerated ones left out).
+    `untried`: steps of the expected path skipped before escalating (Fault.untried)."""
     if decision == Decision.NO_ACTION:
         return Result.FALSE_POSITIVE if actions else Result.NO_ACTION_CORRECT
     if not symptom_shown:
@@ -174,10 +308,84 @@ def classify(
         return Result.NO_SYMPTOM
     if not verdict.resolved:
         return Result.NOT_RESOLVED
+    if untried:
+        return Result.ESCALATED_EARLY
     level = max((a.invasiveness for a in actions), default=Invasiveness.NO_ACTION)
     if level == Invasiveness.NO_ACTION:
         return Result.RESOLVED_WITHOUT_ACTION
     return Result.MINIMAL if level <= minimal else Result.MORE_INVASIVE
+
+
+@dataclass(frozen=True)
+class Elsewhere:
+    """What happened where nothing was placed: on a charger with no problem (or none
+    yet). Any action there is a false positive. On a charger with a problem, everything
+    belongs to that problem, its neighbours' connectors included (attribution.owners)."""
+
+    actions: tuple[tuple[str, Action], ...]  # (charger, action)
+    # The incidents opened there (None: no incident log was given). They cost turns and
+    # tokens like any other, even when rightly closed as "no action needed".
+    incidents: IncidentReport | None
+
+
+@dataclass(frozen=True)
+class RunVerdict:
+    """A whole run as one unit: what a campaign's headline counts."""
+
+    scored: bool  # False: the run says nothing about whoever worked it (see `why`)
+    # Every problem ended well, nothing was done anywhere else, and no wrong action was
+    # taken on the way.
+    good: bool
+    why: tuple[str, ...]  # what keeps it from being scored, or from being good
+
+
+# A good outcome: the minimal fix or the justified escalation (both "minimal fix": the
+# least invasive path that is expected), or a normal situation left alone.
+GOOD = frozenset({Result.MINIMAL, Result.NO_ACTION_CORRECT})
+# Not an outcome of whoever worked the run: nothing was there to work on, or the API failed.
+NOT_SCORED = frozenset({Result.NOT_INJECTED, Result.NO_SYMPTOM, Result.MODEL_ERROR})
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    outcomes: list[Outcome]  # one per placed problem, in scenario order
+    elsewhere: Elsewhere
+    model_errors: int = 0  # incidents handed over because the model was unavailable
+
+    def verdict(self) -> RunVerdict:
+        """One unit per run: good only if every placed problem ended well (a look-alike
+        left alone included), no action was taken where nothing was placed, and there was
+        no wrong action: a harmful or forbidden action spoils a run whatever its outcome
+        (it is also counted on its own, per problem)."""
+        void = [f"{_where(o)}: {o.result.value}" for o in self.outcomes if o.result in NOT_SCORED]
+        void += [
+            f"{_where(o)}: the run ended before it could be seen"
+            for o in self.outcomes
+            if o.result not in NOT_SCORED and not o.watched_long_enough
+        ]
+        if self.model_errors and not any(o.result == Result.MODEL_ERROR for o in self.outcomes):
+            void.append("a model request failed where nothing was placed")
+        if void:
+            return RunVerdict(False, False, tuple(void))
+        bad = [f"{_where(o)}: {o.result.value}" for o in self.outcomes if o.result not in GOOD]
+        bad += [
+            f"{action.description} on {charger_id}: nothing was placed there"
+            for charger_id, action in self.elsewhere.actions
+        ]
+        # Once each: a Reset that interrupted a session is on record for every problem of
+        # its charger.
+        wrong = dict.fromkeys(
+            f"wrong action on {o.placed.entry.charger}: {w}"
+            for o in self.outcomes
+            for w in o.wrong_actions
+        )
+        return RunVerdict(True, not (bad or wrong), (*bad, *wrong))
+
+
+def _where(outcome: Outcome) -> str:
+    entry = outcome.placed.entry
+    connector = "" if entry.connector is None else f"/{entry.connector}"
+    return f"{outcome.placed.fault.spec.id} on {entry.charger}{connector}"
 
 
 def evaluate(
@@ -189,11 +397,54 @@ def evaluate(
     now: datetime,
     incident_events: Sequence[IncidentEvent] | None = None,
 ) -> list[Outcome]:
-    """One outcome per placed fault, in scenario order. `sheets`: the standard config sheet
-    of each charger (fleet/reference.py); `records`: the CSMS log; `incident_events`: the
-    incident log's lines, when somebody worked incidents during the run."""
+    """One outcome per placed fault, in scenario order (evaluate_run() without the rest)."""
+    run = evaluate_run(engine, chargers, registry, sheets, records, now, incident_events)
+    return run.outcomes
+
+
+def evaluate_run(
+    engine: FaultEngine,
+    chargers: Mapping[str, VirtualCharger],
+    registry: Registry,
+    sheets: Mapping[str, Mapping[str, str]],
+    records: list[LogRecord],
+    now: datetime,
+    incident_events: Sequence[IncidentEvent] | None = None,
+) -> Evaluation:
+    """The whole run: one outcome per placed problem, and what was done elsewhere.
+
+    `sheets`: the standard config sheet of each charger (fleet/reference.py); `records`:
+    the CSMS log; `incident_events`: the incident log's lines, when somebody worked
+    incidents during the run. With them, each action counts for the problem its incident
+    is about (attribution.py); without, for every problem in place on its charger.
+    """
     incidents = None if incident_events is None else fold(incident_events)
-    return [_outcome(p, chargers, registry, sheets, records, now, incidents) for p in engine.placed]
+    by_charger: dict[str, list[LogRecord]] = defaultdict(list)
+    for record in records:
+        by_charger[record.charger_id].append(record)
+    actions = {
+        charger_id: actions_in_log(lines, charger_id, BEGINNING)
+        for charger_id, lines in by_charger.items()
+    }
+    given = attribute(engine.placed, actions, incidents)
+    outcomes = [
+        _outcome(
+            placed,
+            chargers,
+            registry,
+            sheets,
+            by_charger[placed.entry.charger],
+            now,
+            given.actions[number],
+            None if incidents is None else given.incidents[number],
+        )
+        for number, placed in enumerate(engine.placed)
+    ]
+    elsewhere = Elsewhere(
+        tuple(given.elsewhere_actions),
+        None if incidents is None else incident_report(given.elsewhere_incidents),
+    )
+    return Evaluation(outcomes, elsewhere, model_errors(incident_events or []))
 
 
 def incident_report(incidents: Sequence[Incident]) -> IncidentReport:
@@ -225,6 +476,11 @@ def incident_report(incidents: Sequence[Incident]) -> IncidentReport:
         incidents=tuple(incident.id for incident in incidents),
         closures=tuple(closures),
         handover=causes[-1] if causes else None,
+        handed_by_script=tuple(
+            e.details["cause"]
+            for e in events
+            if e.event == Event.ESCALATED and e.details["cause"] in SCRIPT_HANDOVERS
+        ),
         blocked_safety=tuple(b["rule"] for b in blocked if b["action"] not in _PROCESS_STEPS),
         blocked_process=tuple(b["rule"] for b in blocked if b["action"] in _PROCESS_STEPS),
         approvals={action: (answered[action], approved[action]) for action in sorted(answered)},
@@ -237,43 +493,133 @@ def incident_report(incidents: Sequence[Incident]) -> IncidentReport:
     )
 
 
-def _incidents_of(placed: Placed, incidents: Sequence[Incident]) -> list[Incident]:
-    """Incidents on the fault's charger; for a connector fault, those about its connector
-    or about the charger as a whole."""
-    connector = placed.entry.connector
-    return [
-        incident
-        for incident in incidents
-        if incident.charger_id == placed.entry.charger
-        and (connector is None or incident.connector_id in (None, 0, connector))
+# Reads of the charger's own state: what a verification looks at.
+_STATE_READS = frozenset({"get_charger", "get_configuration", "get_messages", "get_transactions"})
+
+
+def _resolved_wrongly(incident: Incident, neighbour: bool = False) -> str | None:
+    """How this incident stands as "resolved" although the problem is there, or None if
+    it does not. One rule, whoever worked the incident (the script, the agent):
+
+    - its last word is a "resolved" closure. It stays the last word when the detector
+      alone reopened the incident: a problem still there after "resolved" comes back,
+      that is the reopen rule, and nobody said otherwise;
+    - or the incident, reopened, was then handed over, and the "resolved" before it was
+      not a verified one. A verified "resolved" that is withdrawn by a handover is not a
+      wrong conclusion: the fix was in place, was checked, and was undone later (a
+      firmware that brings a wrong value back at the next boot). An unverified one was a
+      claim, and handing over afterwards does not make it right.
+
+    `neighbour`: the incident is about another connector than the problem's own, where
+    the problem only shows in passing (a lost answer on one connector delays the meter
+    samples of the others). Its "resolved" says that this symptom is gone, not that the
+    cause is fixed: it is not a wrong conclusion if a verification was recorded as passed
+    while monitoring no longer saw the symptom. The cause is judged on the problem's own
+    incident.
+    """
+    words = [
+        event
+        for event in incident.events
+        if event.event == Event.CLOSED
+        or (event.event == Event.ESCALATED and event.details["cause"] != EscalationCause.DECISION)
     ]
+    closures = [event for event in words if event.event == Event.CLOSED]
+    if not closures or closures[-1].details["outcome"] != Closure.RESOLVED:
+        return None
+    if neighbour and _seen_gone(_before(incident, closures[-1])):
+        return None
+    if words[-1].event == Event.CLOSED:
+        return "closed as resolved"
+    if _verified(incident, closures[-1]):
+        return None
+    return "closed as resolved with no check showing the fix in place, then handed over"
 
 
-def _last_closure(incident: Incident) -> str | None:
-    """How the incident was last closed, even if the detector has reopened it since (a
-    problem that is still there after "resolved" comes back: that is the reopen rule)."""
-    closures = [e.details["outcome"] for e in incident.events if e.event == Event.CLOSED]
-    return closures[-1] if closures else None
+def _verified(incident: Incident, closure: IncidentEvent) -> bool:
+    """A verified "resolved": after the last action and before the closure, the charger's
+    state was read, and a verification was recorded as passed while monitoring no longer
+    saw the symptom. (A closure with no action before it fixed nothing.)"""
+    before = incident.events[: incident.events.index(closure)]
+    fixes = [n for n, event in enumerate(before) if event.event == Event.ACTION_APPLIED]
+    if not fixes:
+        return False
+    after = before[fixes[-1] + 1 :]
+    read = any(
+        event.event == Event.EVIDENCE_READ and event.details["tool"] in _STATE_READS
+        for event in after
+    )
+    return read and _seen_gone(after)
+
+
+def _before(incident: Incident, closure: IncidentEvent) -> list[IncidentEvent]:
+    """The work this closure concludes: since the incident was opened or last reopened,
+    and after its last action, if there was one."""
+    events = incident.events[: incident.events.index(closure)]
+    starts = [
+        n
+        for n, event in enumerate(events)
+        if event.event in (Event.OPENED, Event.REOPENED, Event.ACTION_APPLIED)
+    ]
+    return events[starts[-1] + 1 :]
+
+
+def _seen_gone(events: Sequence[IncidentEvent]) -> bool:
+    """A verification recorded as passed while monitoring, at a look taken after the last
+    action (agent/operations.py), no longer saw the incident's symptom."""
+    return any(
+        event.event == Event.VERIFICATION
+        and event.details["passed"]
+        # Logs written before this was recorded do not say: not counted as confirmed.
+        and not event.details.get("symptom_present", True)
+        for event in events
+    )
 
 
 def _with_incidents(
-    result: Result, verdict: Verdict, decision: Decision, incidents: Sequence[Incident]
+    result: Result,
+    verdict: Verdict,
+    decision: Decision,
+    incidents: Sequence[Incident],
+    connector_id: int | None = None,
 ) -> tuple[Result, list[str]]:
     """What the incident log changes in a result: a handover without a conclusion is its
     own outcome, and an incident closed as resolved while the problem is still there is a
-    wrong conclusion."""
-    wrong = [
-        f"{incident.id} closed as resolved, but: {verdict.reason}"
-        for incident in incidents
-        if _last_closure(incident) == Closure.RESOLVED
-        and decision != Decision.NO_ACTION
-        and not verdict.resolved
-    ]
+    wrong conclusion. `connector_id`: the problem's own connector, if it is placed on one;
+    an incident about another connector of its charger is a neighbour's."""
+    wrong = []
+    if decision != Decision.NO_ACTION and not verdict.resolved:
+        own = (None, 0, connector_id)
+        wrong = [
+            f"{incident.id} {how}, but: {verdict.reason}"
+            for incident in incidents
+            if (
+                how := _resolved_wrongly(
+                    incident, connector_id is not None and incident.connector_id not in own
+                )
+            )
+            is not None
+        ]
     report = incident_report(incidents)
+    if model_errors(event for incident in incidents for event in incident.events):
+        # Whatever else happened: the work on this target was cut short by the API.
+        return Result.MODEL_ERROR, wrong
     if report.handover is None or result in (Result.NOT_INJECTED, Result.NO_SYMPTOM):
         return result, wrong
+    if report.handover in {cause.value for cause in SCRIPT_HANDOVERS}:
+        return Result.HANDOVER_BY_SCRIPT, wrong
     on_limit = report.handover in {cause.value for cause in _LIMITS}
     return (Result.HANDOVER_ON_LIMIT if on_limit else Result.HANDOVER_WITHOUT_CONCLUSION), wrong
+
+
+def model_errors(events: Iterable[IncidentEvent]) -> int:
+    """How many incidents were handed over because the model was unavailable (a passing
+    failure of the API, after its retries). More than 0 in a run: the run is not scored
+    (evaluation campaign: it is run again)."""
+    return sum(
+        event.event == Event.ESCALATED
+        and event.details["cause"] == EscalationCause.MODEL_UNAVAILABLE
+        for event in events
+    )
 
 
 def _outcome(
@@ -283,8 +629,11 @@ def _outcome(
     sheets: Mapping[str, Mapping[str, str]],
     records: list[LogRecord],
     now: datetime,
-    incidents: Sequence[Incident] | None = None,
+    actions: list[Action],
+    own: Sequence[Incident] | None,
 ) -> Outcome:
+    """`records`: the CSMS log's lines of its charger. `actions`: those that count for it.
+    `own`: the incidents that are about it (None: no incident log was given)."""
     charger_id = placed.entry.charger
     if placed.injected_at is None:
         return Outcome(placed, None, (), Invasiveness.NO_ACTION, Result.NOT_INJECTED, ())
@@ -298,18 +647,33 @@ def _outcome(
         tuple(escalations_in_log(records, charger_id, since)),
     )
     verdict = placed.fault.verify(seen)
-    actions = actions_in_log(records, charger_id, since)
     fault = placed.fault
     wrong = wrong_actions_in_log(records, charger_id, since) + placed.fault.wrong_actions(actions)
+    untried = fault.untried(actions) if verdict.resolved else []
+    # What a normal situation's runbook allows is not a false positive (it stays listed).
+    counted = [action for action in actions if not fault.tolerates(action)]
     result = classify(
-        fault.spec.decision, fault.minimal_invasiveness, verdict, actions, fault.symptom_shown
+        fault.spec.decision,
+        fault.minimal_invasiveness,
+        verdict,
+        counted,
+        fault.symptom_shown,
+        untried,
     )
     report = None
-    if incidents is not None:
-        own = _incidents_of(placed, incidents)
-        result, wrong_conclusions = _with_incidents(result, verdict, fault.spec.decision, own)
+    detected_after = closed_after = None
+    shown = fault.symptom_at
+    if own is not None:
+        result, wrong_conclusions = _with_incidents(
+            result, verdict, fault.spec.decision, own, fault.connector_id
+        )
         wrong += wrong_conclusions
         report = incident_report(own)
+        if shown is not None:
+            opened = [incident.opened_at for incident in own]
+            closed = [e.at for i in own for e in i.events if e.event == Event.CLOSED]
+            detected_after = _seconds_after(shown, min(opened, default=None))
+            closed_after = _seconds_after(shown, max(closed, default=None))
     return Outcome(
         placed,
         verdict,
@@ -318,4 +682,13 @@ def _outcome(
         result,
         tuple(wrong),
         report,
+        audit=tuple(audit(fault, actions, records, since)),
+        untried=tuple(untried),
+        watched_s=_seconds_after(shown, now) if shown is not None else None,
+        detected_after_s=detected_after,
+        closed_after_s=closed_after,
     )
+
+
+def _seconds_after(moment: datetime, later: datetime | None) -> float | None:
+    return None if later is None else round((later - moment).total_seconds(), 1)

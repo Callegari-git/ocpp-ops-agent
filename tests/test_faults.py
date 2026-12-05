@@ -29,7 +29,6 @@ from fault_helpers import (
     settle_all,
     start_charging,
 )
-from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.escalation import EscalationFamily
 from ocpp_ops.csms.registry import energy_register_wh, power_w
@@ -40,6 +39,7 @@ from ocpp_ops.faults.spec import Invasiveness
 from ocpp_ops.fleet.reference import standard_sheet
 from ocpp_ops.fleet.status_grid import OutOfService, out_of_service
 from ocpp_ops.fleet.status_rows import Severity, attention, rows_from_registry
+from ocpp_ops.virtual_time import ManualTime
 from session_helpers import calls, charger_state
 from sim import REBOOT_DELAY, read_log
 
@@ -214,11 +214,53 @@ def _assert_out_of_service_since(csms: CsmsHarness, since: datetime | None, now:
     assert out_of_service(rows) == [OutOfService("CP_1", 1, since)]
 
 
+async def _b5_left(time: ManualTime, charger: VirtualCharger, engine: FaultEngine) -> None:
+    """Let its maintenance window end, and RB-00's 10 minutes after it: from then on the
+    connector counts as left out of service."""
+    fault = engine.placed[0].fault
+    window_s = int(fault.cause["window_minutes"]) * 60
+    assert 20 * 60 <= window_s <= 60 * 60 and fault.cause["after_window_s"] == "600"
+    await run_for(time, charger, engine, window_s + 600)
+    assert fault.symptom_at == time()
+
+
+async def test_b5_is_planned_work_until_ten_minutes_after_its_window(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    """During its window, and for 10 minutes after it, it is what N2 looks like: nothing
+    to diagnose yet. Evaluated then, it is "no symptom yet", not "not resolved"."""
+    async with faulty(time, sim_csms, B5) as (charger, engine):
+        await _b5_injected(time, sim_csms, charger, engine)
+        fault = engine.placed[0].fault
+        assert fault.symptom_at is None
+        assert outcome_of(sim_csms, charger, engine, DEFAULT_SHEET).result == Result.NO_SYMPTOM
+
+        window_s = int(fault.cause["window_minutes"]) * 60
+        await run_for(time, charger, engine, window_s + 599)
+        assert outcome_of(sim_csms, charger, engine, DEFAULT_SHEET).result == Result.NO_SYMPTOM
+
+        await run_for(time, charger, engine, 1)
+        outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
+        assert (outcome.result, outcome.watched_s) == (Result.NOT_RESOLVED, 0.0)
+        assert fault.symptom_at == engine.placed[0].injected_at + timedelta(seconds=window_s + 600)
+
+
+async def test_b5_put_back_before_it_counts_as_left_never_shows(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    async with faulty(time, sim_csms, B5) as (charger, engine):
+        await _b5_injected(time, sim_csms, charger, engine)
+        await make_operative(time, sim_csms, charger, engine)  # e.g. by the technician
+        await run_for(time, charger, engine, 60 * 60 + 600)
+        assert engine.placed[0].fault.symptom_at is None
+
+
 async def test_b5_minimal_fix_is_change_availability(
     time: ManualTime, sim_csms: CsmsHarness
 ) -> None:
     async with faulty(time, sim_csms, B5) as (charger, engine):
         await _b5_injected(time, sim_csms, charger, engine)
+        await _b5_left(time, charger, engine)
 
         await make_operative(time, sim_csms, charger, engine)
 
@@ -232,6 +274,7 @@ async def test_b5_reset_does_not_resolve_it(time: ManualTime, sim_csms: CsmsHarn
     """Availability persists across reboots (§4.9)."""
     async with faulty(time, sim_csms, B5) as (charger, engine):
         await _b5_injected(time, sim_csms, charger, engine)
+        await _b5_left(time, charger, engine)
 
         await reset_via_csms(time, sim_csms, charger, engine)
         assert csms_status(sim_csms, 1) == (S.unavailable, E.no_error)

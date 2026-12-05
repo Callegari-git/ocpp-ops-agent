@@ -15,23 +15,22 @@ from ocpp.v16.enums import ChargePointErrorCode as E
 from ocpp.v16.enums import ChargePointStatus as S
 
 from fakes import ACCEPTED_TAG, CALL_TIMEOUT, HEARTBEAT_INTERVAL, CsmsHarness, wait_until
-from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.commands import CommandTimeoutError
 from ocpp_ops.csms.escalation import EscalationFamily
+from ocpp_ops.eval.rest import call_at_rest, link_at_rest
 from ocpp_ops.faults.engine import FaultEngine
 from ocpp_ops.faults.evaluate import Outcome, evaluate
 from ocpp_ops.faults.scenario import FaultEntry
 from ocpp_ops.fleet.config import ChargerSpec
 from ocpp_ops.fleet.reference import standard_sheet
+from ocpp_ops.virtual_time import ManualTime
 from session_helpers import boot, charger_state
 from sim import (
     REBOOT_DELAY,
     asleep,
     blocked_by_lost_call,
-    call_at_rest,
     connection_timers,
-    link_at_rest,
     lost_call_timers,
     make_charger,
     read_log,
@@ -98,7 +97,12 @@ async def faulty(
 ) -> AsyncIterator[tuple[VirtualCharger, FaultEngine]]:
     """A booted charger with the fault engine started (faults due at their `at`)."""
     engine = FaultEngine(
-        entries, seed=0, now=time, sleep=time.sleep, maintenance=csms.central_system.maintenance
+        entries,
+        seed=0,
+        now=time,
+        sleep=time.sleep,
+        maintenance=csms.central_system.maintenance,
+        registrations=csms.central_system.registrations,
     )
     charger = make_charger(csms.url, time, hooks=engine, initial_config=initial_config)
     async with running(charger, csms):

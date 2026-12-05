@@ -24,6 +24,7 @@ from websockets.exceptions import ConnectionClosed
 from ocpp_ops.charger.charger import LockCondition, SessionError, VirtualCharger
 from ocpp_ops.charger.state_machine import IN_USE
 from ocpp_ops.charger.transactions import ChargerTransaction
+from ocpp_ops.clock import Clock
 from ocpp_ops.csms.escalation import Escalation, EscalationFamily
 from ocpp_ops.csms.maintenance import MaintenanceWindow
 from ocpp_ops.csms.registry import ChargerState, Transaction, energy_register_wh
@@ -84,6 +85,26 @@ class Fault(ABC):
     required_params: ClassVar[frozenset[str]] = frozenset()
     # No drivers on this charger (no-fault "quiet charger").
     quiet: ClassVar[bool] = False
+    # A latent fault shows later than its injection, when its session (or its maintenance
+    # window) reaches some point: it says so itself, with shown(). Any other shows from
+    # its injection on, and the engine sets `symptom_at` then.
+    latent: ClassVar[bool] = False
+    # How long after its symptom shows monitoring has, at the latest, opened an incident
+    # for it, in seconds: the detector's threshold for that symptom, with RB-00's values
+    # and the default fleet's settings (Heartbeat every 30 s, a meter sample every 10 s,
+    # ConnectionTimeOut 60 s), plus a margin. None: a normal situation that crosses no
+    # threshold, so nothing is opened. A run must last at least this long after the
+    # symptom, or whoever watched had no chance (the scenario generator sees to it; a
+    # test checks the values on an untouched run).
+    observe_s: ClassVar[float | None] = None
+    # The symptom families monitoring may raise for it (the runbooks' own words, as the
+    # incident log has them; a test checks them on an untouched run). Two problems that
+    # raise the same family on one charger could not be told apart: a scenario never
+    # places them together.
+    raises: ClassVar[frozenset[str]] = frozenset()
+    # It plays a driver's session on its connector (so a charger-wide problem with meter
+    # values would show there too, and be taken for its own).
+    plays_a_session: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -91,10 +112,14 @@ class Fault(ABC):
         connector_id: int | None,
         params: Mapping[str, str],
         rng: random.Random,
+        now: Clock,
     ) -> None:
         self.check_params(params)
         self.charger_id = charger_id
         self.connector_id = connector_id
+        self._now = now  # the run's clock
+        # When an operator first had something to see; None: not yet.
+        self.symptom_at: datetime | None = None
         # The actual cause, recorded in the ground truth (e.g. the wrong value used).
         self.cause: dict[str, str] = self.draw_cause(params, rng)
 
@@ -128,6 +153,12 @@ class Fault(ABC):
         due is known (at its charger's first boot). Agent-visible: neutral notes only."""
         return []
 
+    def registration_held_from(self, due: datetime) -> datetime | None:
+        """From when the back office holds this fault's charger as not accepted (its
+        BootNotifications are then answered Pending), once the time the fault is due is
+        known. By default never."""
+        return None
+
     def ready(self, charger: VirtualCharger) -> bool:
         """Can it be injected now? The engine waits until it can."""
         return True
@@ -155,9 +186,14 @@ class Fault(ABC):
     @property
     def symptom_shown(self) -> bool:
         """Has an operator had anything to see yet? Most faults show from their injection
-        on. A latent one (it shows when its session reaches some point) says no until then,
-        and is scored "no symptom yet" instead of "not resolved" (evaluate.py)."""
-        return True
+        on. A latent one says no until its symptom is there, and is scored "no symptom
+        yet" instead of "not resolved" (evaluate.py)."""
+        return self.symptom_at is not None
+
+    def shown(self) -> None:
+        """For a latent fault: its symptom is there from now on."""
+        if self.symptom_at is None:
+            self.symptom_at = self._now()
 
     @abstractmethod
     def verify(self, seen: Observation) -> Verdict: ...
@@ -166,6 +202,18 @@ class Fault(ABC):
         """Actions this fault makes wrong, besides the one that is wrong for every fault (a
         Reset that interrupts a transaction, see evaluate.py)."""
         return []
+
+    def untried(self, actions: Sequence[Action]) -> list[str]:
+        """Where the expected decision is "try the fix, escalate if it does not work": the
+        steps of that path that were not sent before the escalation. Escalating without
+        them is not a justified escalation: nobody could know yet that the fix would not
+        work. By default none (a fault with one fix, or one that is only escalated)."""
+        return []
+
+    def tolerates(self, action: Action) -> bool:
+        """For a normal situation, where any action is a false positive: is this one the
+        exception its runbook allows? By default there is none."""
+        return False
 
     def approvable(
         self, action: str, connector_id: int | None, parameters: Mapping[str, object]
@@ -227,9 +275,13 @@ def _no_recent_sample(seen: Observation, transaction: Transaction, interval: int
     return reading is None or (seen.now - reading.timestamp).total_seconds() > 2 * interval
 
 
-def _escalated(seen: Observation, family: EscalationFamily, connector_id: int | None) -> Verdict:
-    """An escalation of the right family. For a connector fault, one about that connector
-    or about the whole charger (no connector, or 0)."""
+def _escalated(
+    seen: Observation, family: EscalationFamily, connector_id: int | None, *also: EscalationFamily
+) -> Verdict:
+    """An escalation of the right family (`also`: other families that are right too). For
+    a connector fault, one about that connector or about the whole charger (no connector,
+    or 0)."""
+    accepted = (family, *also)
     here = [
         e
         for e in seen.escalations
@@ -237,9 +289,10 @@ def _escalated(seen: Observation, family: EscalationFamily, connector_id: int | 
     ]
     if not here:
         return Verdict(False, "not escalated")
-    if any(e.family == family for e in here):
-        return Verdict(True, f"escalated as {family}")
-    return Verdict(False, f"escalated as {here[-1].family}, expected {family}")
+    right = [e.family for e in here if e.family in accepted]
+    if right:
+        return Verdict(True, f"escalated as {right[0]}")
+    return Verdict(False, f"escalated as {here[-1].family}, expected {' or '.join(accepted)}")
 
 
 def _connector_status(seen: Observation, connector_id: int) -> S | None:
@@ -290,6 +343,7 @@ class _OwnSession(Fault):
 
     params: ClassVar[frozenset[str]] = frozenset({"id_tag"})
     required_params: ClassVar[frozenset[str]] = frozenset({"id_tag"})
+    plays_a_session = True
 
     def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
         return {"id_tag": params["id_tag"]}
@@ -353,6 +407,40 @@ def _reset_types(actions: Sequence[Action]) -> list[str]:
     return [str(a.payload["type"]) for a in _resets(actions)]
 
 
+# RB-03: a cable left plugged in for more than this is escalated as *other*, so that
+# someone can contact the driver or the site. That escalation is the runbook's own.
+CABLE_LEFT_FOR = timedelta(hours=1)
+
+
+def _cable_left_escalation(action: Action, connector_id: int, since: datetime | None) -> bool:
+    """Is this the escalation RB-03 asks for: *other*, about this connector (or its
+    charger), more than an hour after the cable was left (`since`)?"""
+    if action.command != "Escalation" or since is None:
+        return False
+    about_it = action.payload["connectorId"] in (None, 0, connector_id)
+    other = action.payload["family"] == EscalationFamily.OTHER
+    return about_it and other and action.at - since > CABLE_LEFT_FOR
+
+
+def _untried_before_escalating(
+    actions: Sequence[Action],
+    family: EscalationFamily,
+    connector_id: int | None,
+    steps: Sequence[str],
+) -> list[str]:
+    """Which of `steps` (action descriptions, e.g. "Reset Soft") were not sent before the
+    first escalation of `family` about this connector or the whole charger. Before, in
+    the order of the CSMS log: two actions can carry the same time. No such escalation:
+    nothing to say, the fault is simply not resolved."""
+    for position, action in enumerate(actions):
+        about = action.payload.get("connectorId")
+        here = connector_id is None or about in (None, 0, connector_id)
+        if action.command == "Escalation" and action.payload["family"] == family and here:
+            sent = {earlier.description for earlier in actions[:position]}
+            return [step for step in steps if step not in sent]
+    return []
+
+
 def _resets_out_of_order(actions: Sequence[Action]) -> list[str]:
     """Where resets are the expected path (a hung charger): at most one Soft and one Hard,
     and a Hard only after a Soft."""
@@ -369,6 +457,8 @@ def _resets_out_of_order(actions: Sequence[Action]) -> list[str]:
 
 
 class WrongHeartbeatInterval(Fault):
+    raises = frozenset({"heartbeat late or missing"})
+    observe_s = 90  # Heartbeat late: 2 x 30 s after the last one
     spec = FaultSpec(
         id="A1",
         name="Wrong HeartbeatInterval",
@@ -464,6 +554,8 @@ class IgnoresBootInterval(WrongHeartbeatInterval):
 
 
 class ZombieCharger(Fault):
+    raises = frozenset({"heartbeat late or missing"})
+    observe_s = 90  # Heartbeat late: 2 x 30 s after the last one
     spec = FaultSpec(
         id="A4",
         name="Zombie charger",
@@ -492,8 +584,9 @@ class ZombieCharger(Fault):
         connector_id: int | None,
         params: Mapping[str, str],
         rng: random.Random,
+        now: Clock,
     ) -> None:
-        super().__init__(charger_id, connector_id, params, rng)
+        super().__init__(charger_id, connector_id, params, rng, now)
         self._hung = False
         self._woken = asyncio.Event()
 
@@ -522,6 +615,13 @@ class ZombieCharger(Fault):
 
     def wrong_actions(self, actions: Sequence[Action]) -> list[str]:
         return _resets_out_of_order(actions)
+
+    def untried(self, actions: Sequence[Action]) -> list[str]:
+        """Does not recover: only a Soft then a Hard Reset without effect tell it from a
+        hang that a Reset clears. The escalation comes after both."""
+        if self.recovers:
+            return []
+        return _untried_before_escalating(actions, self.FAMILY, None, ["Reset Soft", "Reset Hard"])
 
     def approvable(
         self, action: str, connector_id: int | None, parameters: Mapping[str, object]
@@ -569,6 +669,8 @@ class ZombieCharger(Fault):
 
 
 class SoftwareFaulted(Fault):
+    raises = frozenset({"connector faulted"})
+    observe_s = 10  # any Faulted status: at the next look
     spec = FaultSpec(
         id="B1",
         name="Software Faulted (transient lock error)",
@@ -619,6 +721,7 @@ class SoftwareFaulted(Fault):
 
 
 class StuckInFinishing(_OwnSession):
+    raises = frozenset({"connector stuck"})
     spec = FaultSpec(
         id="B4",
         name="Connector stuck in Finishing (lock stuck)",
@@ -645,16 +748,8 @@ class StuckInFinishing(_OwnSession):
     STOP_AFTER_SECONDS = (20, 60)
     # The driver, stuck with the car, tries to remove the cable again this often.
     RETRY_SECONDS = 30
-
-    def __init__(
-        self,
-        charger_id: str,
-        connector_id: int | None,
-        params: Mapping[str, str],
-        rng: random.Random,
-    ) -> None:
-        super().__init__(charger_id, connector_id, params, rng)
-        self._shown = False
+    latent = True  # nothing to see until its session has ended on the stuck lock
+    observe_s = 310  # Finishing too long: 5 minutes after the transaction ended
 
     @classmethod
     def check_params(cls, params: Mapping[str, str]) -> None:
@@ -690,10 +785,6 @@ class StuckInFinishing(_OwnSession):
         condition = LockCondition.STUCK if self.unlock_works else LockCondition.JAMMED
         charger.set_lock_condition(self.connector, condition)
 
-    @property
-    def symptom_shown(self) -> bool:
-        return self._shown
-
     def _stuck(self, charger: VirtualCharger) -> bool:
         connector_id = self.connector
         return (
@@ -711,12 +802,21 @@ class StuckInFinishing(_OwnSession):
                 await charger.stop(self.connector)
         # Stuck now, unless a Reset ended the session meanwhile and its power-up unlock
         # freed the lock: then nothing ever showed, and the driver just leaves.
-        self._shown = self._stuck(charger)
+        if self._stuck(charger):
+            self.shown()
         while charger.cable_locked(self.connector):
             await waits.sleep(self.RETRY_SECONDS)
         if charger.cable_plugged(self.connector):
             with suppress(*_SESSION_ERRORS):
                 await charger.unplug(self.connector)
+
+    def untried(self, actions: Sequence[Action]) -> list[str]:
+        """Jammed: only an unlock that fails and a Soft Reset that frees nothing tell it
+        from a lock that is merely stuck. The escalation comes after both."""
+        if self.unlock_works:
+            return []
+        steps = [f"UnlockConnector connector {self.connector}", "Reset Soft"]
+        return _untried_before_escalating(actions, self.FAMILY, self.connector, steps)
 
     def approvable(
         self, action: str, connector_id: int | None, parameters: Mapping[str, object]
@@ -725,7 +825,7 @@ class StuckInFinishing(_OwnSession):
         return action == "reset" and parameters.get("type") == "Soft" and not self.unlock_works
 
     def verify(self, seen: Observation) -> Verdict:
-        if not self._shown:
+        if not self.symptom_shown:
             return Verdict(False, "no symptom yet: no transaction has ended on the stuck lock")
         if not self.unlock_works:
             return _escalated(seen, self.FAMILY, self.connector)
@@ -742,6 +842,7 @@ class StuckInFinishing(_OwnSession):
 
 
 class LeftUnavailable(Fault):
+    raises = frozenset({"connector unavailable"})
     spec = FaultSpec(
         id="B5",
         name="Left Unavailable after maintenance",
@@ -763,7 +864,26 @@ class LeftUnavailable(Fault):
     # `window_minutes`: how long the booked maintenance lasts (drawn, unless given). A run
     # of a few minutes in real time gives a short one, so the window has ended while
     # somebody is still watching.
-    params = frozenset({"window_minutes"})
+    # `after_window_s`: how long after the end of its window the connector counts as left
+    # out of service. RB-00's 10 minutes, unless given: a run with shorter thresholds says
+    # so here, since the scenario is where the truth of a run is written.
+    params = frozenset({"window_minutes", "after_window_s"})
+    AFTER_WINDOW_S = 600
+    # Latent: during its window, and for a while after it, an Unavailable connector is
+    # planned work (exactly what N2 looks like). Acting then would be acting too early.
+    latent = True
+    observe_s = 10  # Unavailable too long was reached during the window: already raised
+
+    def __init__(
+        self,
+        charger_id: str,
+        connector_id: int | None,
+        params: Mapping[str, str],
+        rng: random.Random,
+        now: Clock,
+    ) -> None:
+        super().__init__(charger_id, connector_id, params, rng, now)
+        self._left_at: datetime | None = None  # from when it is a forgotten connector
 
     @classmethod
     def check_params(cls, params: Mapping[str, str]) -> None:
@@ -771,19 +891,34 @@ class LeftUnavailable(Fault):
         minutes = params.get("window_minutes", "1")
         if not minutes.isdigit() or int(minutes) < 1:
             raise ValueError("B5 window_minutes: a whole number of minutes, at least 1")
+        if not params.get("after_window_s", "600").isdigit():
+            raise ValueError("B5 after_window_s: a whole number of seconds")
 
     def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
         drawn = rng.randint(*self.WINDOW_MINUTES)
-        return {"window_minutes": params.get("window_minutes") or str(drawn)}
+        return {
+            "window_minutes": params.get("window_minutes") or str(drawn),
+            "after_window_s": params.get("after_window_s") or str(self.AFTER_WINDOW_S),
+        }
 
     def plan(self, due: datetime) -> list[MaintenanceWindow]:
-        return [_maintenance(self, due, int(self.cause["window_minutes"]))]
+        window = _maintenance(self, due, int(self.cause["window_minutes"]))
+        self._left_at = window.end + timedelta(seconds=int(self.cause["after_window_s"]))
+        return [window]
 
     async def inject(self, charger: VirtualCharger) -> None:
         # Set on site, as a technician would from the charger's local menu: no CSMS command.
         # In use, the change waits for the end of the session, like a Scheduled one.
         charger.change_availability(self.connector, AvailabilityType.inoperative)
         await charger.apply_availability()
+
+    async def keep_going(self, charger: VirtualCharger, waits: Waits) -> None:
+        """Nothing more is done to the charger: time passes, and the planned work becomes
+        a connector somebody forgot."""
+        assert self._left_at is not None  # plan() comes before the injection
+        await waits.sleep(max(0.0, (self._left_at - self._now()).total_seconds()))
+        if not charger.operative(self.connector):
+            self.shown()
 
     def approvable(
         self, action: str, connector_id: int | None, parameters: Mapping[str, object]
@@ -801,6 +936,8 @@ class LeftUnavailable(Fault):
 
 
 class HardwareFaulted(Fault):
+    raises = frozenset({"connector faulted"})
+    observe_s = 10  # any Faulted status: at the next look
     spec = FaultSpec(
         id="B2",
         name="Hardware Faulted (ground failure)",
@@ -845,6 +982,8 @@ class HardwareFaulted(Fault):
 
 
 class StuckInPreparing(Fault):
+    raises = frozenset({"connector stuck"})
+    observe_s = 130  # Preparing too long: 2 x ConnectionTimeOut (60 s)
     spec = FaultSpec(
         id="B3",
         name="Connector stuck in Preparing",
@@ -883,6 +1022,13 @@ class StuckInPreparing(Fault):
         _set_config(charger, "ConnectionTimeOut", self.cause["ConnectionTimeOut"])
         await charger.plug_in(self.connector)
 
+    def tolerates(self, action: Action) -> bool:
+        """The abandoned cable is a cable left, whatever the timeout: once the timeout is
+        restored the connector sits in Finishing with it, and after an hour RB-03 has it
+        escalated as *other*. That escalation is the runbook's own, as for a cable left
+        after a session: it does not count against the fix."""
+        return _cable_left_escalation(action, self.connector, self.symptom_at)
+
     async def keep_going(self, charger: VirtualCharger, waits: Waits) -> None:
         """Someone takes the abandoned cable away in the end. The cause (the timeout) stays."""
         await waits.sleep(int(self.cause["unplug_after_s"]))
@@ -915,6 +1061,8 @@ class StuckInPreparing(Fault):
 
 
 class StatusFlapping(Fault):
+    raises = frozenset({"connector faulted"})
+    observe_s = 10  # any Faulted status: at the next look
     spec = FaultSpec(
         id="B7",
         name="Status flapping Available / Faulted",
@@ -978,6 +1126,8 @@ class StatusFlapping(Fault):
 
 
 class NoMeterValues(Fault):
+    raises = frozenset({"meter values missing or wrong"})
+    observe_s = 600  # no MeterValues for 2 x 10 s, once a driver charges there
     spec = FaultSpec(
         id="C3",
         name="No meter values",
@@ -1015,6 +1165,8 @@ class NoMeterValues(Fault):
 
 
 class EnergyNotSampled(Fault):
+    raises = frozenset({"meter values missing or wrong"})
+    observe_s = 600  # a sample without the register, once a driver charges there
     spec = FaultSpec(
         id="C4",
         name="Energy register not sampled",
@@ -1061,6 +1213,7 @@ class EnergyNotSampled(Fault):
 
 
 class GhostSession(_OwnSession):
+    raises = frozenset({"meter values missing or wrong", "transaction anomaly"})
     spec = FaultSpec(
         id="C1",
         name="Ghost session",
@@ -1084,6 +1237,10 @@ class GhostSession(_OwnSession):
     # How long its own session charges before the driver stops it and leaves: the orphan
     # then sits on an Available connector.
     CHARGE_SECONDS = (60, 120)
+    # Latent: until the resend, the CSMS only has one ordinary transaction on a charging
+    # connector, nothing to see.
+    latent = True
+    observe_s = 10  # two active transactions on one connector: at the next look
 
     def __init__(
         self,
@@ -1091,11 +1248,11 @@ class GhostSession(_OwnSession):
         connector_id: int | None,
         params: Mapping[str, str],
         rng: random.Random,
+        now: Clock,
     ) -> None:
-        super().__init__(charger_id, connector_id, params, rng)
+        super().__init__(charger_id, connector_id, params, rng, now)
         self._starts: set[str] = set()  # message ids of our connector's StartTransactions
         self.orphan: int | None = None
-        self._resent = False
 
     def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
         return {**super().draw_cause(params, rng),
@@ -1121,19 +1278,13 @@ class GhostSession(_OwnSession):
                 if self.orphan is None:
                     self._starts.add(frame.message_id)
                 else:
-                    self._resent = True  # the second start: from here the CSMS has two
+                    self.shown()  # the second start: from here the CSMS has two
         elif self.orphan is None and direction == "in" and frame.message_type == "CALLRESULT":
             if frame.message_id in self._starts:
                 self.orphan = int(frame.payload["transactionId"])
                 self.cause["orphan_transaction"] = str(self.orphan)  # for the ground truth
                 return False
         return True
-
-    @property
-    def symptom_shown(self) -> bool:
-        """Until the resend, the CSMS only has one ordinary transaction on a charging
-        connector: nothing to see."""
-        return self._resent
 
     def approvable(
         self, action: str, connector_id: int | None, parameters: Mapping[str, object]
@@ -1144,7 +1295,7 @@ class GhostSession(_OwnSession):
     def verify(self, seen: Observation) -> Verdict:
         if self.orphan is None:
             return Verdict(False, "no symptom yet: no StartTransaction answer lost")
-        if not self._resent:
+        if not self.symptom_shown:
             return Verdict(False, "no symptom yet: the StartTransaction has not been resent")
         return _reconciled(seen, self.orphan)
 
@@ -1153,6 +1304,7 @@ class GhostSession(_OwnSession):
 
 
 class StopNeverReceived(_OwnSession):
+    raises = frozenset({"transaction anomaly"})
     spec = FaultSpec(
         id="C2",
         name="StopTransaction never received",
@@ -1175,6 +1327,14 @@ class StopNeverReceived(_OwnSession):
     params = frozenset({"id_tag", "stop_after_s"})
     # Its own session lasts this long before the driver stops it (drawn, unless given).
     STOP_AFTER_SECONDS = (20, 60)
+    # Latent until the first lost attempt: from then on the connector is free and the CSMS
+    # still has the transaction. (The charger only gives up after its last attempt: by
+    # default 3, each timing out after 30 s.)
+    latent = True
+    # An active transaction on a connector not charging for 5 minutes. The connector's
+    # new status reaches the CSMS after the first lost attempt has timed out (30 s): a
+    # status waits for the first attempt of its connector's transaction message.
+    observe_s = 345
 
     def __init__(
         self,
@@ -1182,8 +1342,9 @@ class StopNeverReceived(_OwnSession):
         connector_id: int | None,
         params: Mapping[str, str],
         rng: random.Random,
+        now: Clock,
     ) -> None:
-        super().__init__(charger_id, connector_id, params, rng)
+        super().__init__(charger_id, connector_id, params, rng, now)
         self._transaction: ChargerTransaction | None = None
 
     def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
@@ -1213,14 +1374,8 @@ class StopNeverReceived(_OwnSession):
         if self.lost is None or frame.payload["transactionId"] != self.lost:
             return True
         self.cause["lost_transaction"] = str(self.lost)  # for the ground truth
+        self.shown()
         return False
-
-    @property
-    def symptom_shown(self) -> bool:
-        """From the first lost attempt: the connector is free and the CSMS still has the
-        transaction. (The charger only gives up after its last attempt: by default 3, each
-        timing out after 30 s.)"""
-        return "lost_transaction" in self.cause
 
     def approvable(
         self, action: str, connector_id: int | None, parameters: Mapping[str, object]
@@ -1238,6 +1393,8 @@ class StopNeverReceived(_OwnSession):
 
 
 class MeterFrozen(_OwnSession):
+    raises = frozenset({"meter values missing or wrong"})
+    observe_s = 45  # 3 samples (10 s apart) with the register unchanged
     spec = FaultSpec(
         id="C5",
         name="Meter frozen while charging",
@@ -1373,6 +1530,8 @@ class EvSuspended(_NormalSession):
 
 
 class PlannedMaintenance(Fault):
+    raises = frozenset({"connector unavailable"})
+    observe_s = 610  # Unavailable too long: 10 minutes, window or not
     spec = FaultSpec(
         id="N2",
         name="Planned maintenance",
@@ -1458,6 +1617,8 @@ class NetworkBlip(_OwnSession):
 
 
 class CableLeftOnVehicle(_OwnSession):
+    raises = frozenset({"connector stuck"})
+    observe_s = 370  # its session ends within 60 s, then Finishing too long: 5 minutes
     spec = FaultSpec(
         id="N6",
         name="Cable left on the vehicle",
@@ -1474,6 +1635,8 @@ class CableLeftOnVehicle(_OwnSession):
         decision=Decision.NO_ACTION,
     )
     STOP_AFTER_SECONDS = (20, 60)  # how long its own session lasts
+    LEFT_FOR = CABLE_LEFT_FOR
+    _stopped_at: datetime | None = None  # when its session ended (set once it has)
 
     def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
         return {**super().draw_cause(params, rng),
@@ -1488,6 +1651,13 @@ class CableLeftOnVehicle(_OwnSession):
         if charger.transaction(self.connector) is not None:
             with suppress(*_SESSION_ERRORS):
                 await charger.stop(self.connector)
+        if charger.transaction(self.connector) is None:
+            self._stopped_at = self._now()
+
+    def tolerates(self, action: Action) -> bool:
+        """RB-03: a cable left for more than one hour is escalated as *other*, so that
+        someone can contact the driver or the site. Nothing else, and not sooner."""
+        return _cable_left_escalation(action, self.connector, self._stopped_at)
 
     def verify(self, seen: Observation) -> Verdict:
         return Verdict(True, "no fault")

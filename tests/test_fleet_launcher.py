@@ -20,10 +20,10 @@ from fakes import (
     running_csms,
     wait_until,
 )
-from manual_time import ManualTime
 from ocpp_ops.fleet.config import ChargerTemplate, Fleet
 from ocpp_ops.fleet.launcher import FleetMember, build_fleet, charger_seed, run_fleet
 from ocpp_ops.message_log import LogRecord, MessageLog
+from ocpp_ops.virtual_time import ManualTime
 from sim import asleep, assert_closed_cleanly
 
 JITTER = 10.0

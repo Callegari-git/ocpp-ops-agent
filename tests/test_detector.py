@@ -11,8 +11,7 @@ from ocpp.v16.enums import AuthorizationStatus, Reason
 from ocpp.v16.enums import ChargePointErrorCode as E
 from ocpp.v16.enums import ChargePointStatus as S
 
-from fakes import HEARTBEAT_INTERVAL, FakeClock, running_csms, wait_until
-from manual_time import ManualTime
+from fakes import HEARTBEAT_INTERVAL, running_csms, wait_until
 from ocpp_ops.agent.detector import Detection, Detector, Observed, detect
 from ocpp_ops.agent.incidents import Closure, Event, Incident, IncidentLog, Status, Symptom
 from ocpp_ops.agent.thresholds import Thresholds
@@ -20,6 +19,7 @@ from ocpp_ops.csms.registry import ENERGY_REGISTER, POWER, MeterReading, Registr
 from ocpp_ops.fleet.config import ChargerSpec, load_fleet
 from ocpp_ops.fleet.reference import standard_sheet
 from ocpp_ops.fleet.status_rows import rows_from_registry
+from ocpp_ops.virtual_time import FakeClock, ManualTime
 
 # Reused as they are: the fleet-with-drivers harness of the usage tests.
 from test_usage import _build, _fleet, _quiet, _running_fleet
@@ -89,7 +89,7 @@ def test_the_defaults_are_the_general_runbook_s_table() -> None:
     table = (ROOT / "docs/runbooks/RB-00-general-rules.md").read_text(encoding="utf-8")
     for phrase in (
         "More than 2 × the standard sheet's ConnectionTimeOut",
-        "More than 5 minutes after the transaction ended",
+        "More than 5 minutes with no active transaction",
         "More than 10 minutes after the end of its maintenance window",
         "At least 2 Faulted episodes on the same connector within 30 minutes",
         "unchanged over 3 consecutive samples",
@@ -393,7 +393,7 @@ def test_resolved_but_still_there_reopens_the_same_incident(
     assert raised == [incident, incident]
 
 
-def test_escalated_nothing_while_it_lasts_then_a_recurrence_reopens(
+def test_escalated_each_new_episode_is_evidence_while_the_escalation_stands(
     registry: Registry, clock: FakeClock, log: IncidentLog, raised: list[Incident]
 ) -> None:
     detector = _detector(registry, clock, log, raised)
@@ -421,10 +421,91 @@ def test_escalated_nothing_while_it_lasts_then_a_recurrence_reopens(
     seen = [e for e in incident.events if e.event == Event.SYMPTOM_SEEN]
     assert [e.details["detail"] for e in seen] == ["connector 2 Faulted (GroundFailure)"] * 2
     assert incident.status == Status.CLOSED and raised == [incident]
-    # More than an hour after the escalation, a new episode reopens it.
-    assert episode(20) == [incident]
-    assert incident.events[-1].details["previous_outcome"] == "escalated"
-    assert raised == [incident, incident]
+    # More than an hour after the escalation: the escalation still stands (nobody has
+    # come), so a new episode is still evidence, not a recurrence.
+    assert episode(20) == [] and episode(120) == []
+    assert len([e for e in incident.events if e.event == Event.SYMPTOM_SEEN]) == 4
+    assert incident.status == Status.CLOSED and raised == [incident]
+
+
+def _taken_out(log: IncidentLog, incident: Incident, connector_id: int, answer: str) -> None:
+    """An availability change as the operations record it (out of service)."""
+    log.record(
+        incident.id,
+        Event.ACTION_APPLIED,
+        AGENT,
+        action="change_availability",
+        parameters={"in_service": False, "connector_id": connector_id},
+        answer=answer,
+    )
+
+
+@pytest.mark.parametrize("on_connector", [2, 0], ids=["the connector", "the whole charger"])
+@pytest.mark.parametrize("closed", [False, True], ids=["still worked", "closed as escalated"])
+def test_a_connector_taken_out_of_service_under_an_escalation_is_not_raised(
+    registry: Registry,
+    clock: FakeClock,
+    log: IncidentLog,
+    raised: list[Incident],
+    on_connector: int,
+    closed: bool,
+) -> None:
+    """A broken meter on connector 2: escalated, and the connector taken out of service
+    so that no session runs uncounted. Unavailable is then that order carried out: no
+    second incident, as long as the escalation stands."""
+    detector = _detector(registry, clock, log, raised)
+    meter = log.open(("CP_1", 2, Symptom.METER), "register frozen", {}, "a rule")
+    log.escalate(meter.id, AGENT, "meter failure", "the register does not move")
+    _taken_out(log, meter, on_connector, "Scheduled")
+    if closed:
+        log.close(meter.id, AGENT, Closure.ESCALATED, "technician needed")
+    registry.record_status("CP_1", 2, S.unavailable, E.no_error)
+    clock.advance(T.unavailable_s + 1)
+
+    assert detector.check() == [] and raised == []
+    assert detector.present(("CP_1", 2, Symptom.UNAVAILABLE))  # seen, and expected
+    # The other connector going Unavailable is nobody's order, unless the whole charger
+    # was taken out.
+    registry.record_status("CP_1", 1, S.unavailable, E.no_error)
+    clock.advance(T.unavailable_s + 1)
+    assert [i.key for i in detector.check()] == (
+        [] if on_connector == 0 else [("CP_1", 1, Symptom.UNAVAILABLE)]
+    )
+
+
+@pytest.mark.parametrize(
+    "what",
+    ["no escalation", "rejected", "another connector", "put back since", "concluded otherwise"],
+)
+def test_an_unavailable_connector_nobody_s_escalation_explains_is_raised(
+    registry: Registry, clock: FakeClock, log: IncidentLog, raised: list[Incident], what: str
+) -> None:
+    detector = _detector(registry, clock, log, raised)
+    meter = log.open(("CP_1", 2, Symptom.METER), "register frozen", {}, "a rule")
+    if what != "no escalation":
+        log.escalate(meter.id, AGENT, "meter failure", "the register does not move")
+    _taken_out(log, meter, 1 if what == "another connector" else 2, (
+        "Rejected" if what == "rejected" else "Accepted"
+    ))  # fmt: skip
+    if what == "put back since":
+        log.record(
+            meter.id,
+            Event.ACTION_APPLIED,
+            AGENT,
+            action="change_availability",
+            parameters={"in_service": True, "connector_id": 2},
+            answer="Accepted",
+        )
+    if what == "concluded otherwise":
+        # Escalated, then back and closed as resolved: nobody holds it out any more.
+        log.close(meter.id, AGENT, Closure.ESCALATED, "technician needed")
+        log.reopen(meter.id, "frozen again")
+        log.close(meter.id, AGENT, Closure.RESOLVED, "the meter was replaced")
+    registry.record_status("CP_1", 2, S.unavailable, E.no_error)
+    clock.advance(T.unavailable_s + 1)
+
+    [incident] = detector.check()
+    assert incident.key == ("CP_1", 2, Symptom.UNAVAILABLE) and raised == [incident]
 
 
 def test_no_action_needed_is_looked_at_again_when_the_follow_up_is_due(

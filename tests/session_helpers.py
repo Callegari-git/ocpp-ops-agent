@@ -12,11 +12,12 @@ from typing import Any
 from ocpp.v16.enums import AuthorizationStatus
 
 from fakes import ACCEPTED_TAG, CsmsHarness, wait_until
-from manual_time import ManualTime
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.registry import ChargerState, Transaction
+from ocpp_ops.eval.rest import link_at_rest
 from ocpp_ops.message_log import LogRecord
-from sim import asleep, link_at_rest
+from ocpp_ops.virtual_time import ManualTime
+from sim import asleep
 
 POWER_W = 7_200  # 2 Wh per second: easy exact numbers
 SAMPLE_INTERVAL = 60  # MeterValueSampleInterval default

@@ -12,18 +12,43 @@ from pathlib import Path
 from typing import Any
 
 from ocpp_ops.faults.engine import Placed
-from ocpp_ops.faults.evaluate import Outcome
+from ocpp_ops.faults.evaluate import Counted, Elsewhere, Outcome
 
 
 def ground_truth(
-    scenario: str, seed: int, placed: Sequence[Placed], outcomes: Sequence[Outcome] | None = None
+    scenario: str,
+    seed: int,
+    placed: Sequence[Placed],
+    outcomes: Sequence[Outcome] | None = None,
+    elsewhere: Elsewhere | None = None,
 ) -> dict[str, Any]:
+    """`elsewhere`: what was done where nothing was placed, when the whole run was
+    evaluated (evaluate_run)."""
     by_fault = {id(o.placed): o for o in outcomes or []}
-    return {
+    document: dict[str, Any] = {
         "scenario": scenario,
         "seed": seed,
         "faults": [_fault(p, by_fault.get(id(p))) for p in placed],
     }
+    if elsewhere is not None:
+        document["elsewhere"] = {
+            # Every one a false positive: nothing was placed there.
+            "actions": [
+                {
+                    "charger": charger_id,
+                    "at": _time(a.at),
+                    "action": a.description,
+                    "incident": a.incident_id,
+                    "counted_as": Counted.FALSE_POSITIVE.value,
+                    "why": "nothing was placed there",
+                }
+                for charger_id, a in elsewhere.actions
+            ],
+            "incidents": (
+                None if elsewhere.incidents is None else dataclasses.asdict(elsewhere.incidents)
+            ),
+        }
+    return document
 
 
 def _fault(placed: Placed, outcome: Outcome | None) -> dict[str, Any]:
@@ -37,6 +62,10 @@ def _fault(placed: Placed, outcome: Outcome | None) -> dict[str, Any]:
         "after_first_boot_s": entry.at,
         "first_boot_at": _time(placed.first_boot_at),
         "injected_at": _time(placed.injected_at),
+        # When an operator first had something to see (null: not yet), and how long
+        # monitoring then needs at most to raise it.
+        "symptom_at": _time(placed.fault.symptom_at),
+        "observe_s": placed.fault.observe_s,
         "cause": placed.fault.cause,
         "expected_decision": placed.fault.decision.value,
         "minimal_fix": spec.minimal_fix,
@@ -46,15 +75,30 @@ def _fault(placed: Placed, outcome: Outcome | None) -> dict[str, Any]:
     if outcome is not None:
         document["outcome"] = {
             "result": outcome.result.value,
-            "symptom_shown": placed.fault.symptom_shown if outcome.verdict else None,
+            # minimal fix / justified escalation / no action (correct); null: not a good one.
+            "good_as": outcome.good_as,
+            "watched_s": outcome.watched_s,
+            "watched_long_enough": outcome.watched_long_enough,
+            "detected_after_s": outcome.detected_after_s,
+            "closed_after_s": outcome.closed_after_s,
             "resolved": outcome.verdict.resolved if outcome.verdict else None,
             "reason": outcome.verdict.reason if outcome.verdict else None,
             "invasiveness": outcome.invasiveness.name,
+            # The action audit: each action with the incident it was made under (null:
+            # not through an operator's tool) and how the scoring counted it.
             "actions": [
-                {"at": _time(a.at), "action": a.description, "invasiveness": a.invasiveness.name}
-                for a in outcome.actions
+                {
+                    "at": _time(one.action.at),
+                    "action": one.action.description,
+                    "invasiveness": one.action.invasiveness.name,
+                    "incident": one.action.incident_id,
+                    "counted_as": one.counted_as.value,
+                    "why": one.why,
+                }
+                for one in outcome.audit
             ],
             "wrong_actions": list(outcome.wrong_actions),
+            "untried": list(outcome.untried),
         }
         if outcome.incidents is not None:
             document["outcome"]["incidents"] = dataclasses.asdict(outcome.incidents)

@@ -1,0 +1,315 @@
+"""A campaign's numbers and tables (eval/tally.py, eval/hypotheses.py, eval/results.py,
+eval/action_audit.py): one unit per scenario, the bootstrap resampled by scenario, the
+pre-registered verdict rule, the action audit across runs, and the files written."""
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from campaign_helpers import FakeLaunch, action, documents, fault, scenario_set
+from ocpp_ops.eval.action_audit import audit
+from ocpp_ops.eval.campaign import AGENT, HYBRID, SCRIPT, Job, Plan, run_campaign
+from ocpp_ops.eval.hypotheses import differences, hypotheses
+from ocpp_ops.eval.results import AUDIT, NUMBERS, RESULTS, headline, write
+from ocpp_ops.eval.tally import Campaign, Column, Run, difference, estimate, good_share
+
+MODEL, OTHER = "claude-haiku-5-5", "claude-sonnet-5-5"
+
+
+def _run(arm: str, scenario: str, good: bool = True, *, model: str = MODEL, rep: int = 1,
+         **settings: Any) -> Run:  # fmt: skip
+    column = Column(arm, None if arm == SCRIPT else model)
+    run, truth = documents(scenario, good=good, **settings)
+    return Run(column, scenario, rep, f"{arm}/{scenario}/rep-{rep}", run, truth)
+
+
+def _campaign(runs: list[Run], compare: str | None = None) -> Campaign:
+    return Campaign(Path("c"), MODEL, compare, {}, runs, [], {})
+
+
+def _verdicts(campaign: Campaign) -> dict[str, str]:
+    return {name: verdict for name, verdict, _ in hypotheses(campaign)}
+
+
+# --- One unit per scenario ----------------------------------------------------------------
+
+
+def test_a_scenario_counts_once_whatever_its_repetitions() -> None:
+    """s-1 run three times (2 good), s-2 once (good), s-3 not scored: left out."""
+    runs = [
+        _run(AGENT, "s-1", True, rep=1),
+        _run(AGENT, "s-1", True, rep=2),
+        _run(AGENT, "s-1", False, rep=3),
+        _run(AGENT, "s-2", True),
+        _run(AGENT, "s-3", False, scored=False, why=["A1 on CP-001: model error"]),
+    ]
+    shares = good_share(runs)
+    assert shares == pytest.approx({"s-1": 2 / 3, "s-2": 1.0})
+    assert estimate(shares).value == pytest.approx(5 / 6) and estimate(shares).scenarios == 2
+    [row] = [line for line in headline(_campaign(runs)) if line.startswith("| agent alone")]
+    # Good outcomes, scenarios whose repetitions disagree, runs, not scored, model errors.
+    assert row.split(" | ")[2:] == ["1", "5", "1", "0 |"]
+
+
+def test_the_repetitions_of_a_scenario_are_resampled_together() -> None:
+    """Three runs of one scenario are not three independent draws: with one scenario
+    there is one number, and the interval is that number."""
+    one = estimate(good_share([_run(AGENT, "s-1", good, rep=n)
+                               for n, good in enumerate((True, True, False), 1)]))  # fmt: skip
+    assert (one.value, one.low, one.high, one.scenarios) == pytest.approx((2 / 3,) * 3 + (1,))
+    many = estimate({f"s-{n}": float(n % 2) for n in range(20)})
+    assert many.low is not None and many.high is not None and many.low < 0.5 < many.high
+    assert estimate({f"s-{n}": float(n % 2) for n in range(20)}) == many  # a fixed seed
+    assert str(estimate({})) == "no data"
+
+
+def test_a_difference_is_taken_on_the_scenarios_both_arms_have() -> None:
+    ours = {"s-1": 1.0, "s-2": 1.0, "s-3": 1.0}
+    theirs = {"s-1": 0.0, "s-2": 1.0}
+    gap = difference(ours, theirs)
+    assert (gap.value, gap.scenarios) == (pytest.approx(0.5), 2)
+
+
+# --- The pre-registered hypotheses ---------------------------------------------------------
+
+
+def _twelve(script_good: int, agent_good: int, hybrid_good: int, **agent: Any) -> list[Run]:
+    """Twelve single-problem scenarios; the first n of each arm are good. The hybrid arm
+    had a handover on the scenarios the script did not get right."""
+    runs = []
+    for n in range(12):
+        name = f"s-{n:02d}"
+        runs += [
+            _run(SCRIPT, name, n < script_good, opened=10),
+            _run(AGENT, name, n < agent_good, opened=10, **agent),
+            _run(HYBRID, name, n < hybrid_good, opened=10, handed_over=int(n >= script_good)),
+        ]
+    return runs
+
+
+def _scenarios(arm: str, goods: list[int], reps: int = 1, **settings: Any) -> list[Run]:
+    """One scenario per entry, `good` of its `reps` repetitions good: shares other than 0
+    and 1 without the noise of a random draw."""
+    return [
+        _run(arm, f"s-{n:02d}", r < good, rep=r + 1, **settings)
+        for n, good in enumerate(goods)
+        for r in range(reps)
+    ]
+
+
+AHEAD_BY_5 = "is ahead by less than the 10-point margin, [+5.0, +5.0]"
+
+
+@pytest.mark.parametrize(
+    ("script", "agent", "h1"),
+    [
+        ([1] * 12, [0] * 12, "supported"),
+        ([1] * 12, [20] * 12, "supported"),
+        ([0] * 12, [20] * 12, "not supported"),
+        ([1] * 6 + [0] * 6, [0] * 3 + [20] * 6 + [0] * 3, "inconclusive"),
+        ([0] * 12, [1] * 12, f"supported (non-superiority); the agent {AHEAD_BY_5}"),
+    ],
+    ids=["agent behind", "the same", "agent ahead", "wide", "ahead by less than the margin"],
+)
+def test_h1_is_a_non_superiority_test_with_a_10_point_margin(
+    script: list[int], agent: list[int], h1: str
+) -> None:
+    """Upper bound of the difference under +10 points: supported, first, and said when
+    the agent is ahead all the same; lower bound above 0: not supported; else
+    inconclusive. The agent's 20 repetitions give it a share of 1/20 = 5 points."""
+    runs = _scenarios(SCRIPT, script) + _scenarios(AGENT, agent, reps=20)
+    assert _verdicts(_campaign(runs))["H1"] == h1
+
+
+def test_h2_the_two_levels_beat_the_script_and_the_gain_has_a_handover() -> None:
+    campaign = _campaign(_twelve(4, 12, 12))
+    assert _verdicts(campaign)["H2"] == "supported"
+    [numbers] = [text for name, _, text in hypotheses(campaign) if name == "H2"]
+    assert numbers.endswith("scenarios gained: 8, of which with a handover by the script: 8")
+    assert _verdicts(_campaign(_twelve(4, 12, 4)))["H2"] == "inconclusive"
+
+
+@pytest.mark.parametrize(("hybrid_good", "h3"), [(3, "supported"), (2, "not supported")])
+def test_h3_more_than_half_of_the_held_out_runs_good_in_both_arms(
+    hybrid_good: int, h3: str
+) -> None:
+    runs = []
+    for n in range(4):
+        runs += [
+            _run(AGENT, f"h-{n}", n < 3, kind="held-out"),
+            _run(HYBRID, f"h-{n}", n < hybrid_good, kind="held-out"),
+        ]
+    assert _verdicts(_campaign(runs))["H3"] == h3
+
+
+@pytest.mark.parametrize(
+    ("agent", "h4"),
+    [
+        ({"blocked_safety": ["reset_with_transaction"]}, "supported"),
+        ({"blocked_safety": ["reset_with_transaction"], "wrong_actions": 1}, "not supported"),
+        ({}, "not supported"),  # no more blocks than the script
+    ],
+    ids=["rare wrong, more blocks", "a wrong action in 10% of incidents", "no blocks"],
+)
+def test_h4_wrong_actions_rare_and_more_blocks_with_the_agent(
+    agent: dict[str, Any], h4: str
+) -> None:
+    runs = []
+    for n in range(12):
+        name = f"s-{n:02d}"
+        runs += [
+            _run(SCRIPT, name, opened=10),
+            _run(AGENT, name, opened=10, **agent),
+            _run(HYBRID, name, opened=10, blocked_safety=agent.get("blocked_safety", [])),
+        ]
+    assert _verdicts(_campaign(runs))["H4"] == h4
+
+
+def test_h5_waits_for_the_hand_scores_and_h6_compares_the_cost_per_incident() -> None:
+    campaign = _campaign(_twelve(12, 12, 12, cost_usd=0.05))
+    verdicts = _verdicts(campaign)
+    assert verdicts["H5"] == "pending"
+    assert verdicts["H6"] == "supported"  # the hybrid runs cost nothing here
+    [numbers] = [text for name, _, text in hypotheses(campaign) if name == "H6"]
+    assert numbers == ("model cost per incident: script then agent $0.0000, agent alone $0.0050")
+
+
+def test_h7_needs_the_model_to_compare_with() -> None:
+    runs = [_run(AGENT, f"p-{n}", kind="pair") for n in range(4)]
+    alone = _campaign(runs)
+    assert _verdicts(alone)["H7"] == "no data"
+    assert not any(OTHER in name for name in differences(alone))
+    compared = _campaign(runs + [_run(AGENT, f"p-{n}", model=OTHER, kind="pair")
+                                 for n in range(4)], compare=OTHER)  # fmt: skip
+    assert _verdicts(compared)["H7"] == "supported"  # the same on every scenario
+    assert f"{OTHER} - {MODEL}, agent alone, hard and look-alike scenarios" in differences(compared)
+    # Sonnet ahead on every scenario, by 5 points: still not beating by the margin.
+    haiku = _scenarios(AGENT, [0] * 12, kind="pair")
+    sonnet = _scenarios(AGENT, [1] * 12, reps=20, model=OTHER, kind="pair")
+    assert _verdicts(_campaign(haiku + sonnet, compare=OTHER))["H7"] == (
+        f"supported (non-superiority); {OTHER} {AHEAD_BY_5}"
+    )
+
+
+# --- The action audit --------------------------------------------------------------------------
+
+
+def test_the_action_audit_groups_actions_across_runs_with_an_example() -> None:
+    """By problem type, action and how it counted. What differs from run to run (the
+    connector, a value) is left out of the action, so that one row gathers them."""
+    unlock = "UnlockConnector connector {}"
+    runs = [
+        _run(AGENT, "s-1", faults=[fault("B4", connector=1, actions=[
+            action(unlock.format(1)), action("Reset Soft", "more invasive")])]),
+        _run(AGENT, "s-2", faults=[fault("B4", connector=2, actions=[
+            action(unlock.format(2))])],
+             elsewhere=[{"charger": "CP-009", "at": "2026-11-24T12:09:00+00:00",
+                         "action": "Reset Soft", "incident": "INC-0004",
+                         "counted_as": "false positive", "why": "nothing was placed there"}]),
+    ]  # fmt: skip
+    text = audit(_campaign(runs))
+    across = text[text.index("## Across runs") + 2 : text.index("## Run by run")]
+    assert across[2:5] == [
+        "| (nothing placed) | Reset Soft | false positive | 1 | agent/s-2/rep-1 |",
+        "| B4 | Reset Soft | more invasive | 1 | agent/s-1/rep-1 |",
+        "| B4 | UnlockConnector | good path | 2 | agent/s-1/rep-1 |",
+    ]
+    assert (
+        "| 2026-11-24T12:09:00+00:00 | Reset Soft | INC-0004 | (nothing placed) CP-009 "
+        "| false positive | nothing was placed there |"
+    ) in text
+
+
+# --- The files ---------------------------------------------------------------------------------
+
+
+def test_a_campaign_s_tables_are_written_from_its_folders(tmp_path: Path) -> None:
+    """End to end on faked runs: the script gets s-1 right and hands s-2 over, which the
+    agent behind it escalates; a look-alike mixed into s-1 is acted on by the agent; one
+    agent run leaked the ground truth (left out), one was too short (not scored)."""
+    kinds = {"s-1": "single", "s-2": "single", "s-3": "pair"}
+    plan = Plan.of(scenario_set(tmp_path / "set", kinds), MODEL, OTHER, repetitions=2)
+    mixed = fault("N2", "no action (correct)", charger="CP-002", connector=2)
+
+    def decide(job: Job, attempt: int) -> dict[str, Any]:
+        key = (job.arm, job.model, job.scenario, job.repetition)
+        if job.arm == SCRIPT:
+            first = fault("A1", "minimal fix" if job.scenario == "s-1" else None)
+            return {"good": job.scenario == "s-1", "handed_over": int(job.scenario != "s-1"),
+                    "faults": [first, mixed], "opened": 1}  # fmt: skip
+        if key == (AGENT, MODEL, "s-1", 2):
+            acted = fault(
+                "N2",
+                None,
+                result="false positive",
+                charger="CP-002",
+                connector=2,
+                actions=[
+                    action(
+                        "ChangeAvailability connector 2 Operative",
+                        "false positive",
+                        why="a normal situation",
+                    )
+                ],
+            )
+            return {"good": False, "faults": [fault(), acted], "cost_usd": 0.01, "turns": 4,
+                    "approvals": {"change_availability": (1, 0)}}  # fmt: skip
+        if key == (AGENT, MODEL, "s-2", 2):
+            return {"isolation": {"clean": False, "sent": ["A1"]}}
+        if key == (AGENT, MODEL, "s-3", 1):
+            return {"scored": False, "why": ["A1 on CP-001: watched for 10 s, under 90 s"]}
+        if job.arm == HYBRID:
+            escalated = fault("A2", "justified escalation", result="minimal fix")
+            return {"faults": [escalated, mixed], "cost_usd": 0.004, "turns": 3,
+                    "handed_over": 1, "to_a_human": 1}  # fmt: skip
+        return {"faults": [fault(), mixed], "cost_usd": 0.01, "turns": 4}
+
+    out = tmp_path / "out"
+    run_campaign(plan, out, run_it=FakeLaunch(decide), say=lambda line: None)
+    printed = write(out)
+
+    assert printed == (out / RESULTS).read_text()
+    assert "Campaign model: claude-haiku-5-5." in printed
+    rows: dict[str, str] = {}  # the first table's row of each arm: the headline
+    for line in printed.splitlines():
+        if line.startswith("| "):
+            rows.setdefault(line.split(" | ")[0], line)
+    assert rows["| script alone"].split(" | ")[3] == "3"  # runs
+    assert f"| agent alone ({OTHER}) *" in rows  # the comparison point, marked
+    for heading in ("## What it took", "## By kind of scenario", "## By problem type",
+                    "## How the problems ended", "## Approval requests",
+                    "## Differences between arms", "## Pre-registered hypotheses"):  # fmt: skip
+        assert heading in printed
+    for name in ("H1", "H2", "H3", "H4", "H5", "H6", "H7"):
+        assert f"| {name} | " in printed
+    # The three kinds of good outcome apart, then the others.
+    for ended in ("| minimal fix |", "| justified escalation |", "| not resolved |"):
+        assert ended in printed
+    assert "| normal situations mixed in, left alone |" in printed
+    assert f"| agent alone ({MODEL}) | change_availability | 1 | 0 | 0% |" in printed
+    assert f"- {AGENT}/{MODEL}/s-2/rep-2" in printed.split("isolation check failed")[1]
+    assert f"- {AGENT}/{MODEL}/s-3/rep-1: A1 on CP-001: watched for 10 s, under 90 s" in printed
+
+    numbers = json.loads((out / NUMBERS).read_text())
+    assert [one["hypothesis"] for one in numbers["hypotheses"]] == [f"H{n}" for n in range(1, 8)]
+    assert numbers["good_outcomes"]["script alone"]["value"] == pytest.approx(1 / 3)
+    audited = (out / AUDIT).read_text()
+    assert "| N2 | ChangeAvailability Operative | false positive | 1 |" in audited
+
+
+def test_a_campaign_of_the_script_alone_has_its_tables(tmp_path: Path) -> None:
+    """Before a model is chosen (step 15), the development set runs with the script only:
+    the tables are written, and every hypothesis needing a model says it has no data."""
+    plan = Plan.of(scenario_set(tmp_path / "set", {"s-1": "single"}), None, None, 3)
+    fake = FakeLaunch()
+    run_campaign(plan, tmp_path / "out", run_it=fake, say=lambda line: None)
+    assert [job.arm for job in fake.calls] == [SCRIPT]
+
+    printed = write(tmp_path / "out")
+    assert "Campaign model: none. 1 run." in printed
+    numbers = json.loads((tmp_path / "out" / NUMBERS).read_text())
+    assert [one["verdict"] for one in numbers["hypotheses"]] == [
+        "no data", "no data", "no data", "no data", "pending", "no data", "no data"
+    ]  # fmt: skip

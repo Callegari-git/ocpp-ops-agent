@@ -38,3 +38,7 @@ ground_truth/
 
 # End-to-end runs with a real model (make e2e): logs, transcripts, result files
 e2e/
+
+# Evaluation runs on virtual time (python -m ocpp_ops.eval.run --out runs/...): logs,
+# transcripts and result files, ground truth included
+runs/

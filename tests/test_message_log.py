@@ -7,8 +7,9 @@ import pytest
 from ocpp.v16.enums import ResetType
 from websockets.exceptions import ConnectionClosedError
 
-from fakes import CsmsHarness, FakeClock, fake_charger, wait_until
+from fakes import CsmsHarness, fake_charger, wait_until
 from ocpp_ops.message_log import LoggingConnection, LogRecord, MessageLog, parse_frame
+from ocpp_ops.virtual_time import FakeClock
 
 PENDING_TTL = timedelta(seconds=60)
 
