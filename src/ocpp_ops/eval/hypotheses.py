@@ -2,8 +2,12 @@
 H1 to H7, written before any test-set run), each with its numbers and its verdict.
 
 The verdict of a hypothesis stated on a difference follows the pre-registered wording:
-"beats" means the difference in share of good outcomes has a 95% bootstrap interval that
-excludes 0; an interval that includes 0 is inconclusive.
+- "beats" (H2): the difference in share of good outcomes has a 95% bootstrap interval that
+  excludes 0; an interval that includes 0 is inconclusive;
+- "does not beat" (H1, H7): non-superiority with a 10-point margin. Supported if the upper
+  bound of the interval is below +10 points (checked first: a gain smaller than the
+  margin, even a significant one, does not beat); not supported if the lower bound is
+  above 0; inconclusive otherwise.
 """
 
 from collections.abc import Sequence
@@ -27,6 +31,7 @@ from ocpp_ops.eval.tally import (
 )
 
 SINGLE = frozenset({"single"})
+MARGIN = 0.10  # of "does not beat": 10 points of share of good outcomes
 HELD_OUT = frozenset({"held-out"})
 
 
@@ -62,24 +67,29 @@ def differences(campaign: Campaign) -> dict[str, Estimate]:
     return found
 
 
-def _beats(one: Estimate) -> str | None:
-    """ "ahead": the interval excludes 0 on our side; "behind": on the other side;
-    "includes 0"; None: no data."""
+def _beats(one: Estimate) -> str:
+    """ "X beats Y", on the difference X - Y: supported if the interval is above 0, not
+    supported if it is below, inconclusive if it includes 0."""
     if one.low is None or one.high is None:
-        return None
-    return "ahead" if one.low > 0 else "behind" if one.high < 0 else "includes 0"
-
-
-def _on_a_difference(one: Estimate, claim_is_ahead: bool) -> str:
-    """The verdict of a hypothesis stated on a difference, by the pre-registered rule:
-    the interval includes 0: inconclusive. Otherwise it says who is ahead, and the
-    hypothesis is supported or not."""
-    side = _beats(one)
-    if side is None:
         return "no data"
-    if side == "includes 0":
-        return "inconclusive"
-    return "supported" if (side == "ahead") == claim_is_ahead else "not supported"
+    return "supported" if one.low > 0 else "not supported" if one.high < 0 else "inconclusive"
+
+
+def _does_not_beat(one: Estimate, who: str) -> str:
+    """ "X does not beat Y", on the difference X - Y (`who`: X), as a non-superiority test
+    with a 10-point margin. A gain smaller than the margin is still supported; when the
+    interval also excludes 0 the verdict says that X is ahead, so that it is not read as
+    "no difference"."""
+    if one.low is None or one.high is None:
+        return "no data"
+    if one.high < MARGIN:
+        if one.low > 0:
+            return (
+                f"supported (non-superiority); {who} is ahead by less than the "
+                f"{100 * MARGIN:.0f}-point margin, [{100 * one.low:+.1f}, {100 * one.high:+.1f}]"
+            )
+        return "supported"
+    return "not supported" if one.low > 0 else "inconclusive"
 
 
 def hypotheses(campaign: Campaign) -> list[tuple[str, str, str]]:
@@ -95,18 +105,18 @@ def hypotheses(campaign: Campaign) -> list[tuple[str, str, str]]:
     return [
         (
             "H1",
-            _on_a_difference(single, claim_is_ahead=False),
+            _does_not_beat(single, "the agent"),
             f"agent alone - script alone on single known problems: {points(single)}; "
             f"model cost of the script alone: ${total(script, work_of('cost_usd')):.2f}",
         ),
-        ("H2", _on_a_difference(whole, claim_is_ahead=True), _h2(whole, script, hybrid)),
+        ("H2", _beats(whole), _h2(whole, script, hybrid)),
         _h3(campaign),
         _h4(script, agent, hybrid),
         ("H5", "pending", "needs the hand scores of the escalation review"),
         _h6(agent, hybrid),
         (
             "H7",
-            _on_a_difference(hard, claim_is_ahead=False),
+            _does_not_beat(hard, str(other)),
             f"{other or 'no model to compare'} - {model}, agent alone, on hard and "
             f"look-alike scenarios: {points(hard)}",
         ),

@@ -89,15 +89,38 @@ def _twelve(script_good: int, agent_good: int, hybrid_good: int, **agent: Any) -
     return runs
 
 
+def _scenarios(arm: str, goods: list[int], reps: int = 1, **settings: Any) -> list[Run]:
+    """One scenario per entry, `good` of its `reps` repetitions good: shares other than 0
+    and 1 without the noise of a random draw."""
+    return [
+        _run(arm, f"s-{n:02d}", r < good, rep=r + 1, **settings)
+        for n, good in enumerate(goods)
+        for r in range(reps)
+    ]
+
+
+AHEAD_BY_5 = "is ahead by less than the 10-point margin, [+5.0, +5.0]"
+
+
 @pytest.mark.parametrize(
     ("script", "agent", "h1"),
-    [(12, 0, "supported"), (12, 12, "inconclusive"), (0, 12, "not supported")],
-    ids=["agent behind", "the same", "agent ahead"],
+    [
+        ([1] * 12, [0] * 12, "supported"),
+        ([1] * 12, [20] * 12, "supported"),
+        ([0] * 12, [20] * 12, "not supported"),
+        ([1] * 6 + [0] * 6, [0] * 3 + [20] * 6 + [0] * 3, "inconclusive"),
+        ([0] * 12, [1] * 12, f"supported (non-superiority); the agent {AHEAD_BY_5}"),
+    ],
+    ids=["agent behind", "the same", "agent ahead", "wide", "ahead by less than the margin"],
 )
-def test_h1_follows_the_pre_registered_rule(script: int, agent: int, h1: str) -> None:
-    """ "Does not beat": supported when the agent is behind with an interval that excludes
-    0, not supported when it is ahead; an interval with 0 in it is inconclusive."""
-    assert _verdicts(_campaign(_twelve(script, agent, script)))["H1"] == h1
+def test_h1_is_a_non_superiority_test_with_a_10_point_margin(
+    script: list[int], agent: list[int], h1: str
+) -> None:
+    """Upper bound of the difference under +10 points: supported, first, and said when
+    the agent is ahead all the same; lower bound above 0: not supported; else
+    inconclusive. The agent's 20 repetitions give it a share of 1/20 = 5 points."""
+    runs = _scenarios(SCRIPT, script) + _scenarios(AGENT, agent, reps=20)
+    assert _verdicts(_campaign(runs))["H1"] == h1
 
 
 def test_h2_the_two_levels_beat_the_script_and_the_gain_has_a_handover() -> None:
@@ -160,8 +183,14 @@ def test_h7_needs_the_model_to_compare_with() -> None:
     assert not any(OTHER in name for name in differences(alone))
     compared = _campaign(runs + [_run(AGENT, f"p-{n}", model=OTHER, kind="pair")
                                  for n in range(4)], compare=OTHER)  # fmt: skip
-    assert _verdicts(compared)["H7"] == "inconclusive"  # the same on every scenario
+    assert _verdicts(compared)["H7"] == "supported"  # the same on every scenario
     assert f"{OTHER} - {MODEL}, agent alone, hard and look-alike scenarios" in differences(compared)
+    # Sonnet ahead on every scenario, by 5 points: still not beating by the margin.
+    haiku = _scenarios(AGENT, [0] * 12, kind="pair")
+    sonnet = _scenarios(AGENT, [1] * 12, reps=20, model=OTHER, kind="pair")
+    assert _verdicts(_campaign(haiku + sonnet, compare=OTHER))["H7"] == (
+        f"supported (non-superiority); {OTHER} {AHEAD_BY_5}"
+    )
 
 
 # --- The action audit --------------------------------------------------------------------------

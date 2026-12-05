@@ -1187,6 +1187,21 @@ def test_the_script_names_a_flapping_connector_as_intermittent(tmp_path: Path) -
     assert _actions(outcome) == ["Escalation connector 1: intermittent connector failure"]
 
 
+def test_a_flapping_connector_escalated_stays_escalated_while_nobody_comes(
+    tmp_path: Path,
+) -> None:
+    """Two hours: no technician comes and the connector keeps flapping. Each new episode
+    is evidence on the escalated incident for as long as the escalation stands: never a
+    recurrence that reopens it, and never a handover that would undo the escalation (the
+    development runs dev-006, dev-008 and dev-022 ended that way about an hour after it)."""
+    outcome = _on_connector("B7", 7200, tmp_path)
+    assert (outcome["result"], outcome["good_as"]) == ("minimal fix", "justified escalation")
+    assert _actions(outcome) == ["Escalation connector 1: intermittent connector failure"]
+    incidents = outcome["incidents"]
+    assert (incidents["closures"], incidents["handed_by_script"]) == (["escalated"], [])
+    assert len(incidents["incidents"]) == 1
+
+
 def test_the_script_restores_the_timeout_of_a_connector_stuck_in_preparing(
     tmp_path: Path,
 ) -> None:
