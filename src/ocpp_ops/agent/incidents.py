@@ -443,7 +443,10 @@ def on_symptom(previous: Incident | None, now: datetime, cleared_since: bool) ->
     - Resolved, and it is there again within the hour: it was not resolved. Reopen.
     - Escalated or handed over: a human has it. Nothing while the symptom lasts. A new
       episode (gone, then back: an intermittent problem) is added to the incident as
-      evidence for an hour, without waking anybody; after that hour, it reopens it.
+      evidence, without waking anybody: for as long as the escalation stands (closed as
+      escalated: a technician is asked for, and an intermittent fault keeps flapping
+      until one comes; reopening it would undo a justified escalation); for an hour after
+      a handover without a conclusion, which then reopens it.
     - No action needed: nothing while the symptom lasts, until the follow-up asked at the
       closure (check_again_at) is due.
     - Resolved or no action needed, gone, then back: a recurrence. Within the hour,
@@ -459,7 +462,8 @@ def on_symptom(previous: Incident | None, now: datetime, cleared_since: bool) ->
     if with_a_human:
         if not cleared_since:
             return Step.SUPPRESS
-        return Step.NOTE if recent else Step.REOPEN
+        escalation_stands = previous.outcome == Closure.ESCALATED
+        return Step.NOTE if escalation_stands or recent else Step.REOPEN
     if cleared_since or previous.outcome == Closure.RESOLVED:
         return Step.REOPEN if recent else Step.OPEN
     if previous.check_again_at is not None and now >= previous.check_again_at:

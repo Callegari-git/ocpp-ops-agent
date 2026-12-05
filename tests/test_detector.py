@@ -393,7 +393,7 @@ def test_resolved_but_still_there_reopens_the_same_incident(
     assert raised == [incident, incident]
 
 
-def test_escalated_nothing_while_it_lasts_then_a_recurrence_reopens(
+def test_escalated_each_new_episode_is_evidence_while_the_escalation_stands(
     registry: Registry, clock: FakeClock, log: IncidentLog, raised: list[Incident]
 ) -> None:
     detector = _detector(registry, clock, log, raised)
@@ -421,10 +421,11 @@ def test_escalated_nothing_while_it_lasts_then_a_recurrence_reopens(
     seen = [e for e in incident.events if e.event == Event.SYMPTOM_SEEN]
     assert [e.details["detail"] for e in seen] == ["connector 2 Faulted (GroundFailure)"] * 2
     assert incident.status == Status.CLOSED and raised == [incident]
-    # More than an hour after the escalation, a new episode reopens it.
-    assert episode(20) == [incident]
-    assert incident.events[-1].details["previous_outcome"] == "escalated"
-    assert raised == [incident, incident]
+    # More than an hour after the escalation: the escalation still stands (nobody has
+    # come), so a new episode is still evidence, not a recurrence.
+    assert episode(20) == [] and episode(120) == []
+    assert len([e for e in incident.events if e.event == Event.SYMPTOM_SEEN]) == 4
+    assert incident.status == Status.CLOSED and raised == [incident]
 
 
 def _taken_out(log: IncidentLog, incident: Incident, connector_id: int, answer: str) -> None:

@@ -304,13 +304,15 @@ def test_a_human_has_it_nothing_while_the_symptom_lasts(
     closed_at = clock()
 
     assert on_symptom(incident, closed_at + 3 * HOUR, cleared_since=False) == Step.SUPPRESS
-    # Gone, then back (e.g. a connector that flaps): for an hour, one more line of evidence
-    # on the incident, and nobody is woken up. After that hour, it reopens it.
+    # Gone, then back (e.g. a connector that flaps): one more line of evidence on the
+    # incident, and nobody is woken up. For as long as the escalation stands; after a
+    # handover without a conclusion, for an hour, then it reopens it.
     assert on_symptom(incident, closed_at + timedelta(minutes=9), cleared_since=True) == Step.NOTE
     assert on_symptom(incident, closed_at + HOUR, cleared_since=True) == Step.NOTE
+    after_the_hour = Step.REOPEN if handed_over else Step.NOTE
     later = closed_at + HOUR + timedelta(seconds=1)
-    assert on_symptom(incident, later, cleared_since=True) == Step.REOPEN
-    assert on_symptom(incident, closed_at + 30 * HOUR, cleared_since=True) == Step.REOPEN
+    assert on_symptom(incident, later, cleared_since=True) == after_the_hour
+    assert on_symptom(incident, closed_at + 30 * HOUR, cleared_since=True) == after_the_hour
 
 
 def test_no_action_needed_waits_for_its_follow_up(log: IncidentLog, clock: FakeClock) -> None:
