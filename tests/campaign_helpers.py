@@ -21,17 +21,24 @@ def fault(
     connector: int | None = None,
     closed_after_s: float | None = 300.0,
     actions: Sequence[Mapping[str, Any]] = (),
+    incidents: Sequence[str] = (),
+    drawn: Mapping[str, str] | None = None,
+    expected: str = "fix",
 ) -> dict[str, Any]:
-    """One placed problem of result.json, with its outcome."""
+    """One placed problem of result.json, with its outcome. `incidents`: the ids of the
+    incidents attributed to it; `drawn`: its parameters (result.json's "cause")."""
     return {
         "fault": fault_id,
         "charger": charger,
         "connector": connector,
+        "cause": dict(drawn or {}),
+        "expected_decision": expected,
         "outcome": {
             "result": result or good_as or "not resolved",
             "good_as": good_as,
             "closed_after_s": closed_after_s,
             "actions": list(actions),
+            "incidents": {"incidents": list(incidents)},
         },
     }
 
@@ -108,12 +115,17 @@ def documents(
     return run, truth
 
 
-def write_run(folder: Path, **settings: Any) -> None:
-    """A finished run's folder (<scenario>/rep-<n>/): documents() written down."""
+def write_run(
+    folder: Path, *, incidents: Callable[[Path], None] | None = None, **settings: Any
+) -> None:
+    """A finished run's folder (<scenario>/rep-<n>/): documents() written down, and its
+    incident log if `incidents` writes one (into the folder it is given)."""
     folder.mkdir(parents=True, exist_ok=True)
     run, truth = documents(folder.parent.name, **settings)
     (folder / RESULT).write_text(json.dumps(truth), encoding="utf-8")
     (folder / RUN).write_text(json.dumps(run), encoding="utf-8")
+    if incidents is not None:
+        incidents(folder)
 
 
 # How a fake run of a job ends: write_run's settings, or None for a run that was cut

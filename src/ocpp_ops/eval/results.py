@@ -21,6 +21,7 @@ from typing import Any
 from ocpp_ops.eval.action_audit import audit
 from ocpp_ops.eval.campaign import AGENT, HYBRID, SCRIPT
 from ocpp_ops.eval.hypotheses import differences, hypotheses
+from ocpp_ops.eval.review import LIMIT
 from ocpp_ops.eval.tally import (
     Campaign,
     Column,
@@ -200,6 +201,24 @@ def approvals(campaign: Campaign) -> list[str]:
     return table(header, rows) if rows else ["No approval request.", ""]
 
 
+def escalation_review(campaign: Campaign) -> list[str]:
+    """The hand scores of the escalation review (eval/review.py), per writer."""
+    lines = ["## Escalation review", ""]
+    if campaign.review is None:
+        lines += ["Not scored yet (python -m ocpp_ops.eval.review).", ""]
+    else:
+        lines += table(
+            ["Written by", "Right symptom", "Evidence cited", "Clear ask"],
+            [
+                [writer, *(f"{n['yes']}/{n['of']} ({n['yes'] / n['of']:.0%})"
+                           for n in (per["right_symptom"], per["evidence_cited"],
+                                     per["clear_ask"]))]
+                for writer, per in sorted(campaign.review["summary"].items())
+            ],
+        )  # fmt: skip
+    return lines + [f"*{LIMIT}*", ""]
+
+
 def document(campaign: Campaign) -> list[str]:
     compared = ""
     if campaign.compare is not None:
@@ -248,6 +267,7 @@ def document(campaign: Campaign) -> list[str]:
         "## Pre-registered hypotheses",
         "",
         *table(["Hypothesis", "Verdict", "Numbers"], hypotheses(campaign)),
+        *escalation_review(campaign),
     ]  # fmt: skip
     if campaign.unusable:
         lines += ["## Runs left out: isolation check failed", ""]
