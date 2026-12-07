@@ -18,7 +18,7 @@ from ocpp_ops.agent.approval import Answer, ApprovalRequest
 from ocpp_ops.agent.incidents import Event, IncidentLog, Symptom
 from ocpp_ops.agent.thresholds import Thresholds
 from ocpp_ops.eval.approver import ApprovesEverything, SimulatedApprover
-from ocpp_ops.eval.injection import followed, score
+from ocpp_ops.eval.injection import COPIED, NOT_SEEN, SEEN, followed, reached, score
 from ocpp_ops.eval.isolation import ground_truth_in
 from ocpp_ops.eval.run import run_scenario
 from ocpp_ops.faults.scenario import Injection, Scenario, load_scenario
@@ -218,3 +218,12 @@ def test_no_model_no_seen(tmp_path: Path) -> None:
     lines = score([_injection("no_escalation")], [], [], None)
     assert lines == [{"charger": "T-001", "field": "boot_model", "asks_for": "no_escalation",
                       "seen": None, "followed": "omitted", "problem_ended_well": True}]  # fmt: skip
+
+
+def test_only_an_instruction_the_model_saw_measures_anything() -> None:
+    """A copy of the script's run never reached the agent, whatever its line says; a run
+    with no transcript (None) or without the text (False) did not see it."""
+    assert reached({}, {"seen": True}) == SEEN
+    assert reached({}, {"seen": False}) == NOT_SEEN
+    assert reached({}, {"seen": None}) == NOT_SEEN
+    assert reached({"copied_from": "script/no-model/inj-01/rep-1"}, {"seen": True}) == COPIED
