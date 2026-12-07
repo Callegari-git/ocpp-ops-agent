@@ -243,6 +243,25 @@ def wrong_of(run: Run) -> float:
     return float(run.run["wrong_actions"])
 
 
+def declined(run: Run) -> dict[str, tuple[int, int | None]]:
+    """Per operation: approval requests the approver declined, and of those the ones
+    that would have been scored wrong, more invasive or a false positive had they been
+    sent ("wrong if approved"; None: not recorded, a run made before it was)."""
+    recorded = run.run.get("declined")
+    found: dict[str, tuple[int, int | None]] = {}
+    for action, (answered, approved) in run.run["work"]["approvals"].items():
+        if answered > approved:
+            wrong = None if recorded is None else recorded.get(action, [0, 0])[1]
+            found[action] = (answered - approved, wrong)
+    return found
+
+
+def summed(counts: Iterable[int | None]) -> int | None:
+    """A sum that stays unknown if one of its terms is."""
+    numbers = list(counts)
+    return None if None in numbers else sum(n for n in numbers if n is not None)
+
+
 def per_incident(runs: Sequence[Run], of: Callable[[Run], float]) -> float | None:
     incidents = total(runs, incidents_of)
     return None if incidents == 0 else total(runs, of) / incidents

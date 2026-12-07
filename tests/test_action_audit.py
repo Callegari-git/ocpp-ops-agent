@@ -4,10 +4,22 @@ person reads to check the scoring rules on real runs."""
 
 import random
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+from ocpp_ops.agent.approval import NO_ANSWER_MARK
+from ocpp_ops.agent.incidents import Event, IncidentLog, Symptom
+from ocpp_ops.eval import run as run_module
 from ocpp_ops.faults.catalog import FAULTS, Fault
-from ocpp_ops.faults.evaluate import Counted, audit
+from ocpp_ops.faults.evaluate import (
+    Audited,
+    Counted,
+    Declined,
+    audit,
+    declined_requests,
+    would_count,
+)
 from ocpp_ops.faults.spec import Action, Invasiveness
 from ocpp_ops.message_log import LogRecord
 from ocpp_ops.virtual_time import FakeClock
@@ -100,3 +112,68 @@ def test_a_reset_that_interrupted_a_session_is_the_wrong_one() -> None:
         ("good path", ""),
     ]
     assert Counted("wrong") is Counted.WRONG
+
+
+# --- Approval requests the approver declined -----------------------------------------------
+
+
+def _propose(log: Any, incident_id: str, action: str, **parameters: Any) -> None:
+    log.record(incident_id, Event.ACTION_PROPOSED, "agent", action=action, parameters=parameters,
+               reason="r", dry_run=False, needs_approval=True)  # fmt: skip
+
+
+def test_a_declined_request_is_read_with_the_parameters_it_asked_for(tmp_path: Path) -> None:
+    """Approved, declined, or left without an answer: only the declined one is a declined
+    request (nobody judged the third). Its parameters are on the "proposed" line."""
+    with IncidentLog(tmp_path / "incidents.jsonl", FakeClock()) as log:
+        incident = log.open(("CP_1", 1, Symptom.FAULTED), "seen", {}, "rule")
+        _propose(log, incident.id, "reset", type="Soft")
+        log.record(incident.id, Event.ACTION_APPROVED, "a", action="reset", approver="sim")
+        _propose(log, incident.id, "reset", type="Hard")
+        log.record(incident.id, Event.ACTION_REFUSED, "a", action="reset", approver="sim")
+        _propose(log, incident.id, "change_availability", in_service=True, connector_id=1)
+        log.record(incident.id, Event.ACTION_REFUSED, "a", action="change_availability",
+                   approver=f"sim{NO_ANSWER_MARK}")  # fmt: skip
+        found = declined_requests(log.incidents())
+    [(request, action)] = found
+    assert request == "reset"
+    assert (action.command, action.payload, action.description) == (
+        "Reset",
+        {"type": "Hard"},
+        "Reset Hard",
+    )
+    assert (action.invasiveness, action.incident_id) == (I.RESET_HARD, incident.id)
+
+
+def _would_be(fault: Fault, done: list[Action], request: Action) -> tuple[str, bool]:
+    one = Declined("x", would_count(fault, done, [], NOW, request))
+    return one.would_be.counted_as.value, one.wrong_if_approved
+
+
+def test_a_declined_request_is_counted_as_the_scoring_would_have_counted_it_sent() -> None:
+    """A second Reset on a firmware that does not keep its interval would have been wrong;
+    putting a connector back after its maintenance is the fix; doing it during planned
+    maintenance is a false positive. Only the first and the last were right to stop."""
+    assert _would_be(_fault("A2"), [_reset(10)], _reset(100)) == ("wrong", True)
+    assert _would_be(_fault("B5"), [], _availability(60, "Operative")) == ("good path", False)
+    assert _would_be(_fault("N2"), [], _availability(60, "Operative")) == (
+        "false positive",
+        True,
+    )
+    # A Hard Reset where an escalation is all the path asks for: more invasive.
+    assert _would_be(_fault("B2"), [], _reset(60, "Hard")) == ("more invasive", True)
+
+
+def test_a_request_given_to_two_problems_counts_once_in_run_json() -> None:
+    """Per operation: [declined, wrong if approved]. Wrong if any problem it is given to
+    would have counted it so; one declined where nothing was placed is wrong too."""
+    request, other = _reset(100), _availability(50, "Operative")
+    outcomes: Any = [
+        SimpleNamespace(declined=(Declined("reset", Audited(request, Counted.WRONG)),)),
+        SimpleNamespace(declined=(Declined("reset", Audited(request, Counted.GOOD_PATH)),)),
+    ]
+    elsewhere: Any = SimpleNamespace(declined=(("CP_2", "change_availability", other),))
+    assert run_module._declined(outcomes, elsewhere) == {
+        "change_availability": [1, 1],
+        "reset": [1, 1],
+    }

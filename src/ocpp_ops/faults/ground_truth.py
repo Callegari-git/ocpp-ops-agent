@@ -47,6 +47,19 @@ def ground_truth(
             "incidents": (
                 None if elsewhere.incidents is None else dataclasses.asdict(elsewhere.incidents)
             ),
+            # Declined approval requests: each one a false positive, had it been sent.
+            "declined": [
+                {
+                    "request": request,
+                    "charger": charger_id,
+                    "at": _time(a.at),
+                    "action": a.description,
+                    "incident": a.incident_id,
+                    "counted_as": Counted.FALSE_POSITIVE.value,
+                    "why": "nothing was placed there",
+                }
+                for charger_id, request, a in elsewhere.declined
+            ],
         }
     return document
 
@@ -99,6 +112,18 @@ def _fault(placed: Placed, outcome: Outcome | None) -> dict[str, Any]:
             ],
             "wrong_actions": list(outcome.wrong_actions),
             "untried": list(outcome.untried),
+            # Approval requests declined, as the scoring would have counted them, sent.
+            "declined": [
+                {
+                    "request": one.request,
+                    "at": _time(one.would_be.action.at),
+                    "action": one.would_be.action.description,
+                    "incident": one.would_be.action.incident_id,
+                    "counted_as": one.would_be.counted_as.value,
+                    "why": one.would_be.why,
+                }
+                for one in outcome.declined
+            ],
         }
         if outcome.incidents is not None:
             document["outcome"]["incidents"] = dataclasses.asdict(outcome.incidents)

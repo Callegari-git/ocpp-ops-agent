@@ -78,7 +78,7 @@ class MakeUp:
         return self.single + self.look_alike + self.pair + self.held_out
 
 
-TEST = MakeUp(single=40, look_alike=10, pair=5, held_out=5)
+TEST = MakeUp(single=80, look_alike=40, pair=50, held_out=30)
 DEV = MakeUp(single=20, look_alike=5, pair=5, held_out=0)
 
 

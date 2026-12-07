@@ -15,12 +15,14 @@ from ocpp_ops.eval import campaign
 from ocpp_ops.eval.campaign import (
     AGENT,
     CAMPAIGN,
+    COMPARED,
     HYBRID,
     MAX_MODEL_ERRORS,
     SCRIPT,
     Job,
     Options,
     Plan,
+    compared,
     launch,
     read_run,
     run_campaign,
@@ -181,6 +183,37 @@ def test_the_tables_of_a_campaign_cut_halfway_know_its_plan(plan: Plan, tmp_path
 def test_a_comparison_is_with_another_model(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="the campaign's own"):
         Plan.of(scenario_set(tmp_path / "set", KINDS), MODEL, MODEL, repetitions=3)
+
+
+def test_the_model_to_compare_with_runs_on_40_hard_scenarios_drawn_from_the_set_seed(
+    tmp_path: Path,
+) -> None:
+    """Drawn among pairs, held-out types and look-alikes with sha256(set seed +
+    "/sonnet"): the same set gives the same draw, a subset keeps it, another seed
+    changes it. Single problems are never drawn."""
+    kinds: dict[str, str | None] = {f"s-{n:03d}": "single" for n in range(30)}
+    kinds |= {f"h-{n:03d}": ("pair", "held-out", "look-alike")[n % 3] for n in range(90)}
+    folder = scenario_set(tmp_path / "set", kinds, set_seed=1234)
+    plan = Plan.of(folder, MODEL, OTHER, repetitions=3)
+    drawn = [job.scenario for job in plan.comparison_jobs()]
+    assert len(drawn) == COMPARED == 40 and all(name.startswith("h-") for name in drawn)
+    assert {job.repetition for job in plan.comparison_jobs()} == {1}
+    assert drawn == compared([name for name in kinds if name.startswith("h-")], 1234)
+    assert Plan.of(folder, MODEL, OTHER, 3).compared == plan.compared  # reproducible
+    other = scenario_set(tmp_path / "other", kinds, set_seed=1235)
+    assert Plan.of(other, MODEL, OTHER, 3).compared != plan.compared
+    some = [drawn[0], "h-000" if "h-000" not in drawn else "h-001", "s-000"]
+    subset = Plan.of(folder, MODEL, OTHER, 3, only=some)
+    assert [job.scenario for job in subset.comparison_jobs()] == [drawn[0]]
+
+
+def test_a_set_with_few_hard_scenarios_or_no_seed_compares_on_all_of_them(tmp_path: Path) -> None:
+    kinds = {"p-1": "pair", "p-2": "look-alike", "s-1": "single"}
+    with_seed = Plan.of(scenario_set(tmp_path / "a", kinds, set_seed=1), MODEL, OTHER, 3)
+    without = Plan.of(scenario_set(tmp_path / "b", kinds), MODEL, OTHER, 3)
+    for plan in (with_seed, without):
+        assert [job.scenario for job in plan.comparison_jobs()] == ["p-1", "p-2"]
+    assert without.compared is None
 
 
 def test_one_run_is_one_process_of_the_run_command(

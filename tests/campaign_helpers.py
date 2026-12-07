@@ -80,12 +80,15 @@ def documents(
     blocked_process: Sequence[str] = (),
     approvals: Mapping[str, tuple[int, int]] | None = None,
     approvals_unanswered: int = 0,
+    declined: Mapping[str, tuple[int, int]] | None = None,
     faults: Sequence[Mapping[str, Any]] | None = None,
     elsewhere: Sequence[Mapping[str, Any]] = (),
     isolation: Mapping[str, Any] | None = None,
     wall_seconds: float = 40.0,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """run.json and result.json of one run, with what the tables read."""
+    """run.json and result.json of one run, with what the tables read. `declined`: per
+    operation, (requests declined, wrong if approved); None: a run made before run.json
+    recorded it."""
     faults = [fault()] if faults is None else list(faults)
     truth = {"scenario": scenario, "faults": faults,
              "elsewhere": {"actions": list(elsewhere), "incidents": None}}  # fmt: skip
@@ -113,6 +116,8 @@ def documents(
         "actions_elsewhere": len(elsewhere),
         "isolation": isolation,
     }
+    if declined is not None:
+        run["declined"] = {name: list(pair) for name, pair in declined.items()}
     return run, truth
 
 
@@ -153,15 +158,19 @@ class FakeLaunch:
         write_run(folder, **settings)
 
 
-def scenario_set(folder: Path, kinds: Mapping[str, str | None]) -> Path:
+def scenario_set(
+    folder: Path, kinds: Mapping[str, str | None], set_seed: int | None = None
+) -> Path:
     """A folder of scenario files (only what the runner reads: name and kind), with a
-    manifest naming one problem drawn for each."""
+    manifest naming one problem drawn for each (and the set's seed, if given)."""
     folder.mkdir(parents=True, exist_ok=True)
     listed = []
     for name, kind in kinds.items():
         lines = [f"name: {name}"] + ([f"kind: {kind}"] if kind else [])
         (folder / f"{name}.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8")
         listed.append({"name": name, "kind": kind, "problems": ["A1"]})
-    manifest = {"scenarios": listed}
+    manifest: dict[str, Any] = {"scenarios": listed}
+    if set_seed is not None:
+        manifest["set_seed"] = set_seed
     (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return folder

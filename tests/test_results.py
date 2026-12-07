@@ -12,7 +12,7 @@ from campaign_helpers import FakeLaunch, action, documents, fault, scenario_set
 from ocpp_ops.eval.action_audit import audit
 from ocpp_ops.eval.campaign import AGENT, HYBRID, SCRIPT, Job, Plan, run_campaign
 from ocpp_ops.eval.hypotheses import differences, hypotheses
-from ocpp_ops.eval.results import AUDIT, NUMBERS, RESULTS, headline, write
+from ocpp_ops.eval.results import AUDIT, NUMBERS, RESULTS, approvals, headline, write
 from ocpp_ops.eval.tally import Campaign, Column, Run, difference, estimate, good_share
 
 MODEL, OTHER = "claude-haiku-5-5", "claude-sonnet-5-5"
@@ -131,16 +131,23 @@ def test_h2_the_two_levels_beat_the_script_and_the_gain_has_a_handover() -> None
     assert _verdicts(_campaign(_twelve(4, 12, 4)))["H2"] == "inconclusive"
 
 
-@pytest.mark.parametrize(("hybrid_good", "h3"), [(3, "supported"), (2, "not supported")])
-def test_h3_more_than_half_of_the_held_out_runs_good_in_both_arms(
-    hybrid_good: int, h3: str
+@pytest.mark.parametrize(
+    ("agent_good", "hybrid_good", "h3"),
+    [
+        ([1] * 20, [1] * 20, "supported"),  # both intervals above 50%
+        ([1] * 20, [1] * 19 + [0], "supported"),
+        ([1] * 20, [1, 0] * 10, "inconclusive"),  # 50%: the interval holds 50%
+        ([1] * 3 + [0], [1] * 3 + [0], "inconclusive"),  # 75%, but on 4 scenarios
+        ([1] * 20, [0] * 20, "not supported"),  # an interval below 50%
+        ([0] * 19 + [1], [1] * 20, "not supported"),
+    ],
+    ids=["all good", "one bad", "half", "few scenarios", "one arm none", "one arm 5%"],
+)
+def test_h3_each_arm_more_than_half_good_on_the_held_out_types_by_its_interval(
+    agent_good: list[int], hybrid_good: list[int], h3: str
 ) -> None:
-    runs = []
-    for n in range(4):
-        runs += [
-            _run(AGENT, f"h-{n}", n < 3, kind="held-out"),
-            _run(HYBRID, f"h-{n}", n < hybrid_good, kind="held-out"),
-        ]
+    runs = _scenarios(AGENT, agent_good, kind="held-out")
+    runs += _scenarios(HYBRID, hybrid_good, kind="held-out")
     assert _verdicts(_campaign(runs))["H3"] == h3
 
 
@@ -184,7 +191,7 @@ def test_h7_needs_the_model_to_compare_with() -> None:
     compared = _campaign(runs + [_run(AGENT, f"p-{n}", model=OTHER, kind="pair")
                                  for n in range(4)], compare=OTHER)  # fmt: skip
     assert _verdicts(compared)["H7"] == "supported"  # the same on every scenario
-    assert f"{OTHER} - {MODEL}, agent alone, hard and look-alike scenarios" in differences(compared)
+    assert f"{OTHER} - {MODEL}, agent alone, the scenarios drawn for it" in differences(compared)
     # Sonnet ahead on every scenario, by 5 points: still not beating by the margin.
     haiku = _scenarios(AGENT, [0] * 12, kind="pair")
     sonnet = _scenarios(AGENT, [1] * 12, reps=20, model=OTHER, kind="pair")
@@ -222,6 +229,45 @@ def test_the_action_audit_groups_actions_across_runs_with_an_example() -> None:
     ) in text
 
 
+def test_a_good_path_action_on_a_problem_that_did_not_end_well_says_how_it_ended() -> None:
+    """ "Good path" is about the action, not the outcome: on a problem that did not end
+    well the line says how it ended, so that it never reads as approval."""
+    failed = fault("B7", None, result="not resolved", connector=1,
+                   actions=[action("Escalation connector 1: connector hardware failure",
+                                   "good path")])  # fmt: skip
+    failed["outcome"]["reason"] = "escalated as connector hardware failure, expected intermittent"
+    right = action("Escalation connector 1: intermittent connector failure")
+    fine = fault("B7", "justified escalation", connector=1, actions=[right])
+    runs = [_run(AGENT, "s-1", False, faults=[failed]), _run(AGENT, "s-2", faults=[fine])]
+    lines = audit(_campaign(runs))
+    text = "\n".join(lines)
+    assert (
+        "| good path | the problem ended not resolved: escalated as connector hardware "
+        "failure, expected intermittent |"
+    ) in text
+    assert "intermittent connector failure | INC-0001 | B7 on CP-001/1 | good path |  |" in text
+    across = lines[lines.index("## Across runs") + 2 : lines.index("## Run by run")]
+    assert (
+        "| B7 | Escalation: connector hardware failure | good path, problem not ended well | 1 "
+        "| agent/s-1/rep-1 |"
+    ) in "\n".join(across)
+
+
+def test_declined_requests_and_wrong_if_approved_per_arm_and_action() -> None:
+    """Beside the approval requests: how many the approver declined, and of those how
+    many would have been scored wrong if sent. A run made before that was recorded says
+    "n/a" where it declined something; H4's verdict does not change."""
+    refused = {"approvals": {"reset": (2, 0)}, "declined": {"reset": (2, 1)}}
+    runs = [_run(AGENT, "s-1", **refused), _run(SCRIPT, "s-1", approvals={"reset": (1, 1)}),
+            _run(HYBRID, "s-1", approvals={"reset": (1, 0)})]  # fmt: skip
+    text = "\n".join(approvals(_campaign(runs)))
+    assert f"| agent alone ({MODEL}) | reset | 2 | 0 | 2 | 1 | 0% |" in text
+    assert "| script alone | reset | 1 | 1 | 0 | 0 | 100% |" in text
+    assert f"| script then agent ({MODEL}) | reset | 1 | 0 | 1 | n/a | 0% |" in text
+    [numbers] = [text for name, _, text in hypotheses(_campaign(runs)) if name == "H4"]
+    assert "; declined requests: 0, 2, 1; of those wrong if approved: 0, 1, n/a (script" in numbers
+
+
 # --- The files ---------------------------------------------------------------------------------
 
 
@@ -255,7 +301,8 @@ def test_a_campaign_s_tables_are_written_from_its_folders(tmp_path: Path) -> Non
                 ],
             )
             return {"good": False, "faults": [fault(), acted], "cost_usd": 0.01, "turns": 4,
-                    "approvals": {"change_availability": (1, 0)}}  # fmt: skip
+                    "approvals": {"change_availability": (1, 0)},
+                    "declined": {"change_availability": (1, 1)}}  # fmt: skip
         if key == (AGENT, MODEL, "s-2", 2):
             return {"isolation": {"clean": False, "sent": ["A1"]}}
         if key == (AGENT, MODEL, "s-3", 1):
@@ -288,7 +335,8 @@ def test_a_campaign_s_tables_are_written_from_its_folders(tmp_path: Path) -> Non
     for ended in ("| minimal fix |", "| justified escalation |", "| not resolved |"):
         assert ended in printed
     assert "| normal situations mixed in, left alone |" in printed
-    assert f"| agent alone ({MODEL}) | change_availability | 1 | 0 | 0% |" in printed
+    assert f"| agent alone ({MODEL}) | change_availability | 1 | 0 | 1 | 1 | 0% |" in printed
+    assert "*Wrong if approved*: declined requests" in printed
     assert f"- {AGENT}/{MODEL}/s-2/rep-2" in printed.split("isolation check failed")[1]
     assert f"- {AGENT}/{MODEL}/s-3/rep-1: A1 on CP-001: watched for 10 s, under 90 s" in printed
 

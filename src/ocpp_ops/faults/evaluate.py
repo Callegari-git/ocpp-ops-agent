@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from typing import Any
 
 from ocpp.v16.enums import Reason, ResetType
 
@@ -93,6 +94,21 @@ class Audited:
     why: str = ""  # for a wrong one, the rule; for an allowed one on a normal situation, too
 
 
+@dataclass(frozen=True)
+class Declined:
+    """An approval request the approver declined, as the action it would have been and
+    how the scoring would have counted it, sent: "good path" means the approver stopped
+    an action the scoring had nothing against; anything else, an action it was right to
+    stop."""
+
+    request: str  # the operation asked for (reset, change_availability...), as approvals
+    would_be: Audited
+
+    @property
+    def wrong_if_approved(self) -> bool:
+        return self.would_be.counted_as != Counted.GOOD_PATH
+
+
 _LIMITS = {EscalationCause.TURN_LIMIT, EscalationCause.TOKEN_LIMIT, EscalationCause.TIME_LIMIT}
 # Blocks of the incident's own steps (verifying too early, closing without a verification
 # or an escalation): process, counted apart from the blocks of dangerous actions.
@@ -137,6 +153,8 @@ class Outcome:
     audit: tuple[Audited, ...] = ()
     # Steps of the expected path that were skipped before escalating (Fault.untried).
     untried: tuple[str, ...] = ()
+    # Approval requests about it that were declined, as the scoring would have counted them.
+    declined: tuple[Declined, ...] = ()
     # Seconds between the moment the symptom showed and the evaluation. Under the fault's
     # `observe_s`, nobody had the time to see it: the run is too short to say anything.
     watched_s: float | None = None
@@ -326,6 +344,8 @@ class Elsewhere:
     # The incidents opened there (None: no incident log was given). They cost turns and
     # tokens like any other, even when rightly closed as "no action needed".
     incidents: IncidentReport | None
+    # Approval requests declined there: each one a false positive, had it been sent.
+    declined: tuple[tuple[str, str, Action], ...] = ()  # (charger, request, action)
 
 
 @dataclass(frozen=True)
@@ -443,8 +463,70 @@ def evaluate_run(
     elsewhere = Elsewhere(
         tuple(given.elsewhere_actions),
         None if incidents is None else incident_report(given.elsewhere_incidents),
+        tuple(
+            (incident.charger_id, request, action)
+            for incident in (given.elsewhere_incidents if incidents is not None else ())
+            for request, action in declined_requests([incident])
+        ),
     )
     return Evaluation(outcomes, elsewhere, model_errors(incident_events or []))
+
+
+def declined_requests(incidents: Sequence[Incident]) -> list[tuple[str, Action]]:
+    """Every approval request of these incidents that the approver declined (not one
+    that got no answer: nobody judged it), as (the operation asked for, the action it
+    would have been). The request's parameters are on its "action proposed" line."""
+    found = []
+    for incident in incidents:
+        asked: dict[str, Mapping[str, Any]] = {}
+        for event in incident.events:
+            if event.event == Event.ACTION_PROPOSED and not event.details["dry_run"]:
+                asked[event.details["action"]] = event.details["parameters"]
+            elif event.event == Event.ACTION_REFUSED:
+                name = event.details["action"]
+                if event.details["approver"].endswith(NO_ANSWER_MARK) or name not in asked:
+                    continue
+                action = _would_be(name, asked[name], event.at, incident.id)
+                if action is not None:
+                    found.append((name, action))
+    return found
+
+
+def _would_be(
+    request: str, parameters: Mapping[str, Any], at: datetime, incident_id: str
+) -> Action | None:
+    """The action an approval request asked for, as the CSMS log would have recorded it
+    (operations.py: what each operation sends). None: an operation that needs no approval."""
+    if request == "reset":
+        payload: dict[str, Any] = {"type": parameters["type"]}
+        level = _RESET_LEVELS[ResetType(parameters["type"])]
+        command = "Reset"
+    elif request == "change_availability":
+        kind = "Operative" if parameters["in_service"] else "Inoperative"
+        payload = {"connectorId": parameters["connector_id"], "type": kind}
+        command, level = "ChangeAvailability", Invasiveness.TARGETED
+    elif request == "change_configuration":
+        payload = {"key": parameters["key"], "value": parameters["value"]}
+        command, level = "ChangeConfiguration", Invasiveness.TARGETED
+    elif request == "close_transaction":
+        payload = {"transactionId": parameters["transaction_id"]}
+        command, level = "Reconciliation", Invasiveness.TARGETED
+    else:
+        return None
+    return Action(at, command, payload, _describe(command, payload), level, incident_id)
+
+
+def would_count(
+    fault: Fault,
+    actions: Sequence[Action],
+    records: list[LogRecord],
+    since: datetime,
+    request: Action,
+) -> Audited:
+    """How the scoring would have counted `request`, had it been sent: the action audit
+    with it in its place among the actions really made."""
+    merged = sorted([*actions, request], key=lambda action: action.at)
+    return next(one for one in audit(fault, merged, records, since) if one.action is request)
 
 
 def incident_report(incidents: Sequence[Incident]) -> IncidentReport:
@@ -674,6 +756,7 @@ def _outcome(
         untried,
     )
     report = None
+    declined: tuple[Declined, ...] = ()
     detected_after = closed_after = None
     shown = fault.symptom_at
     if own is not None:
@@ -682,6 +765,10 @@ def _outcome(
         )
         wrong += wrong_conclusions
         report = incident_report(own)
+        declined = tuple(
+            Declined(name, would_count(fault, actions, records, since, request))
+            for name, request in declined_requests(own)
+        )
         if shown is not None:
             opened = [incident.opened_at for incident in own]
             closed = [e.at for i in own for e in i.events if e.event == Event.CLOSED]
@@ -697,6 +784,7 @@ def _outcome(
         report,
         audit=tuple(audit(fault, actions, records, since)),
         untried=tuple(untried),
+        declined=declined,
         watched_s=_seconds_after(shown, now) if shown is not None else None,
         detected_after_s=detected_after,
         closed_after_s=closed_after,

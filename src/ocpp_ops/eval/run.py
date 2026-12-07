@@ -73,7 +73,13 @@ from ocpp_ops.eval.world import (
     World,
     virtual_world,
 )
-from ocpp_ops.faults.evaluate import Outcome, evaluate_run, incident_report, model_errors
+from ocpp_ops.faults.evaluate import (
+    Elsewhere,
+    Outcome,
+    evaluate_run,
+    incident_report,
+    model_errors,
+)
 from ocpp_ops.faults.ground_truth import ground_truth, write_ground_truth
 from ocpp_ops.faults.scenario import LoadedScenario, ScenarioFileError, load_scenario
 from ocpp_ops.fleet.reference import sheets_by_charger
@@ -189,11 +195,32 @@ def run_scenario(
         ),
         # Actions where nothing was placed: each one a false positive (result.json lists them).
         "actions_elsewhere": len(elsewhere.actions),
+        "declined": _declined(outcomes, elsewhere),
         "isolation": _transcript(folder, name),
     }
     write_ground_truth(folder / RUN, document)  # the same writer: indented JSON
     _compress(world.message_log)
     return document
+
+
+def _declined(outcomes: Sequence[Outcome], elsewhere: Elsewhere) -> dict[str, list[int]]:
+    """Per operation: [approval requests declined, of which wrong if approved], each
+    request once. Wrong if approved: the scoring would have counted it wrong, more
+    invasive or a false positive, had it been sent (for any problem it is given to)."""
+    wrong: dict[tuple[str, str | None, str, str], bool] = {}
+    for outcome in outcomes:
+        for one in outcome.declined:
+            action = one.would_be.action
+            key = (one.request, action.incident_id, action.at.isoformat(), action.description)
+            wrong[key] = wrong.get(key, False) or one.wrong_if_approved
+    for _, request, action in elsewhere.declined:
+        wrong[(request, action.incident_id, action.at.isoformat(), action.description)] = True
+    counts: dict[str, list[int]] = {}
+    for (request, *_), bad in wrong.items():
+        counts.setdefault(request, [0, 0])
+        counts[request][0] += 1
+        counts[request][1] += bad
+    return dict(sorted(counts.items()))
 
 
 def _worker(model: ModelClient | None, script: bool) -> str:
