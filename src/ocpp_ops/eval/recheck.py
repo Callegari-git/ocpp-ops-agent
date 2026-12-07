@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from ocpp_ops.eval import results
-from ocpp_ops.eval.campaign import read_run
+from ocpp_ops.eval.campaign import is_set_aside, read_run
 from ocpp_ops.eval.isolation import check_transcript
 from ocpp_ops.eval.run import RUN, git
 from ocpp_ops.eval.world import TRANSCRIPT
@@ -43,7 +43,7 @@ def recheck(folder: Path) -> list[Rechecked]:
     run whose record changed (its verdict, or only what the model said)."""
     changed = []
     for path in sorted(folder.glob("*/*/*/rep-*")):
-        if not path.is_dir() or ".model-error-" in path.name:
+        if not path.is_dir() or is_set_aside(path):
             continue  # set aside: not in the tables
         run = read_run(path)
         transcript = path / f"{TRANSCRIPT}.gz"

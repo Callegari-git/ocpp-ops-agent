@@ -49,6 +49,8 @@ from ocpp_ops.agent.anthropic_model import (
 )
 from ocpp_ops.agent.incidents import (
     Closure,
+    EscalationCause,
+    Event,
     Incident,
     IncidentEvent,
     Status,
@@ -77,6 +79,7 @@ from ocpp_ops.eval.world import (
 from ocpp_ops.faults.evaluate import (
     Elsewhere,
     Outcome,
+    account_failures,
     evaluate_run,
     incident_report,
     model_errors,
@@ -190,6 +193,10 @@ def run_scenario(
         "sleeps_woken": sleeps_woken,
         **_code(),
         "incidents": _incidents(events),
+        # The first handover cut short by an account failure, as written in the incident
+        # log (it quotes the API's error, never the key); null without one. A campaign
+        # stops starting model runs on it and records it (eval/campaign.py).
+        "account_failure": _account_failure(events),
         # What the work on all of them cost, and where they went (each incident once).
         "work": _work(events),
         # The run as one unit (what a campaign's headline counts), then problem by problem.
@@ -267,7 +274,17 @@ def _incidents(events: Sequence[IncidentEvent]) -> dict[str, int]:
         "open_at_the_end": sum(incident.status == Status.OPEN for incident in incidents),
         # More than 0: a model request failed after its retries. The run is not scored.
         "model_errors": model_errors(events),
+        # More than 0: the API refused the account (credit, key, permission). Not scored
+        # either, and told apart: it says nothing about the agent.
+        "account_failures": account_failures(events),
     }
+
+
+def _account_failure(events: Sequence[IncidentEvent]) -> str | None:
+    for event in events:
+        if event.event == Event.ESCALATED and event.details["cause"] == EscalationCause.ACCOUNT:
+            return str(event.details["diagnosis"])
+    return None
 
 
 def _work(events: Sequence[IncidentEvent]) -> dict[str, Any]:
@@ -442,6 +459,11 @@ def summary(document: dict[str, Any], folder: Path) -> str:
     lines.append(f"  the run as a whole: {word}" + "".join(f"\n    {w}" for w in verdict["why"]))
     if incidents["model_errors"]:
         lines.append(f"  MODEL ERROR x{incidents['model_errors']}: not scored, run it again")
+    if incidents.get("account_failures"):
+        lines.append(
+            f"  ACCOUNT FAILURE x{incidents['account_failures']} (credit, key or permission): "
+            "not scored; put the account right, then run it again"
+        )
     lines.append(f"  folder: {folder}/")
     return "\n".join(lines)
 

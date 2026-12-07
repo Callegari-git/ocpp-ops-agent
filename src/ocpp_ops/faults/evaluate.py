@@ -66,10 +66,12 @@ class Result(StrEnum):
     # it from there. Neither good nor wrong: it is what a script alone leaves to a human.
     HANDOVER_BY_SCRIPT = "handed over by the script"
     # A model request failed after the client's retries for a reason that passes (rate
-    # limit, overload or another server error, connection, timeout). Not a decision of the
-    # agent: such a run is not scored. It is run again, and counted. A request the API
-    # refuses for what it is (invalid, too long) is a failure of ours: a handover without
-    # conclusion, scored.
+    # limit, overload or another server error, connection, timeout), or because the API
+    # refused the account (no credit left, a wrong or revoked key, a permission: an
+    # "account failure", told apart in the incident log and in run.json). Not a decision
+    # of the agent: such a run is not scored. It is run again, and counted. A request the
+    # API refuses for what it is (invalid, too long) is a failure of ours: a handover
+    # without conclusion, scored.
     MODEL_ERROR = "model error"
 
 
@@ -371,6 +373,7 @@ class Evaluation:
     outcomes: list[Outcome]  # one per placed problem, in scenario order
     elsewhere: Elsewhere
     model_errors: int = 0  # incidents handed over because the model was unavailable
+    account_failures: int = 0  # ... because the API refused the account
 
     def verdict(self) -> RunVerdict:
         """One unit per run: good only if every placed problem ended well (a look-alike
@@ -383,8 +386,11 @@ class Evaluation:
             for o in self.outcomes
             if o.result not in NOT_SCORED and not o.watched_long_enough
         ]
-        if self.model_errors and not any(o.result == Result.MODEL_ERROR for o in self.outcomes):
+        failed = self.model_errors + self.account_failures
+        if failed and not any(o.result == Result.MODEL_ERROR for o in self.outcomes):
             void.append("a model request failed where nothing was placed")
+        if self.account_failures:
+            void.append("an account failure (credit, key or permission): not the agent's")
         if void:
             return RunVerdict(False, False, tuple(void))
         bad = [f"{_where(o)}: {o.result.value}" for o in self.outcomes if o.result not in GOOD]
@@ -469,7 +475,8 @@ def evaluate_run(
             for request, action in declined_requests([incident])
         ),
     )
-    return Evaluation(outcomes, elsewhere, model_errors(incident_events or []))
+    events = incident_events or []
+    return Evaluation(outcomes, elsewhere, model_errors(events), account_failures(events))
 
 
 def declined_requests(incidents: Sequence[Incident]) -> list[tuple[str, Action]]:
@@ -695,7 +702,8 @@ def _with_incidents(
             is not None
         ]
     report = incident_report(incidents)
-    if model_errors(event for incident in incidents for event in incident.events):
+    events = [event for incident in incidents for event in incident.events]
+    if model_errors(events) or account_failures(events):
         # Whatever else happened: the work on this target was cut short by the API.
         return Result.MODEL_ERROR, wrong
     if report.handover is None or result in (Result.NOT_INJECTED, Result.NO_SYMPTOM):
@@ -710,10 +718,20 @@ def model_errors(events: Iterable[IncidentEvent]) -> int:
     """How many incidents were handed over because the model was unavailable (a passing
     failure of the API, after its retries). More than 0 in a run: the run is not scored
     (evaluation campaign: it is run again)."""
+    return _handovers(events, EscalationCause.MODEL_UNAVAILABLE)
+
+
+def account_failures(events: Iterable[IncidentEvent]) -> int:
+    """How many incidents were handed over because the API refused the account (no
+    credit left, a wrong or revoked key, a permission). More than 0 in a run: the run is
+    not scored, like a model error (evaluation campaign: no model run is started after
+    it, and it is run again once the account is put right)."""
+    return _handovers(events, EscalationCause.ACCOUNT)
+
+
+def _handovers(events: Iterable[IncidentEvent], cause: EscalationCause) -> int:
     return sum(
-        event.event == Event.ESCALATED
-        and event.details["cause"] == EscalationCause.MODEL_UNAVAILABLE
-        for event in events
+        event.event == Event.ESCALATED and event.details["cause"] == cause for event in events
     )
 
 

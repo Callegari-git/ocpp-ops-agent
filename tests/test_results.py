@@ -57,8 +57,8 @@ def test_a_scenario_counts_once_whatever_its_repetitions() -> None:
     assert shares == pytest.approx({"s-1": 2 / 3, "s-2": 1.0})
     assert estimate(shares).value == pytest.approx(5 / 6) and estimate(shares).scenarios == 2
     [row] = [line for line in headline(_campaign(runs)) if line.startswith("| agent alone")]
-    # Good outcomes, scenarios whose repetitions disagree, runs, not scored, model errors.
-    assert row.split(" | ")[2:] == ["1", "5", "1", "0 |"]
+    # Scenarios whose repetitions disagree, runs, not scored, model errors, account failures.
+    assert row.split(" | ")[2:] == ["1", "5", "1", "0", "0 |"]
 
 
 def test_the_repetitions_of_a_scenario_are_resampled_together() -> None:

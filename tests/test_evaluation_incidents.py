@@ -30,6 +30,7 @@ from ocpp_ops.faults.evaluate import (
     Outcome,
     Result,
     _with_incidents,
+    account_failures,
     evaluate,
     incident_report,
     model_errors,
@@ -185,6 +186,21 @@ async def test_a_failed_model_request_is_a_model_error_not_a_handover(
         assert model_errors(incident.events) == 1
 
 
+async def test_an_account_failure_is_a_model_error_told_apart(
+    time: ManualTime, sim_csms: CsmsHarness, tmp_path: Path
+) -> None:
+    """No credit left, a wrong key, a permission: nothing the agent did. Not scored, like a
+    model error, but its own cause in the incident log."""
+    model = ScriptedModel(LOOK, error("BadRequestError: credit balance is too low", account=True))
+    async with faulty(time, sim_csms, B1) as (charger, engine):
+        desk, incident = await work_incident(time, sim_csms, charger, engine, tmp_path, model, 1)
+        outcome = _outcome(desk, charger, engine)
+        assert outcome.result == Result.MODEL_ERROR
+        assert outcome.incidents is not None
+        assert outcome.incidents.handover == "account failure"
+        assert (model_errors(incident.events), account_failures(incident.events)) == (0, 1)
+
+
 async def test_a_request_the_api_refuses_stays_a_scored_handover(
     time: ManualTime, sim_csms: CsmsHarness, tmp_path: Path
 ) -> None:
@@ -196,7 +212,7 @@ async def test_a_request_the_api_refuses_stays_a_scored_handover(
         outcome = _outcome(desk, charger, engine)
         assert outcome.result == Result.HANDOVER_WITHOUT_CONCLUSION
         assert outcome.incidents is not None and outcome.incidents.handover == "error"
-        assert model_errors(incident.events) == 0
+        assert model_errors(incident.events) == 0 and account_failures(incident.events) == 0
 
 
 async def test_closed_as_resolved_while_it_is_not_is_a_wrong_conclusion(

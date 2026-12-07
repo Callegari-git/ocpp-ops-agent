@@ -11,8 +11,9 @@ from typing import Any
 import pytest
 
 from campaign_helpers import FakeLaunch, scenario_set
-from ocpp_ops.eval import campaign
+from ocpp_ops.eval import campaign, tally
 from ocpp_ops.eval.campaign import (
+    ACCOUNT_FAILURE,
     AGENT,
     CAMPAIGN,
     COMPARED,
@@ -26,6 +27,7 @@ from ocpp_ops.eval.campaign import (
     launch,
     read_run,
     run_campaign,
+    set_aside,
 )
 
 MODEL, OTHER = "claude-haiku-5-5", "claude-sonnet-5-5"
@@ -146,6 +148,84 @@ def test_a_model_error_is_set_aside_and_run_again_a_bounded_number_of_times(
     assert again.calls == []
 
 
+NO_CREDIT = (
+    "BadRequestError: Error code: 400 - Your credit balance is too low to access the Anthropic API."
+)
+
+
+def test_an_account_failure_stops_the_model_runs_until_the_campaign_is_started_again(
+    plan: Plan, tmp_path: Path
+) -> None:
+    """The credit runs out: every model run after it would fail the same way. The run
+    that hit it is set aside (not among the MAX_MODEL_ERRORS), no model run starts after
+    it, the script's runs and copies are all there, and campaign.json says why. Started
+    again once the account is put right, the campaign makes what is missing."""
+    out = tmp_path / "out"
+    failing = (AGENT, MODEL, "s-2", 2)
+
+    def credit_runs_out(job: Job, attempt: int) -> dict[str, Any]:
+        if (job.arm, job.model, job.scenario, job.repetition) != failing:
+            return _hands_over_on_s3(job, attempt)
+        if attempt < MAX_MODEL_ERRORS:  # two model errors first: one attempt left
+            return {"model_errors": 1, "scored": False}
+        return {"account_failure": NO_CREDIT, "scored": False}
+
+    fake = FakeLaunch(credit_runs_out)
+    document = _campaign(plan, out, fake, workers=1)
+    status = {one["folder"]: one["what"] for one in document["runs"]}
+    job = out / AGENT / MODEL / "s-2" / "rep-2"
+
+    assert status[f"{AGENT}/{MODEL}/s-2/rep-2"] == "account failure"
+    assert len(set_aside(job)) == MAX_MODEL_ERRORS - 1
+    assert [p.name for p in set_aside(job, ACCOUNT_FAILURE)] == ["rep-2.account-failure-1"]
+    assert not job.exists()
+    # Model runs: s-1 three times, s-2 rep-1, then s-2 rep-2 three times; nothing after.
+    with_a_model = [one for one in fake.calls if one.model is not None]
+    assert [f"{one.scenario}/rep-{one.repetition}" for one in with_a_model] == (
+        ["s-1/rep-1", "s-1/rep-2", "s-1/rep-3", "s-2/rep-1"] + ["s-2/rep-2"] * 3
+    )
+    whats = [one["what"] for one in document["runs"]]
+    # The agent's 7 other runs, the comparison's 2, script then agent's 3 on s-3.
+    assert whats.count("not started (account failure)") == 7 + 2 + 3
+    assert len(_jobs(fake, SCRIPT)) == 4 and whats.count("copied") == 9
+    assert document["stopped"] == {
+        "cause": "account failure",
+        "job": f"{AGENT} {MODEL} s-2 rep-2",
+        "error": NO_CREDIT,
+    }
+    assert json.loads((out / CAMPAIGN).read_text())["stopped"] == document["stopped"]
+    # The tables count it apart from the model errors.
+    tables = tally.load(out)
+    column = tally.Column(AGENT, MODEL)
+    assert (tables.model_errors[column], tables.account_failures[column]) == (2, 1)
+
+    # Credit added: the same command makes what is missing, the failed job included (two
+    # model errors set aside: it is not given up), and nothing else.
+    again = FakeLaunch(_hands_over_on_s3)
+    second = _campaign(plan, out, again, workers=1)
+    assert len(again.calls) == 1 + 12 and all(one.model is not None for one in again.calls)
+    status = {one["folder"]: one["what"] for one in second["runs"]}
+    assert status[f"{AGENT}/{MODEL}/s-2/rep-2"] == "done"
+    assert second["stopped"] is None
+    whats = [one["what"] for one in second["runs"]]
+    assert (whats.count("kept"), whats.count("done"), len(whats)) == (17, 13, 30)
+
+
+def test_the_command_says_it_stopped_on_an_account_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = scenario_set(tmp_path / "set", KINDS)
+    stopped = {"cause": "account failure", "job": f"{AGENT} {MODEL} s-2 rep-2", "error": NO_CREDIT}
+
+    def fake_campaign(plan: Plan, out: Path, **options: Any) -> dict[str, Any]:
+        return {"runs": [], "cost_usd": 0.0, "stopped": stopped}
+
+    monkeypatch.setattr(campaign, "run_campaign", fake_campaign)
+    campaign.main(["--set", str(folder), "--out", str(tmp_path / "out")])
+    printed = capsys.readouterr().out
+    assert "STOPPED on an account failure" in printed and NO_CREDIT in printed
+
+
 def test_model_runs_stop_at_the_cost_cap(plan: Plan, tmp_path: Path) -> None:
     """Once the model runs have cost the cap, no new one starts; the script's still do.
     What a run set aside cost counts too, and so does what was spent before a restart."""
@@ -261,7 +341,7 @@ def test_the_command_runs_a_subset(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
     def fake_campaign(plan: Plan, out: Path, **options: Any) -> dict[str, Any]:
         seen.append(plan)
-        return {"runs": [], "cost_usd": 0.0}
+        return {"runs": [], "cost_usd": 0.0, "stopped": None}
 
     monkeypatch.setattr(campaign, "run_campaign", fake_campaign)
     campaign.main(["--set", str(folder), "--out", str(tmp_path / "out"), "--only", "s-2, s-3"])

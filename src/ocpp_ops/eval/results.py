@@ -74,10 +74,12 @@ def headline(campaign: Campaign) -> list[str]:
                 str(len(runs)),
                 str(not_scored),
                 str(campaign.model_errors.get(column, 0)),
+                str(campaign.account_failures.get(column, 0)),
             ]
         )
     header = ["Arm", "Good outcomes [95% interval]", "Scenarios whose repetitions disagree",
-              "Runs", "Not scored", "Model errors (run again)"]  # fmt: skip
+              "Runs", "Not scored", "Model errors (run again)",
+              "Account failures (run again)"]  # fmt: skip
     return table(header, rows)
 
 

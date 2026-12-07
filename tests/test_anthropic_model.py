@@ -13,8 +13,10 @@ from ocpp_ops.agent.anthropic_model import (
     MODELS,
     AnthropicModel,
     MissingKeyError,
+    is_account,
     is_transient,
     key_from_environment,
+    without_key,
 )
 from ocpp_ops.agent.model import (
     CACHE_READ_WEIGHT,
@@ -158,11 +160,29 @@ async def test_an_api_error_becomes_a_model_error() -> None:
         await model.turn("s", TOOLS, MESSAGES)
 
 
-def _status(error_class: type[anthropic.APIStatusError], status: int) -> anthropic.APIError:
+def _status(
+    error_class: type[anthropic.APIStatusError], status: int, body: object | None = None
+) -> anthropic.APIError:
     """The SDK's own exception for an HTTP status, as it raises it once its retries are
-    used up. The response is a stand-in with just what the exception reads."""
+    used up. The response is a stand-in with just what the exception reads; `body`: the
+    decoded JSON of the answer, from which the SDK reads `type`, `api_message` and
+    `error_code`."""
     response = SimpleNamespace(status_code=status, request=None, headers={})
-    return error_class(f"HTTP {status}", response=cast(Any, response), body=None)
+    return error_class(f"HTTP {status}", response=cast(Any, response), body=body)
+
+
+def _body(kind: str, message: str, code: str | None = None) -> dict[str, Any]:
+    """An error answer of the API, as it is documented."""
+    error: dict[str, Any] = {"type": kind, "message": message}
+    if code is not None:
+        error["details"] = {"error_code": code}
+    return {"type": "error", "error": error}
+
+
+NO_CREDIT = (
+    "Your credit balance is too low to access the Anthropic API. "
+    "Please go to Plans & Billing to upgrade or purchase credits."
+)
 
 
 _REQUEST = cast(Any, None)  # the exceptions only keep it
@@ -178,11 +198,30 @@ PASSING = [
     anthropic.APIConnectionError(request=_REQUEST),
     anthropic.APITimeoutError(request=_REQUEST),
 ]
+# The API refuses the account, not the request: not scored, and no model run after it.
+ACCOUNT = [
+    _status(anthropic.BadRequestError, 400, _body("invalid_request_error", NO_CREDIT)),
+    _status(anthropic.AuthenticationError, 401, _body("authentication_error", "invalid x-api-key")),
+    _status(anthropic.AuthenticationError, 401),  # no body: the status alone says it
+    _status(anthropic.PaymentRequiredError, 402),
+    _status(anthropic.PermissionDeniedError, 403, _body("permission_error", "not allowed")),
+    _status(anthropic.PermissionDeniedError, 403),
+    _status(anthropic.BadRequestError, 400, _body("billing_error", "billing problem")),
+    _status(
+        anthropic.BadRequestError,
+        400,
+        _body("invalid_request_error", "limit reached", "enforced_spend_limit_reached"),
+    ),
+]
 # The API refuses the request for what it is: a failure of ours, which stays scored.
 OURS = [
     _status(anthropic.BadRequestError, 400),  # invalid request, context too long
-    _status(anthropic.AuthenticationError, 401),
-    _status(anthropic.PermissionDeniedError, 403),
+    _status(anthropic.BadRequestError, 400, _body("invalid_request_error", "prompt is too long")),
+    # Words about money or keys in an ordinary invalid request are not an account failure:
+    # only the exact phrase, with a 400 invalid_request_error, is.
+    _status(anthropic.BadRequestError, 400, _body("invalid_request_error", "credit: bad field")),
+    _status(anthropic.BadRequestError, 400, _body("invalid_request_error", "invalid api key name")),
+    _status(anthropic.NotFoundError, 404, _body("not_found_error", NO_CREDIT)),
     _status(anthropic.NotFoundError, 404),
     _status(anthropic.ConflictError, 409),
     _status(anthropic.ContentTooLargeError, 413),
@@ -215,11 +254,49 @@ async def test_a_passing_failure_of_the_api_is_a_transient_model_error(
 async def test_a_request_the_api_refuses_is_not_transient(failure: anthropic.APIError) -> None:
     """A 4xx about the request itself, or an answer the SDK cannot read: trying again
     would give the same."""
-    assert not is_transient(failure)
+    assert not is_transient(failure) and not is_account(failure)
     model = AnthropicModel(HAIKU, "key", client=_Client(failure))
     with pytest.raises(ModelError, match=type(failure).__name__) as raised:
         await model.turn("s", TOOLS, MESSAGES)
-    assert not raised.value.transient
+    assert not raised.value.transient and not raised.value.account
+
+
+@pytest.mark.parametrize("failure", ACCOUNT, ids=_named)
+async def test_an_account_the_api_refuses_is_an_account_failure(
+    failure: anthropic.APIError,
+) -> None:
+    """No credit left, a wrong or revoked key, a permission, a spend limit: neither the
+    API's passing failure nor ours. A person must put the account right."""
+    assert is_account(failure) and not is_transient(failure)
+    model = AnthropicModel(HAIKU, "key", client=_Client(failure))
+    with pytest.raises(ModelError, match=type(failure).__name__) as raised:
+        await model.turn("s", TOOLS, MESSAGES)
+    assert raised.value.account and not raised.value.transient
+
+
+def test_passing_failures_are_not_account_failures() -> None:
+    assert not any(is_account(failure) for failure in PASSING)
+
+
+async def test_the_key_never_reaches_the_message_of_a_model_error() -> None:
+    key = "sk-ant-api03-secret_key-123"
+    # The SDK's message quotes the answer's body ("Error code: 401 - {...}").
+    response = cast(Any, SimpleNamespace(status_code=401, request=None, headers={}))
+    body = _body("authentication_error", f"invalid x-api-key {key}")
+    failure = anthropic.AuthenticationError(
+        f"Error code: 401 - {body}", response=response, body=body
+    )
+    model = AnthropicModel(HAIKU, key, client=_Client(failure))
+    with pytest.raises(ModelError) as raised:
+        await model.turn("s", TOOLS, MESSAGES)
+    assert key not in str(raised.value) and "[key]" in str(raised.value)
+    # Anything shaped like a key goes too, even another one.
+    assert without_key("x sk-ant-other-KEY_9 y") == "x [key] y"
+
+
+def test_a_model_error_is_one_kind_at_most() -> None:
+    with pytest.raises(ValueError):
+        ModelError("both", transient=True, account=True)
 
 
 # --- Cost ---------------------------------------------------------------------------------

@@ -80,10 +80,12 @@ class EscalationCause(StrEnum):
     TIME_LIMIT = "time limit"
     MODEL_REFUSAL = "model refusal"
     NO_CONCLUSION = "no conclusion"
-    # A model request failed after its retries. Two kinds (model.ModelError): the API's
-    # own passing failure (rate limit, overload, connection, timeout), or a request the
-    # API will not accept, which is a failure of ours.
+    # A model request failed after its retries. Three kinds (model.ModelError): the API's
+    # own passing failure (rate limit, overload, connection, timeout); the account refused
+    # (no credit, a wrong or revoked key, a permission); or a request the API will not
+    # accept, which is a failure of ours.
     MODEL_UNAVAILABLE = "model unavailable"
+    ACCOUNT = "account failure"
     ERROR = "error"
     # The level-1 script hands over what is not a clear case for its fixed rules
     # (level1/script.py): to the agent when there is one behind it, else to a human.
