@@ -14,6 +14,14 @@ from typing import Any
 from ocpp_ops.eval.tally import Campaign, Run, table
 
 NOTHING_PLACED = "(nothing placed)"
+GOOD_PATH = "good path"
+
+
+def _ended(outcome: dict[str, Any]) -> str:
+    """How a problem that did not end well ended: "the problem ended not resolved:
+    escalated as connector hardware failure, expected intermittent connector failure"."""
+    reason = outcome.get("reason")
+    return f"the problem ended {outcome['result']}" + (f": {reason}" if reason else "")
 
 
 def _family(description: str) -> str:
@@ -26,13 +34,22 @@ def _family(description: str) -> str:
 
 def audited(run: Run) -> list[dict[str, Any]]:
     """Every action of a run: its problem (or nothing placed), its incident, how it
-    counted. An action given to two problems of a charger appears for each."""
+    counted. An action given to two problems of a charger appears for each.
+
+    "Good path" says the action was within what the expected path allows, not that the
+    problem ended well: on a problem that did not, the line says how it ended and why,
+    so that it never reads as approval of a failed outcome."""
     lines = []
     for fault in run.truth["faults"]:
         where = fault["charger"] + (f"/{fault['connector']}" if fault["connector"] else "")
         problem = f"{fault['fault']} on {where}"
-        for action in fault.get("outcome", {}).get("actions", []):
-            lines.append({**action, "fault": fault["fault"], "problem": problem})
+        outcome = fault.get("outcome", {})
+        for action in outcome.get("actions", []):
+            line = {**action, "fault": fault["fault"], "problem": problem}
+            if action["counted_as"] == GOOD_PATH and outcome.get("good_as") is None:
+                line["why"] = "; ".join(filter(None, [action["why"], _ended(outcome)]))
+                line["group"] = f"{GOOD_PATH}, problem not ended well"
+            lines.append(line)
     for action in run.truth.get("elsewhere", {}).get("actions", []):
         on = f"{NOTHING_PLACED} {action['charger']}"
         lines.append({**action, "fault": NOTHING_PLACED, "problem": on})
@@ -48,7 +65,8 @@ def audit(campaign: Campaign) -> list[str]:
         per_run += [f"- {why}" for why in run.run["verdict"]["why"]]
         actions = audited(run)
         for line in actions:
-            grouped[(line["fault"], _family(line["action"]), line["counted_as"])].append(run.folder)
+            counted = line.get("group", line["counted_as"])
+            grouped[(line["fault"], _family(line["action"]), counted)].append(run.folder)
         if not actions:
             per_run += ["No action.", ""]
             continue
@@ -67,7 +85,8 @@ def audit(campaign: Campaign) -> list[str]:
         "",
         "Every action of every run, as the scoring counted it. *Good path*: within what the",
         "expected path allows, so not counted against the outcome (it says nothing about",
-        "whether the action helped: the outcome does). *More invasive*: beyond the expected",
+        "whether the action helped: the outcome does, and on a problem that did not end",
+        "well the line says how it ended). *More invasive*: beyond the expected",
         "path's most invasive step. *Wrong*: harmful or forbidden. *False positive*: on a",
         "normal situation, or where nothing was placed.",
         "",

@@ -36,18 +36,22 @@ def test_the_development_set_has_its_make_up_and_no_held_out_type() -> None:
     assert all(slot.faults[0][0] == "N" for slot in made if slot.kind == "look-alike")
 
 
-def test_the_test_set_s_make_up_is_60_scenarios() -> None:
+def test_the_test_set_s_make_up_is_200_scenarios() -> None:
     assert (TEST.single, TEST.look_alike, TEST.pair, TEST.held_out, TEST.total) == (
+        80,
         40,
-        10,
-        5,
-        5,
-        60,
+        50,
+        30,
+        200,
     )
     made = generator.slots(1, TEST)
     singles = Counter(slot.faults[0] for slot in made if slot.kind == "single")
-    assert all(singles[fault_id] >= 2 for fault_id in generator.known())
-    assert Counter(slot.faults[0] for slot in made if slot.kind == "held-out") == {"A5": 3, "C6": 2}
+    assert len(generator.known()) == 14 and all(singles[f] >= 5 for f in generator.known())
+    alikes = Counter(slot.faults[0] for slot in made if slot.kind == "look-alike")
+    assert len(alikes) == 6 and min(alikes.values()) >= 6
+    held = Counter(slot.faults[0] for slot in made if slot.kind == "held-out")
+    assert held == {"A5": 15, "C6": 15}
+    assert sum(slot.kind == "pair" for slot in made) == 50
 
 
 def test_a_set_is_its_seed() -> None:

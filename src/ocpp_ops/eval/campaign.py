@@ -10,8 +10,9 @@
            script hands nothing over, the model is never asked and the run is the
            script's, byte for byte: it is copied (once per repetition, so that every arm
            has as many runs of each scenario), and says so in its run.json
-  agent    with the model to compare with: 1 repetition, on the hard and look-alike
-           scenarios only. A comparison point, never in the headline
+  agent    with the model to compare with: 1 repetition, on 40 of the hard and
+           look-alike scenarios, drawn with a seed derived from the set's (compared()).
+           A comparison point, never in the headline
 
 Each run is one process (python -m ocpp_ops.eval.run), 6 at a time, in a folder of its own:
 
@@ -28,8 +29,10 @@ The tables: python -m ocpp_ops.eval.results <out>
 """
 
 import argparse
+import hashlib
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -52,8 +55,9 @@ NO_MODEL = "no-model"
 REPETITIONS = 3
 WORKERS = 6
 MAX_MODEL_ERRORS = 3  # runs set aside per job before it is given up
-# The kinds of scenario the model to compare with is run on.
+# The kinds of scenario the model to compare with is run on, and on how many of them.
 HARD = frozenset({"pair", "held-out", "look-alike"})
+COMPARED = 40
 CAMPAIGN = "campaign.json"
 
 
@@ -216,6 +220,9 @@ class Plan:
     repetitions: int = REPETITIONS
     # Per scenario, the problems it was drawn for (problems_of); the tables need it.
     problems: Mapping[str, Sequence[str]] = field(default_factory=dict)
+    # The scenarios the model to compare with is run on; None: every hard one (a set
+    # without a manifest, so without a seed to draw them with).
+    compared: frozenset[str] | None = None
 
     def __post_init__(self) -> None:
         if self.compare is not None and self.compare == self.model:
@@ -238,11 +245,16 @@ class Plan:
             unknown = sorted(set(only) - names)
             if unknown:
                 raise ValueError(f"no scenario {', '.join(unknown)} in {folder}")
+        # Drawn from the whole set, so that a subset keeps the same draw.
+        hard = [name for name, _, kind in scenarios if kind in HARD]
+        seed = set_seed_of(folder)
+        drawn = None if seed is None else frozenset(compared(hard, seed))
+        if only is not None:
             scenarios = [one for one in scenarios if one[0] in set(only)]
         problems = {
             name: p for name, p in problems_of(folder).items() if only is None or name in only
         }
-        return cls(scenarios, model, compare, repetitions, problems)
+        return cls(scenarios, model, compare, repetitions, problems, drawn)
 
     def script_jobs(self) -> list[Job]:
         return [Job(SCRIPT, None, name, path) for name, path, _ in self.scenarios]
@@ -262,7 +274,7 @@ class Plan:
         return [
             Job(AGENT, self.compare, name, path)
             for name, path, kind in self.scenarios
-            if kind in HARD
+            if kind in HARD and (self.compared is None or name in self.compared)
         ]
 
     def hybrid_jobs(self, name: str, path: Path) -> list[Job]:
@@ -281,6 +293,26 @@ def scenarios_of(folder: Path) -> list[tuple[str, Path, str | None]]:
     if not found:
         raise FileNotFoundError(f"no scenario file in {folder}")
     return found
+
+
+def compared(hard: Sequence[str], set_seed: int) -> list[str]:
+    """The scenarios the model to compare with is run on: COMPARED of the hard and
+    look-alike ones, drawn with sha256(set seed + "/sonnet"), so that for the test set
+    the draw exists only once the test seed does (after the freeze). All of them if
+    there are no more."""
+    digest = hashlib.sha256(f"{set_seed}/sonnet".encode()).digest()
+    rng = random.Random(int.from_bytes(digest[:8], "big"))
+    names = sorted(hard)
+    return sorted(rng.sample(names, min(COMPARED, len(names))))
+
+
+def set_seed_of(folder: Path) -> int | None:
+    """The set's seed, from its manifest; None: a set written by hand."""
+    manifest = folder / "manifest.json"
+    if not manifest.exists():
+        return None
+    seed = json.loads(manifest.read_text(encoding="utf-8")).get("set_seed")
+    return None if seed is None else int(seed)
 
 
 def problems_of(folder: Path) -> dict[str, list[str]]:
@@ -364,6 +396,8 @@ def _write_record(
     document = {
         "model": plan.model,
         "compare": plan.compare,
+        # The scenarios the model to compare with runs on (null: every hard one).
+        "compared": None if plan.compared is None else sorted(plan.compared),
         "repetitions": plan.repetitions,
         "scenarios": [
             {"name": name, "file": str(path), "kind": kind} for name, path, kind in plan.scenarios

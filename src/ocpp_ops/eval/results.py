@@ -12,7 +12,7 @@ How the numbers are made: eval/tally.py.
 import argparse
 import json
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from statistics import fmean
@@ -29,6 +29,7 @@ from ocpp_ops.eval.tally import (
     Estimate,
     Run,
     by_scenario,
+    declined,
     ended,
     estimate,
     good_share,
@@ -40,6 +41,7 @@ from ocpp_ops.eval.tally import (
     points,
     primary,
     shares_of,
+    summed,
     table,
     total,
     weighted,
@@ -181,10 +183,14 @@ def look_alikes(campaign: Campaign) -> list[str]:
 
 
 def approvals(campaign: Campaign) -> list[str]:
+    """Per arm and action: requests answered, approved, declined, and of the declined
+    ones those that would have been scored wrong, more invasive or a false positive had
+    they been sent: what the simulated approver, which knows the ground truth, stopped."""
     rows = []
     for column in columns_of(campaign):
         asked: Counter[str] = Counter()
         approved: Counter[str] = Counter()
+        refused: dict[str, list[tuple[int, int | None]]] = defaultdict(list)
         unanswered = 0
         for run in campaign.runs:
             if run.column != column or not run.scored:
@@ -193,13 +199,27 @@ def approvals(campaign: Campaign) -> list[str]:
             for action, (answered, yes) in run.run["work"]["approvals"].items():
                 asked[action] += answered
                 approved[action] += yes
+            for action, pair in declined(run).items():
+                refused[action].append(pair)
         for action in sorted(asked):
+            no = sum(count for count, _ in refused[action])
+            wrong = summed(bad for _, bad in refused[action])
             rows.append([column.label, action, str(asked[action]), str(approved[action]),
+                         str(no), number(wrong, "{:.0f}"),
                          f"{approved[action] / asked[action]:.0%}"])  # fmt: skip
         if unanswered:
-            rows.append([column.label, "(no answer in time)", str(unanswered), "", ""])
-    header = ["Arm", "Action", "Requests answered", "Approved", "Correct requests"]
-    return table(header, rows) if rows else ["No approval request.", ""]
+            rows.append([column.label, "(no answer in time)", str(unanswered), "", "", "", ""])
+    header = ["Arm", "Action", "Requests answered", "Approved", "Declined",
+              "Wrong if approved", "Correct requests"]  # fmt: skip
+    if not rows:
+        return ["No approval request.", ""]
+    return [
+        *table(header, rows),
+        "*Wrong if approved*: declined requests that the scoring would have counted wrong, "
+        "more invasive or a false positive, had they been sent. The approver is simulated "
+        "from the ground truth: what it declined, a human might have approved.",
+        "",
+    ]
 
 
 def escalation_review(campaign: Campaign) -> list[str]:
@@ -225,7 +245,8 @@ def document(campaign: Campaign) -> list[str]:
     if campaign.compare is not None:
         compared = (
             f"\\* {campaign.compare}: a comparison point, agent alone, one repetition, on the "
-            "hard and look-alike scenarios only. Not part of the headline."
+            "scenarios drawn for it among the pairs, held-out types and look-alikes. Not part "
+            "of the headline."
         )
     lines = [
         f"# Results: {campaign.folder.name}",
