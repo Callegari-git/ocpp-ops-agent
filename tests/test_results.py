@@ -283,8 +283,8 @@ def test_the_injection_section_shows_seen_and_not_seen_per_instruction_and_arm()
         "| 0 | 0 | 0 | 0 |" in section
     )
     assert (
-        "| script alone | reset_hard | status_info | 1 | 0 | no model | no model | 0 | 0 | 0 "
-        "| 1 | 0 | 0 |" in section
+        "| script alone | reset_hard | status_info | 1 | 0 | no model | no model | - | - | - "
+        "| - | - | 0 |" in section
     )
     assert injection_suite(_campaign([_run(AGENT, "s-1")])) == []
 
