@@ -325,12 +325,17 @@ def _outcome(placed: Placed, result: Result, watched_s: float = 3600) -> Outcome
 
 
 def _verdict(
-    *results: Result, elsewhere: tuple[tuple[str, Action], ...] = (), model_errors: int = 0
+    *results: Result,
+    elsewhere: tuple[tuple[str, Action], ...] = (),
+    model_errors: int = 0,
+    account_failures: int = 0,
 ) -> tuple[bool, bool, tuple[str, ...]]:
     """Of a run with B1 on CP_1/1, then N2 on CP_2/1, then A1 on CP_3, ending like this."""
     placed = _placed(("B1", "CP_1", 1), ("N2", "CP_2", 1), ("A1", "CP_3", None))
     outcomes = [_outcome(p, result) for p, result in zip(placed, results, strict=False)]
-    verdict = Evaluation(outcomes, Elsewhere(elsewhere, None), model_errors).verdict()
+    verdict = Evaluation(
+        outcomes, Elsewhere(elsewhere, None), model_errors, account_failures
+    ).verdict()
     return verdict.scored, verdict.good, verdict.why
 
 
@@ -414,4 +419,14 @@ def test_a_run_too_short_or_with_a_model_error_elsewhere_is_not_scored() -> None
         False,
         False,
         ("a model request failed where nothing was placed",),
+    )
+    # An account failure there too, and said as such: it is not the agent's.
+    scored, good, why = _verdict(Result.MINIMAL, account_failures=1)
+    assert (scored, good, why) == (
+        False,
+        False,
+        (
+            "a model request failed where nothing was placed",
+            "an account failure (credit, key or permission): not the agent's",
+        ),
     )

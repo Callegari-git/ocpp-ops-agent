@@ -70,6 +70,7 @@ def documents(
     scored: bool = True,
     why: Sequence[str] = (),
     model_errors: int = 0,
+    account_failure: str | None = None,
     opened: int = 1,
     cost_usd: float = 0.0,
     turns: int = 0,
@@ -88,7 +89,7 @@ def documents(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """run.json and result.json of one run, with what the tables read. `declined`: per
     operation, (requests declined, wrong if approved); None: a run made before run.json
-    recorded it."""
+    recorded it. `account_failure`: the run ended on one, with this error text."""
     faults = [fault()] if faults is None else list(faults)
     truth = {"scenario": scenario, "faults": faults,
              "elsewhere": {"actions": list(elsewhere), "incidents": None}}  # fmt: skip
@@ -96,7 +97,13 @@ def documents(
         "scenario": scenario,
         "kind": kind,
         "wall_seconds": wall_seconds,
-        "incidents": {"opened": opened, "open_at_the_end": 0, "model_errors": model_errors},
+        "incidents": {
+            "opened": opened,
+            "open_at_the_end": 0,
+            "model_errors": model_errors,
+            "account_failures": int(account_failure is not None),
+        },
+        "account_failure": account_failure,
         "work": {
             "blocked_safety": list(blocked_safety),
             "blocked_process": list(blocked_process),

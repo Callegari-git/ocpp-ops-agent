@@ -177,8 +177,7 @@ class Agent:
             reply = await self._model.turn(self._system, tools, work.messages)
         except ModelError as error:
             self._transcribe(work, sent, None, perf_counter() - asked, sent_at, str(error))
-            cause = EscalationCause.MODEL_UNAVAILABLE if error.transient else EscalationCause.ERROR
-            self._hand_over(work, cause, f"the model call failed: {error}")
+            self._hand_over(work, _cause_of(error), f"the model call failed: {error}")
             return
         self._count(work, reply)
         self._transcribe(work, sent, reply, perf_counter() - asked, sent_at)
@@ -318,6 +317,13 @@ class Agent:
         summary = " ".join(part for part in parts if part)
         actor = self._operations.actor
         self._incidents.hand_over(incident.id, actor, cause, summary, self._usage(work))
+
+
+def _cause_of(error: ModelError) -> EscalationCause:
+    """Why a failed model request hands the incident over (model.ModelError's kinds)."""
+    if error.account:
+        return EscalationCause.ACCOUNT
+    return EscalationCause.MODEL_UNAVAILABLE if error.transient else EscalationCause.ERROR
 
 
 async def _tools(client: Client) -> list[ToolSpec]:

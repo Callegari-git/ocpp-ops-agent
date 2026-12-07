@@ -104,14 +104,21 @@ class ModelError(Exception):
     """The model could not be reached or answered with an error, after the client's own
     retries.
 
-    `transient`: the failure is the API's, and the same request may well succeed later (a
-    rate limit, an overload, a server error, the connection, a timeout). Otherwise it is
-    the request itself that the API refuses (invalid, too long...): a failure of ours,
-    which trying again would not change."""
+    Three kinds:
+    - `transient`: the failure is the API's, and the same request may well succeed later
+      (a rate limit, an overload, a server error, the connection, a timeout).
+    - `account`: the API refuses the account, not the request (no credit left, a key that
+      is wrong or revoked, a permission refused): a person must put it right, and it says
+      nothing about the agent.
+    - neither: the API refuses the request itself (invalid, too long...): a failure of
+      ours, which trying again would not change."""
 
-    def __init__(self, message: str, transient: bool = False) -> None:
+    def __init__(self, message: str, transient: bool = False, account: bool = False) -> None:
         super().__init__(message)
+        if transient and account:
+            raise ValueError("a model error is transient or about the account, not both")
         self.transient = transient
+        self.account = account
 
 
 class ModelClient(Protocol):

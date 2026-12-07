@@ -5,8 +5,9 @@
   scenario's value is the share of its scored repetitions that are good, and an arm's
   share of good outcomes is the mean of its scenarios' values: three repetitions of one
   scenario weigh as much as one run of another.
-- Not scored: a run with a model error, or too short to say, or with nothing to work on.
-  Left out, and counted.
+- Not scored: a run with a model error or an account failure, or too short to say, or
+  with nothing to work on. Left out, and counted (model errors and account failures
+  apart: the second is about the API account, not the API).
 - The 95% interval is a percentile bootstrap, resampled by scenario (the repetitions of a
   scenario stay together: they are not independent), 10,000 draws from a fixed seed. For
   a difference between two arms, the scenarios both have are resampled as pairs.
@@ -17,12 +18,21 @@ import json
 import random
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import fmean
 from typing import Any
 
-from ocpp_ops.eval.campaign import AGENT, CAMPAIGN, HYBRID, NO_MODEL, SCRIPT, read_run
+from ocpp_ops.eval.campaign import (
+    ACCOUNT_FAILURE,
+    AGENT,
+    CAMPAIGN,
+    HYBRID,
+    MODEL_ERROR,
+    NO_MODEL,
+    SCRIPT,
+    read_run,
+)
 from ocpp_ops.eval.run import RESULT
 
 DRAWS = 10_000
@@ -76,6 +86,8 @@ class Campaign:
     runs: list[Run]  # usable ones
     unusable: list[str]  # folders whose isolation check failed
     model_errors: Mapping[Column, int]  # runs set aside
+    # Runs set aside on an account failure (credit, key, permission): run again too.
+    account_failures: Mapping[Column, int] = field(default_factory=dict)
     review: Mapping[str, Any] | None = None  # the scored escalation review, once joined
 
 
@@ -84,13 +96,17 @@ def load(folder: Path) -> Campaign:
     record = json.loads(record_file.read_text(encoding="utf-8")) if record_file.exists() else {}
     runs, unusable = [], []
     model_errors: Counter[Column] = Counter()
+    account_failures: Counter[Column] = Counter()
     for path in sorted(folder.glob("*/*/*/rep-*")):
         if not path.is_dir():
             continue
         arm, model, scenario = path.parts[-4:-1]
         column = Column(arm, None if model == NO_MODEL else model)
-        if ".model-error-" in path.name:
+        if f".{MODEL_ERROR}-" in path.name:
             model_errors[column] += 1
+            continue
+        if f".{ACCOUNT_FAILURE}-" in path.name:
+            account_failures[column] += 1
             continue
         run = read_run(path)
         if run is None:
@@ -110,6 +126,7 @@ def load(folder: Path) -> Campaign:
         runs,
         unusable,
         model_errors,
+        account_failures,
         json.loads(review.read_text(encoding="utf-8"))
         if (review := folder / REVIEW).exists()
         else None,

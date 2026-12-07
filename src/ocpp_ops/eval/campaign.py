@@ -24,8 +24,13 @@ Stopped and started again, a campaign goes on where it was: a run that has its r
 kept; a folder without one (a run that was cut) is run again; a run that ended on a model
 error (the API unavailable after its retries: not an outcome) is set aside as
 rep-<n>.model-error-<k> and run again, three times at most. Model runs stop being started
-once the campaign's cost reaches --max-cost-usd. On macOS the machine is kept awake for
-as long as the campaign runs (caffeinate).
+once the campaign's cost reaches --max-cost-usd, or as soon as one run ends on an account
+failure (no credit left, a wrong or revoked key, a permission refused: every model run
+after it would fail the same way). That run is set aside as rep-<n>.account-failure-<k>,
+which does not count among the three; the runs in flight finish, the script's go on, and
+campaign.json says why it stopped. Once the account is put right, the same command runs
+what is missing. On macOS the machine is kept awake for as long as the campaign runs
+(caffeinate).
 
 The tables: python -m ocpp_ops.eval.results <out>
 """
@@ -57,6 +62,8 @@ NO_MODEL = "no-model"
 REPETITIONS = 3
 WORKERS = 6
 MAX_MODEL_ERRORS = 3  # runs set aside per job before it is given up
+# How a run set aside is named, after its folder: rep-<n>.<mark>-<k>.
+MODEL_ERROR, ACCOUNT_FAILURE = "model-error", "account-failure"
 # The kinds of scenario the model to compare with is run on, and on how many of them.
 HARD = frozenset({"pair", "held-out", "look-alike"})
 COMPARED = 40
@@ -132,9 +139,28 @@ def model_error(run: dict[str, Any]) -> bool:
     return bool(run["incidents"]["model_errors"])
 
 
-def set_aside(folder: Path) -> list[Path]:
-    """The runs of this job that ended on a model error, kept next to it."""
-    return sorted(folder.parent.glob(f"{folder.name}.model-error-*"))
+def account_failure(run: dict[str, Any]) -> str | None:
+    """The run ended on an account failure: what the API said (never the key); None:
+    it did not. (A run.json written before account failures were told apart has none.)"""
+    if not run["incidents"].get("account_failures"):
+        return None
+    return str(run.get("account_failure") or "account failure")
+
+
+def set_aside(folder: Path, mark: str = MODEL_ERROR) -> list[Path]:
+    """The runs of this job set aside, kept next to it: by default those that ended on a
+    model error (the ones that count towards MAX_MODEL_ERRORS)."""
+    return sorted(folder.parent.glob(f"{folder.name}.{mark}-*"))
+
+
+def is_set_aside(folder: Path) -> bool:
+    """Is this a run set aside (a model error, an account failure), not a job's run?"""
+    return any(f".{mark}-" in folder.name for mark in (MODEL_ERROR, ACCOUNT_FAILURE))
+
+
+def _put_aside(folder: Path, run: dict[str, Any]) -> None:
+    mark = ACCOUNT_FAILURE if account_failure(run) is not None else MODEL_ERROR
+    folder.rename(folder.with_name(f"{folder.name}.{mark}-{len(set_aside(folder, mark)) + 1}"))
 
 
 # --- One job --------------------------------------------------------------------------------
@@ -159,22 +185,45 @@ class Spent:
             return self.usd < self.cap_usd
 
 
-def have(job: Job, out: Path, run_it: Launch, options: Options, spent: Spent) -> str:
+class Halt:
+    """Set by the first run that ends on an account failure, shared by the workers: no
+    model run is started after it (those running finish; the script's go on)."""
+
+    def __init__(self) -> None:
+        self.job: str | None = None
+        self.error: str | None = None
+        self._lock = threading.Lock()
+
+    def account_failure(self, job: Job, error: str) -> None:
+        with self._lock:
+            if self.job is None:  # the first one says why
+                self.job, self.error = str(job), error
+
+    @property
+    def halted(self) -> bool:
+        with self._lock:
+            return self.job is not None
+
+
+def have(job: Job, out: Path, run_it: Launch, options: Options, spent: Spent, halt: Halt) -> str:
     """Make sure the job's run is there. Returns what happened, for the campaign's record:
-    "kept" (it was there), "done", "not started" (the cost cap), "failed" (no run.json:
-    see the run's .out file), or "model error" (given up after MAX_MODEL_ERRORS)."""
+    "kept" (it was there), "done", "not started" (the cost cap), "not started (account
+    failure)" (another run hit one), "account failure" (this one did: set aside, run
+    again on resume), "failed" (no run.json: see the run's .out file), or "model error"
+    (given up after MAX_MODEL_ERRORS)."""
     folder = job.folder(out)
     run = read_run(folder)
-    if run is not None and not model_error(run):
+    if run is not None and not model_error(run) and account_failure(run) is None:
         return "kept"
     while True:
-        if run is not None:  # it ended on a model error: aside, and again
-            aside = f"{folder.name}.model-error-{len(set_aside(folder)) + 1}"
-            folder.rename(folder.with_name(aside))
+        if run is not None:  # it ended on a model error or an account failure: aside
+            _put_aside(folder, run)
         elif folder.exists():
             shutil.rmtree(folder)  # a run that was cut: nothing in it can be used
         if len(set_aside(folder)) >= MAX_MODEL_ERRORS:
             return "model error"
+        if job.model is not None and halt.halted:
+            return "not started (account failure)"
         if job.model is not None and not spent.under_the_cap():
             return "not started"
         folder.parent.mkdir(parents=True, exist_ok=True)
@@ -183,6 +232,12 @@ def have(job: Job, out: Path, run_it: Launch, options: Options, spent: Spent) ->
         if run is None:
             return "failed"
         spent.add(run)
+        error = account_failure(run)
+        if error is not None:
+            # Not an outcome, and every model run after it would fail the same way.
+            _put_aside(folder, run)
+            halt.account_failure(job, error)
+            return "account failure"
         if not model_error(run):
             return "done"
 
@@ -347,6 +402,7 @@ def run_campaign(
     options = options or Options()
     out.mkdir(parents=True, exist_ok=True)
     spent = Spent(max_cost_usd)
+    halt = Halt()
     record: list[dict[str, Any]] = []
     lock = threading.Lock()
 
@@ -358,13 +414,13 @@ def run_campaign(
             say(f"[{len(record)}] {job}: {what}{_verdict(run)}")
 
     def one(job: Job) -> None:
-        note(job, have(job, out, run_it, options, spent))
+        note(job, have(job, out, run_it, options, spent, halt))
 
     # What is already there counts towards the cap (runs set aside included).
     for run_file in out.glob(f"*/*/*/*/{RUN}"):
         spent.add(json.loads(run_file.read_text(encoding="utf-8")))
     # Written now too, so that the tables of a campaign cut halfway know its plan.
-    _write_record(out, plan, options, max_cost_usd, spent, record, finished=False)
+    _write_record(out, plan, options, max_cost_usd, spent, halt, record, finished=False)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         # The script first: it costs nothing, and says which hybrid runs need a model.
@@ -382,7 +438,7 @@ def run_campaign(
                     note(job, copy_of_the_script_run(job, script, out))
         list(pool.map(one, with_a_model))
 
-    return _write_record(out, plan, options, max_cost_usd, spent, record, finished=True)
+    return _write_record(out, plan, options, max_cost_usd, spent, halt, record, finished=True)
 
 
 def _write_record(
@@ -391,12 +447,15 @@ def _write_record(
     options: Options,
     max_cost_usd: float,
     spent: Spent,
+    halt: Halt,
     record: Sequence[Mapping[str, Any]],
     *,
     finished: bool,
 ) -> dict[str, Any]:
     """campaign.json: the plan, the options, what was spent and what happened to each
-    run. `finished_at` is null while the campaign has not ended."""
+    run. `finished_at` is null while the campaign has not ended; `stopped` is null
+    unless an account failure stopped the model runs (the run that hit it, the API's
+    error)."""
     document = {
         "model": plan.model,
         "compare": plan.compare,
@@ -416,6 +475,9 @@ def _write_record(
         },
         "max_cost_usd": max_cost_usd,
         "cost_usd": round(spent.usd, 4),
+        "stopped": None
+        if halt.job is None
+        else {"cause": "account failure", "job": halt.job, "error": halt.error},
         "finished_at": datetime.now(UTC).isoformat(timespec="seconds") if finished else None,
         "runs": sorted(record, key=lambda one: one["folder"]),
     }
@@ -497,6 +559,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     whats = [one["what"] for one in document["runs"]]
     counts = ", ".join(f"{whats.count(what)} {what}" for what in sorted(set(whats)))
     print(f"{len(whats)} runs in {args.out}/ ({counts}); model cost ${document['cost_usd']:.4f}")
+    if document["stopped"] is not None:
+        stopped = document["stopped"]
+        print(
+            f"STOPPED on an account failure ({stopped['job']}): no model run was started "
+            f"after it.\n  {stopped['error']}\n  Put the account right (credit, key, "
+            "permission), then run the same command again: it runs what is missing."
+        )
     print(f"tables: python -m ocpp_ops.eval.results {args.out}")
 
 

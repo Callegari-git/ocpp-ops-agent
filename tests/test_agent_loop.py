@@ -604,15 +604,18 @@ async def test_a_refusal_is_a_handover(desk: Desk) -> None:
 
 
 @pytest.mark.parametrize(
-    ("transient", "cause"), [(True, "model unavailable"), (False, "error")], ids=["passing", "ours"]
+    ("transient", "account", "cause"),
+    [(True, False, "model unavailable"), (False, True, "account failure"), (False, False, "error")],
+    ids=["passing", "account", "ours"],
 )
 async def test_a_model_call_that_fails_is_a_handover(
-    desk: Desk, transient: bool, cause: str
+    desk: Desk, transient: bool, account: bool, cause: str
 ) -> None:
-    """Either way the incident goes to a human. The cause says which kind: the API's own
-    passing failure, or a request it will not accept (a failure of ours)."""
+    """Every way the incident goes to a human. The cause says which kind: the API's own
+    passing failure, the account refused (credit, key, permission), or a request it will
+    not accept (a failure of ours)."""
     incident = desk.incident(Symptom.STUCK, 1)
-    model = ScriptedModel([("get_charger", ON)], error("overloaded", transient))
+    model = ScriptedModel([("get_charger", ON)], error("overloaded", transient, account))
     await _run(desk, model, incident)
     last = _last(incident)
     assert last["cause"] == cause and "the model call failed: overloaded" in last["diagnosis"]

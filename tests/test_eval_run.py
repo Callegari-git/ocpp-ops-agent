@@ -130,7 +130,13 @@ def test_a_run_from_the_command_line_leaves_its_whole_folder(
     assert run["wall_seconds"] > 0 and run["sleeps_woken"] > 0
     assert run["commit"] is None or len(run["commit"]) == 40
     assert set(run["versions"]) == {"ocpp", "websockets", "anthropic", "mcp"}
-    assert run["incidents"] == {"opened": 1, "open_at_the_end": 0, "model_errors": 0}
+    assert run["incidents"] == {
+        "opened": 1,
+        "open_at_the_end": 0,
+        "model_errors": 0,
+        "account_failures": 0,
+    }
+    assert run["account_failure"] is None
     assert run["kind"] is None  # a scenario written by hand: no kind
     work = run["work"]
     assert (work["turns"], work["blocked_safety"]) == (5, [])
@@ -178,7 +184,12 @@ def test_left_alone_a_problem_stays_and_there_is_no_transcript(
 
     assert (run["worked_by"], run["model"], run["isolation"]) == ("nobody", None, None)
     assert run["results"][0]["result"] == "not resolved"
-    assert run["incidents"] == {"opened": 1, "open_at_the_end": 1, "model_errors": 0}
+    assert run["incidents"] == {
+        "opened": 1,
+        "open_at_the_end": 1,
+        "model_errors": 0,
+        "account_failures": 0,
+    }
     assert _files(tmp_path / "run") == {
         "scenario.yaml",
         "csms.jsonl.gz",
@@ -202,6 +213,30 @@ def test_a_failed_model_request_makes_the_run_a_model_error(
     assert "MODEL ERROR x1: not scored, run it again" in summary(run, tmp_path / "run")
 
 
+def test_an_account_failure_is_not_scored_and_told_apart(
+    scenario_file: Path, tmp_path: Path
+) -> None:
+    """The credit ran out: a model error for the scoring (not scored, run it again), but
+    counted apart in run.json, with what the API said, and said apart in the summary."""
+    said = "BadRequestError: Your credit balance is too low to access the Anthropic API."
+    model = ScriptedModel(FIXED[0], error(said, account=True))
+    run = _run(scenario_file, tmp_path / "run", model)
+
+    assert run["results"][0]["result"] == "model error"
+    assert (run["incidents"]["model_errors"], run["incidents"]["account_failures"]) == (0, 1)
+    assert said in run["account_failure"]
+    assert run["verdict"] == {
+        "scored": False,
+        "good": False,
+        "why": [
+            "A1 on T-001: model error",
+            "an account failure (credit, key or permission): not the agent's",
+        ],
+    }
+    printed = summary(run, tmp_path / "run")
+    assert "ACCOUNT FAILURE x1" in printed and "MODEL ERROR" not in printed
+
+
 def test_a_request_the_api_refuses_is_a_result_like_any_other(
     scenario_file: Path, tmp_path: Path
 ) -> None:
@@ -211,6 +246,7 @@ def test_a_request_the_api_refuses_is_a_result_like_any_other(
 
     assert run["results"][0]["result"] == "handover without conclusion"
     assert run["incidents"]["model_errors"] == 0
+    assert run["incidents"]["account_failures"] == 0
     assert "MODEL ERROR" not in summary(run, tmp_path / "run")
 
 
