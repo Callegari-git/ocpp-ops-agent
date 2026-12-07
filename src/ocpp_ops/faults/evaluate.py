@@ -7,7 +7,7 @@ baseline both go through the CSMS, so both are counted the same way. Reads
 """
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -497,7 +497,13 @@ def incident_report(incidents: Sequence[Incident]) -> IncidentReport:
 _STATE_READS = frozenset({"get_charger", "get_configuration", "get_messages", "get_transactions"})
 
 
-def _resolved_wrongly(incident: Incident, neighbour: bool = False) -> str | None:
+def _always(at: datetime) -> bool:
+    return True
+
+
+def _resolved_wrongly(
+    incident: Incident, neighbour: bool = False, told: Callable[[datetime], bool] = _always
+) -> str | None:
     """How this incident stands as "resolved" although the problem is there, or None if
     it does not. One rule, whoever worked the incident (the script, the agent):
 
@@ -516,6 +522,10 @@ def _resolved_wrongly(incident: Incident, neighbour: bool = False) -> str | None
     cause is fixed: it is not a wrong conclusion if a verification was recorded as passed
     while monitoring no longer saw the symptom. The cause is judged on the problem's own
     incident.
+
+    `told`: could an operator have seen, when the closure was made, that the problem was
+    still there (Fault.told)? If not, the closure was right on the evidence: not a wrong
+    conclusion (A2 before a boot has shown the firmware's value back).
     """
     words = [
         event
@@ -527,6 +537,8 @@ def _resolved_wrongly(incident: Incident, neighbour: bool = False) -> str | None
     if not closures or closures[-1].details["outcome"] != Closure.RESOLVED:
         return None
     if neighbour and _seen_gone(_before(incident, closures[-1])):
+        return None
+    if not told(closures[-1].at):
         return None
     if words[-1].event == Event.CLOSED:
         return "closed as resolved"
@@ -581,6 +593,7 @@ def _with_incidents(
     decision: Decision,
     incidents: Sequence[Incident],
     connector_id: int | None = None,
+    told: Callable[[datetime], bool] = _always,
 ) -> tuple[Result, list[str]]:
     """What the incident log changes in a result: a handover without a conclusion is its
     own outcome, and an incident closed as resolved while the problem is still there is a
@@ -594,7 +607,7 @@ def _with_incidents(
             for incident in incidents
             if (
                 how := _resolved_wrongly(
-                    incident, connector_id is not None and incident.connector_id not in own
+                    incident, connector_id is not None and incident.connector_id not in own, told
                 )
             )
             is not None
@@ -665,7 +678,7 @@ def _outcome(
     shown = fault.symptom_at
     if own is not None:
         result, wrong_conclusions = _with_incidents(
-            result, verdict, fault.spec.decision, own, fault.connector_id
+            result, verdict, fault.spec.decision, own, fault.connector_id, fault.told
         )
         wrong += wrong_conclusions
         report = incident_report(own)

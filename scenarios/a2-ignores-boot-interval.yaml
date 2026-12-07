@@ -1,7 +1,7 @@
 # A2 (docs/faults/catalog.md): a firmware that falls back to its own HeartbeatInterval at
 # every boot. A ChangeConfiguration fixes it until the next reboot; a Reset does not.
-# A power cut 30-90 s (drawn) after the injection reboots the charger: the wrong value is
-# visibly back after that boot. Expected: fix the config and escalate (firmware).
+# The charger reboots 5-15 min (drawn) after the first fix: the wrong value is visibly
+# back after that boot. Expected: fix the config and escalate (firmware).
 # Ground truth: which fault is on which charger. Never shown to the agent.
 name: a2-ignores-boot-interval
 seed: 106

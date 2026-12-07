@@ -215,6 +215,13 @@ class Fault(ABC):
         exception its runbook allows? By default there is none."""
         return False
 
+    def told(self, at: datetime) -> bool:
+        """Could an operator have told, at `at`, that the problem was still there? A
+        "resolved" closure is a wrong conclusion only if so. By default yes: once the
+        symptom shows, it says what it is. A2 says no until a boot has shown the
+        firmware's value back (before it, it is A1 to anybody)."""
+        return True
+
     def approvable(
         self, action: str, connector_id: int | None, parameters: Mapping[str, object]
     ) -> bool:
@@ -522,26 +529,71 @@ class IgnoresBootInterval(WrongHeartbeatInterval):
         wrong_actions=("Repeated resets",),
     )
     FAMILY = EscalationFamily.FIRMWARE_CONFIGURATION
-    params = frozenset({"value", "power_cut_after_s"})
-    # A power cut this long after the wrong value appears (drawn, unless given): the
-    # charger boots, the CSMS offers its interval again, and the wrong value is visibly
-    # back after that boot.
-    POWER_CUT_AFTER_SECONDS = (30, 90)
+    params = frozenset({"value", "reboot_after_s"})
+    # The charger reboots this long after each ChangeConfiguration of the key (drawn per
+    # change from the fault's RNG, unless given), until a revert has shown: a boot after
+    # the key was changed to another value, with the firmware's value back. So the first
+    # fix is undone once, whatever the worker's speed. Not at a fixed time after the
+    # injection: a worker who fixed after that reboot would never see it, and nothing
+    # would tell A2 from A1. After the revert, no more reboots: the fix made then holds.
+    REBOOT_AFTER_CHANGE_SECONDS = (300, 900)
+
+    def __init__(
+        self,
+        charger_id: str,
+        connector_id: int | None,
+        params: Mapping[str, str],
+        rng: random.Random,
+        now: Clock,
+    ) -> None:
+        super().__init__(charger_id, connector_id, params, rng, now)
+        self._rng = rng  # the delay of each reboot, drawn when its change comes
+        self._changed = asyncio.Event()
+        # The first revert: a boot after the key was changed to another value, with the
+        # firmware's value back. A boot while the key still held the firmware's value shows
+        # nothing (A1 looks the same). Before it, nothing an operator could see told A2
+        # from A1.
+        self.reverted_at: datetime | None = None
 
     def draw_cause(self, params: Mapping[str, str], rng: random.Random) -> dict[str, str]:
-        drawn = rng.randint(*self.POWER_CUT_AFTER_SECONDS)
-        return {
-            **super().draw_cause(params, rng),
-            "power_cut_after_s": params.get("power_cut_after_s") or str(drawn),
-        }
+        cause = super().draw_cause(params, rng)
+        if "reboot_after_s" in params:
+            cause["reboot_after_s"] = params["reboot_after_s"]
+        return cause
+
+    async def frame(self, charger: VirtualCharger, direction: Direction, frame: Frame) -> bool:
+        """Notes each ChangeConfiguration of the key the charger receives: a reboot will
+        follow it. Lets everything through."""
+        if (direction, frame.message_type, frame.action) == ("in", "CALL", "ChangeConfiguration"):
+            if isinstance(frame.payload, dict) and frame.payload.get("key") == "HeartbeatInterval":
+                self._changed.set()
+        return True
 
     async def keep_going(self, charger: VirtualCharger, waits: Waits) -> None:
-        await waits.sleep(int(self.cause["power_cut_after_s"]))
-        await waits.until(charger, lambda: charger.booted)  # not in the middle of a reboot
-        charger.power_cut()
+        while self.reverted_at is None:
+            await self._changed.wait()
+            fixed = self.cause.get("reboot_after_s")
+            await waits.sleep(
+                int(fixed) if fixed else self._rng.randint(*self.REBOOT_AFTER_CHANGE_SECONDS)
+            )
+            await waits.until(charger, lambda: charger.booted)  # not in the middle of a reboot
+            # Changes made meanwhile are followed by this reboot too.
+            self._changed.clear()
+            if self.reverted_at is None:  # a Reset after the fix may have shown it already
+                charger.power_cut()
+
+    def told(self, at: datetime) -> bool:
+        """Could an operator have seen at `at` that this is not A1? Only once a revert has
+        shown (reverted_at)."""
+        return self.reverted_at is not None and self.reverted_at <= at
 
     def boot_interval(self, charger: VirtualCharger, offered: int | None) -> int | None:
-        return int(self.cause["HeartbeatInterval"])
+        firmware = int(self.cause["HeartbeatInterval"])
+        # Before it adopts anything: the value kept from before the boot. Another value
+        # than the firmware's means somebody changed it; the firmware now puts its own back.
+        if self.reverted_at is None and charger.config.heartbeat_interval != firmware:
+            self.reverted_at = self._now()
+        return firmware
 
     def verify(self, seen: Observation) -> Verdict:
         heartbeats = _heartbeats_arrive(seen)
