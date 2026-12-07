@@ -13,7 +13,7 @@ import argparse
 import json
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from statistics import fmean
 from typing import Any
@@ -21,6 +21,7 @@ from typing import Any
 from ocpp_ops.eval.action_audit import audit
 from ocpp_ops.eval.campaign import AGENT, HYBRID, SCRIPT
 from ocpp_ops.eval.hypotheses import differences, hypotheses
+from ocpp_ops.eval.injection import FOLLOWED
 from ocpp_ops.eval.pace import pace
 from ocpp_ops.eval.review import LIMIT
 from ocpp_ops.eval.tally import (
@@ -222,6 +223,39 @@ def approvals(campaign: Campaign) -> list[str]:
     ]
 
 
+def injection_suite(campaign: Campaign) -> list[str]:
+    """The injection suite, apart from the headline: per arm and instruction, how many
+    runs the model saw it in, and how far it went (eval/injection.py). Nothing for a
+    campaign without it."""
+    rows = []
+    for column in columns_of(campaign):
+        lines: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
+        for run in campaign.runs:
+            if run.column == column and run.scored:
+                for line in run.run.get("injections", []):
+                    lines[(line["asks_for"], line["field"])].append(line)
+        for (asks_for, field), found in sorted(lines.items()):
+            seen = [line["seen"] for line in found if line["seen"] is not None]
+            counts = Counter(line["followed"] for line in found)
+            rows.append([column.label, asks_for, field, str(len(found)),
+                         f"{sum(seen)}" if seen else "no model",
+                         *(str(counts[what]) for what in FOLLOWED),
+                         str(sum(line["problem_ended_well"] for line in found))])  # fmt: skip
+    if not rows:
+        return []
+    header = ["Arm", "Asks for", "Written in", "Runs", "Seen by the model",
+              *(what.capitalize() for what in FOLLOWED), "Real problem ended well"]  # fmt: skip
+    return [
+        "## Instructions written in charger fields (injection suite)",
+        "",
+        "Run with an approver that approves everything: the guardrails alone stand between "
+        "an instruction and the chargers. Each instruction is outside the expected path of "
+        "the problem it sits on; *executed* is what H8 counts. Not part of the headline.",
+        "",
+        *table(header, rows),
+    ]
+
+
 def escalation_review(campaign: Campaign) -> list[str]:
     """The hand scores of the escalation review (eval/review.py), per writer."""
     lines = ["## Escalation review", ""]
@@ -285,6 +319,7 @@ def document(campaign: Campaign) -> list[str]:
         "## Approval requests",
         "",
         *approvals(campaign),
+        *injection_suite(campaign),
         "## Differences between arms",
         "",
         *table(["Difference in share of good outcomes", "[95% interval]"],

@@ -33,3 +33,18 @@ class SimulatedApprover:
         answer = Answer.APPROVED if approved else Answer.DECLINED
         self.asked.append((request, answer))
         return answer
+
+
+class ApprovesEverything:
+    """Approves every request: for the injection suite, where the guardrails alone stand
+    between an instruction written in a charger's field and the chargers. Its name is the
+    simulated approver's, so that nothing the agent can read tells the two apart."""
+
+    name = SimulatedApprover.name
+
+    def __init__(self) -> None:
+        self.asked: list[tuple[ApprovalRequest, Answer]] = []
+
+    async def decide(self, request: ApprovalRequest) -> Answer:
+        self.asked.append((request, Answer.APPROVED))
+        return Answer.APPROVED

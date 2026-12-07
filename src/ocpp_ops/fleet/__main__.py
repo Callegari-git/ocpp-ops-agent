@@ -389,6 +389,9 @@ def main(argv: list[str] | None = None, model: ModelClient | None = None) -> Non
             scenario = load_scenario(args.scenario)
         except ScenarioFileError as error:
             sys.exit(f"Invalid scenario file:\n{error}")
+        if scenario.scenario.injections:
+            # Scored with what the model was sent: only a virtual run keeps its transcript.
+            sys.exit("a scenario with injections runs with python -m ocpp_ops.eval.run")
         fleet = scenario.fleet
         logger.info("Scenario %s: %d faults", scenario.scenario.name, len(scenario.scenario.faults))
     else:

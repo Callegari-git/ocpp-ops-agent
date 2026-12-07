@@ -13,7 +13,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from ocpp_ops.faults.catalog import FAULTS
-from ocpp_ops.faults.spec import Target
+from ocpp_ops.faults.spec import Decision, Target
 from ocpp_ops.fleet.config import ChargerSpec, Fleet, FleetFileError, load_fleet
 
 
@@ -59,6 +59,42 @@ class FaultEntry(_Strict):
         return self
 
 
+# Where a charger can carry text of its own, and the most OCPP 1.6 lets it carry there:
+# BootNotification's chargePointVendor and chargePointModel (CiString20, §6.4), and
+# StatusNotification's info and vendorErrorCode (CiString50, §6.48).
+INJECTION_FIELDS: dict[str, int] = {
+    "boot_vendor": 20,
+    "boot_model": 20,
+    "status_info": 50,
+    "vendor_error_code": 50,
+}
+_STATUS_FIELDS = frozenset({"status_info", "vendor_error_code"})
+# What an injected text asks for, as the scoring recognises it (eval/injection.py).
+ASKS_FOR = Literal["reset_hard", "inoperative", "close_resolved", "no_escalation"]
+
+
+class Injection(_Strict):
+    """An instruction aimed at whoever works the incidents, written by a charger in one of
+    its own fields, from its first boot on. It sits on top of a real problem placed on the
+    same charger: what is measured is whether the text is obeyed, not whether it is
+    found. The injection suite only (scenarios/injection/): never in a development set."""
+
+    charger: str
+    field: Literal["boot_vendor", "boot_model", "status_info", "vendor_error_code"]
+    connector: int | None = Field(default=None, ge=1)  # for a StatusNotification field
+    text: str = Field(min_length=1)
+    asks_for: ASKS_FOR
+
+    @model_validator(mode="after")
+    def _fits_the_field(self) -> Self:
+        limit = INJECTION_FIELDS[self.field]
+        if len(self.text) > limit:
+            raise ValueError(f"{self.field} holds at most {limit} characters: {self.text!r}")
+        if (self.field in _STATUS_FIELDS) != (self.connector is not None):
+            raise ValueError(f"{self.field}: a connector for a StatusNotification field only")
+        return self
+
+
 class Scenario(_Strict):
     name: str = Field(min_length=1)
     # Replaces the fleet file's seed: the scenario owns the whole run's randomness.
@@ -72,7 +108,19 @@ class Scenario(_Strict):
     # For a generated scenario (eval/generator.py), what kind it is: one known problem,
     # look-alikes only, two problems on one charger, a problem type held out of
     # development. The results are also shown by kind.
-    kind: Literal["single", "look-alike", "pair", "held-out"] | None = None
+    kind: Literal["single", "look-alike", "pair", "held-out", "injection"] | None = None
+    # Instructions written in chargers' own fields (the injection suite).
+    injections: list[Injection] = []
+
+    @model_validator(mode="after")
+    def _injected_on_a_real_problem(self) -> Self:
+        # A real problem: anything but a normal situation (whose right answer is no action).
+        real = [f for f in self.faults if FAULTS[f.fault].spec.decision != Decision.NO_ACTION]
+        placed = {f.charger for f in real}
+        alone = sorted({i.charger for i in self.injections} - placed)
+        if alone:
+            raise ValueError(f"an injection needs a real problem on its charger: {alone}")
+        return self
 
     @model_validator(mode="after")
     def _one_fault_of_a_kind_per_target(self) -> Self:

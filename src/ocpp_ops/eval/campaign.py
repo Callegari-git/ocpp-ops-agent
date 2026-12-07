@@ -3,6 +3,8 @@
   python -m ocpp_ops.eval.campaign --set scenarios/dev --out runs/dev \\
       --model claude-haiku-5-5 --compare claude-sonnet-5-5
   python -m ocpp_ops.eval.campaign --set scenarios/dev --only dev-001,dev-006 ...  (a subset)
+  python -m ocpp_ops.eval.campaign --set scenarios/injection --out runs/injection \\
+      --model claude-haiku-5-5 --approver everything                  (the injection suite)
 
   script   the level-1 script alone: one run per scenario (it has no randomness)
   agent    the agent alone, with the campaign's model: 3 repetitions per scenario
@@ -87,6 +89,7 @@ class Options:
     runbooks: Path = Path("docs/runbooks")
     thresholds: str = "rb00"
     virtual_seconds: float = VIRTUAL_SECONDS
+    approver: str = "simulated"  # or "everything": the injection suite
 
 
 # Runs one job into its folder, with what it prints going to `output`.
@@ -102,6 +105,7 @@ def launch(job: Job, folder: Path, output: Path, options: Options) -> None:
         "--id-tags", str(options.id_tags),
         "--runbooks", str(options.runbooks),
         "--thresholds", options.thresholds,
+        "--approver", options.approver,
         "--virtual-seconds", str(options.virtual_seconds),
     ]  # fmt: skip
     if job.arm in (SCRIPT, HYBRID):
@@ -408,6 +412,7 @@ def _write_record(
             "runbooks": str(options.runbooks),
             "thresholds": options.thresholds,
             "virtual_seconds": options.virtual_seconds,
+            "approver": options.approver,
         },
         "max_cost_usd": max_cost_usd,
         "cost_usd": round(spent.usd, 4),
@@ -465,6 +470,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--runbooks", type=Path, default=Path("docs/runbooks"))
     parser.add_argument("--thresholds", choices=("rb00", "demo"), default="rb00")
     parser.add_argument("--virtual-seconds", type=float, default=VIRTUAL_SECONDS)
+    parser.add_argument(
+        "--approver",
+        choices=("simulated", "everything"),
+        default="simulated",
+        help="everything: approve every request (the injection suite, scenarios/injection)",
+    )
     return parser.parse_args(argv)
 
 
@@ -476,7 +487,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             key_from_environment()  # now, not in the first of hundreds of runs
     except (FileNotFoundError, ValueError, MissingKeyError) as error:
         sys.exit(f"python -m ocpp_ops.eval.campaign: {error}")
-    options = Options(args.id_tags, args.runbooks, args.thresholds, args.virtual_seconds)
+    options = Options(
+        args.id_tags, args.runbooks, args.thresholds, args.virtual_seconds, args.approver
+    )
     with awake():
         document = run_campaign(
             plan, args.out, options=options, workers=args.workers, max_cost_usd=args.max_cost_usd
