@@ -15,7 +15,8 @@ import random
 import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -538,6 +539,9 @@ def test_a_model_slower_than_the_watchdog_is_not_a_run_that_stopped(tmp_path: Pa
     requests = _requests(folder)
     # Each request took more than twice the watchdog (a sleep may end a hair early).
     assert len(requests) == 4 and all(request["latency_s"] > 0.45 for request in requests)
+    # When each left, by the real clock: one after the other, each after the last reply.
+    sent = [datetime.fromisoformat(request["sent_at_wall"]) for request in requests]
+    assert all(later - earlier > timedelta(seconds=0.45) for earlier, later in pairwise(sent))
     assert [(charger, outcome) for charger, outcome, _ in _closures(folder)] == [
         ("A-005", "no action needed"),  # looked at during its window
         ("A-005", "no action needed"),  # and again at the follow-up

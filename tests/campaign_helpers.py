@@ -83,6 +83,7 @@ def documents(
     faults: Sequence[Mapping[str, Any]] | None = None,
     elsewhere: Sequence[Mapping[str, Any]] = (),
     isolation: Mapping[str, Any] | None = None,
+    wall_seconds: float = 40.0,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """run.json and result.json of one run, with what the tables read."""
     faults = [fault()] if faults is None else list(faults)
@@ -91,7 +92,7 @@ def documents(
     run = {
         "scenario": scenario,
         "kind": kind,
-        "wall_seconds": 40.0,
+        "wall_seconds": wall_seconds,
         "incidents": {"opened": opened, "open_at_the_end": 0, "model_errors": model_errors},
         "work": {
             "blocked_safety": list(blocked_safety),
@@ -116,16 +117,16 @@ def documents(
 
 
 def write_run(
-    folder: Path, *, incidents: Callable[[Path], None] | None = None, **settings: Any
+    folder: Path, *, files: Callable[[Path], None] | None = None, **settings: Any
 ) -> None:
-    """A finished run's folder (<scenario>/rep-<n>/): documents() written down, and its
-    incident log if `incidents` writes one (into the folder it is given)."""
+    """A finished run's folder (<scenario>/rep-<n>/): documents() written down, and
+    whatever else `files` writes into it (an incident log, a transcript)."""
     folder.mkdir(parents=True, exist_ok=True)
     run, truth = documents(folder.parent.name, **settings)
     (folder / RESULT).write_text(json.dumps(truth), encoding="utf-8")
     (folder / RUN).write_text(json.dumps(run), encoding="utf-8")
-    if incidents is not None:
-        incidents(folder)
+    if files is not None:
+        files(folder)
 
 
 # How a fake run of a job ends: write_run's settings, or None for a run that was cut

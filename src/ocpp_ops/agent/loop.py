@@ -22,7 +22,7 @@ import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from time import perf_counter
 from typing import Any
@@ -170,16 +170,18 @@ class Agent:
         # replies are already there, in the lines of their requests).
         sent = [m for m in work.messages[work.transcribed :] if m["role"] == "user"]
         work.transcribed = len(work.messages) + 1  # ... and the reply that follows
-        asked = perf_counter()  # real time: how long the request took, for the record only
+        # Real time, for the record only: when the request left and how long it took (the
+        # pace of the API across runs in parallel, which a run's clock cannot tell).
+        sent_at, asked = datetime.now(UTC), perf_counter()
         try:
             reply = await self._model.turn(self._system, tools, work.messages)
         except ModelError as error:
-            self._transcribe(work, sent, None, perf_counter() - asked, error=str(error))
+            self._transcribe(work, sent, None, perf_counter() - asked, sent_at, str(error))
             cause = EscalationCause.MODEL_UNAVAILABLE if error.transient else EscalationCause.ERROR
             self._hand_over(work, cause, f"the model call failed: {error}")
             return
         self._count(work, reply)
-        self._transcribe(work, sent, reply, perf_counter() - asked)
+        self._transcribe(work, sent, reply, perf_counter() - asked, sent_at)
         if self._turn_seconds > 0 and self._sleep is not None:
             self.state = State.PAUSE
             await self._sleep(self._turn_seconds)
@@ -286,6 +288,7 @@ class Agent:
         sent: Sequence[Mapping[str, Any]],
         reply: ModelTurn | None,
         latency_s: float,
+        sent_at: datetime,
         error: str | None = None,
     ) -> None:
         if self._transcript is None:
@@ -293,7 +296,7 @@ class Agent:
         cost = 0.0 if reply is None else self._model.cost_usd(reply.usage)
         turn = work.turns if reply is not None else work.turns + 1
         self._transcript.request(
-            self._now(), work.incident.id, turn, sent, reply, cost, latency_s, error
+            self._now(), work.incident.id, turn, sent, reply, cost, latency_s, error, sent_at
         )
 
     # --- Handing over ---

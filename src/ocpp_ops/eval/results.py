@@ -21,6 +21,7 @@ from typing import Any
 from ocpp_ops.eval.action_audit import audit
 from ocpp_ops.eval.campaign import AGENT, HYBRID, SCRIPT
 from ocpp_ops.eval.hypotheses import differences, hypotheses
+from ocpp_ops.eval.pace import pace
 from ocpp_ops.eval.review import LIMIT
 from ocpp_ops.eval.tally import (
     Campaign,
@@ -240,6 +241,9 @@ def document(campaign: Campaign) -> list[str]:
         "## What it took",
         "",
         *work(campaign),
+        "## In real time",
+        "",
+        *pace(campaign, columns_of(campaign)),
         "## By kind of scenario",
         "",
         "Share of good runs (number of scenarios).",
