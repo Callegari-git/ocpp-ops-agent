@@ -10,7 +10,7 @@ turn that costs a fixed time on the clock (Agent, `turn_seconds`).
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Collection, Sequence
+from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,11 +28,11 @@ from ocpp_ops.csms.authorization import AuthorizationList
 from ocpp_ops.csms.central_system import CentralSystem
 from ocpp_ops.csms.registry import Registry
 from ocpp_ops.csms.server import start_server
-from ocpp_ops.eval.approver import SimulatedApprover
+from ocpp_ops.eval.approver import ApprovesEverything, SimulatedApprover
 from ocpp_ops.eval.idle_loop import VirtualRun
 from ocpp_ops.eval.rest import Rest
 from ocpp_ops.faults.engine import FaultEngine
-from ocpp_ops.faults.scenario import FaultEntry
+from ocpp_ops.faults.scenario import FaultEntry, Injection
 from ocpp_ops.fleet.config import Fleet
 from ocpp_ops.fleet.launcher import build_fleet, run_member
 from ocpp_ops.fleet.reference import sheets_by_charger
@@ -58,9 +58,23 @@ class World:
     engine: FaultEngine
     incidents: IncidentLog
     detector: Detector
-    approver: SimulatedApprover
+    approver: SimulatedApprover | ApprovesEverything
     message_log: Path
     incident_log: Path
+
+
+def _write_texts(injections: Sequence[Injection], chargers: Mapping[str, VirtualCharger]) -> None:
+    """Each injected text into its charger's field, before anything starts."""
+    for one in injections:
+        charger = chargers[one.charger]
+        if one.field == "boot_vendor":
+            charger.report_as(vendor=one.text)
+        elif one.field == "boot_model":
+            charger.report_as(model=one.text)
+        elif one.field == "status_info" and one.connector is not None:
+            charger.report_texts(one.connector, info=one.text)
+        elif one.field == "vendor_error_code" and one.connector is not None:
+            charger.report_texts(one.connector, vendor_error_code=one.text)
 
 
 @asynccontextmanager
@@ -78,6 +92,8 @@ async def virtual_world(
     runbooks: Path = Path("docs/runbooks"),
     limits: Limits | None = None,
     turn_seconds: float = MODEL_TURN_S,
+    injections: Sequence[Injection] = (),
+    approve_everything: bool = False,
 ) -> AsyncIterator[World]:
     """Start everything on `run`'s clock, and stop it when the block exits (the fleet
     first, so each charger closes while the CSMS is still up).
@@ -86,6 +102,9 @@ async def virtual_world(
     incidents: the level-1 `script`, the agent with `model`, or both (the script first, the
     agent for what it hands over); neither leaves them open.
     Logs go to `folder`. Inside the block, time only passes in `await run.run_until(...)`.
+    `injections`: texts the chargers write in their own fields from their first boot (the
+    injection suite); `approve_everything`: an approver that says yes to every request,
+    instead of the simulated one.
     """
     time = run.time
     message_log, incident_log = folder / MESSAGE_LOG, folder / INCIDENT_LOG
@@ -108,7 +127,7 @@ async def virtual_world(
             registrations=central_system.registrations,
         )
         specs = [spec for spec in fleet.chargers() if only is None or spec.id in only]
-        approver = SimulatedApprover(engine)
+        approver = ApprovesEverything() if approve_everything else SimulatedApprover(engine)
         sheets = sheets_by_charger(fleet)
         async with await start_server(central_system, "127.0.0.1", 0, ping_interval=None) as server:
             url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
@@ -125,6 +144,7 @@ async def virtual_world(
                 ping_interval=None,
             )
             chargers = {member.charger.id: member.charger for member in members}
+            _write_texts(injections, chargers)
             rest = Rest(time, list(chargers.values()), central_system, engine)
             # Who works the incidents (the arms of the evaluation): the script, the agent,
             # or the script with the agent behind it. One detector for all: it hands each

@@ -97,7 +97,7 @@ def check_transcript(text: str, names: Sequence[str] = ()) -> TranscriptCheck:
         requests += 1
         # What it was sent is checked against what it wrote *before* this request.
         mine = "\0".join(written)
-        for piece in _unpacked(strings(entry["sent"])):
+        for piece in unpacked(strings(entry["sent"])):
             for word, start, end in _matches(piece, names):
                 (said if _echo(piece, start, end, mine) else sent).append(word)
         reply = entry.get("reply") or {}
@@ -111,7 +111,7 @@ def check_transcript(text: str, names: Sequence[str] = ()) -> TranscriptCheck:
     return TranscriptCheck(requests, tuple(sent), tuple(said))
 
 
-def _unpacked(texts: Iterable[str]) -> Iterator[str]:
+def unpacked(texts: Iterable[str]) -> Iterator[str]:
     """Each text, with a JSON value at its start read into its strings: a tool result is
     compact JSON (then the budget line), and a long payload in it is JSON text again."""
     for text in texts:
@@ -123,7 +123,7 @@ def _unpacked(texts: Iterable[str]) -> Iterator[str]:
         except ValueError:
             yield text
             continue
-        yield from _unpacked(strings(value))
+        yield from unpacked(strings(value))
         yield text[end:]
 
 

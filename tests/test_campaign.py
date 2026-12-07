@@ -237,6 +237,7 @@ def test_one_run_is_one_process_of_the_run_command(
     assert command[1:3] == ["-m", "ocpp_ops.eval.run"]
     after = dict(zip(command[3::2], command[4::2], strict=False))
     assert after["--scenario"] == str(tmp_path / "s-1.yaml")
+    assert after["--approver"] == "simulated"  # "everything" for the injection suite
     assert after["--out"] == str(tmp_path / "out" / HYBRID / MODEL / "s-1" / "rep-2")
     assert (after["--thresholds"], after["--virtual-seconds"]) == ("demo", "600")
     assert "--script" in command and command[-2:] == ["--model", MODEL]

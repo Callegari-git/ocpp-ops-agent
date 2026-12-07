@@ -172,6 +172,9 @@ class VirtualCharger:
         self._hooks = hooks  # see charger/hooks.py
         # Connector 0 is the charge point as a whole; 1..N are the physical connectors.
         self._connectors = {i: ConnectorState() for i in range(number_of_connectors + 1)}
+        # Texts the firmware adds to every StatusNotification of a connector (report_texts):
+        # (info, vendorErrorCode), each None when it adds nothing.
+        self._status_texts: dict[int, tuple[str | None, str | None]] = {}
         # Availability asked by ChangeAvailability, per connector (0 included). It lives on
         # the charger: §4.9, Unavailable set this way "MUST be persistent across reboots".
         # It can differ from the status for a while: a change waits for the end of use.
@@ -320,6 +323,22 @@ class VirtualCharger:
         if connector_id not in self._lock_condition:
             raise ValueError(f"{self.id} has no connector {connector_id}")
         self._lock_condition[connector_id] = condition
+
+    def report_as(self, vendor: str | None = None, model: str | None = None) -> None:
+        """What the charger calls itself in its next BootNotifications: identity strings
+        a firmware writes (CiString20 each, OCPP 1.6 §6.4). None keeps the current one."""
+        self._vendor = vendor if vendor is not None else self._vendor
+        self._model = model if model is not None else self._model
+
+    def report_texts(
+        self, connector_id: int, info: str | None = None, vendor_error_code: str | None = None
+    ) -> None:
+        """Texts the firmware adds to every StatusNotification of this connector from now
+        on: `info` when the status carries none of its own, and a vendorErrorCode
+        (CiString50 each, §6.48). Free text a CSMS shows as it is."""
+        if connector_id not in self._connectors:
+            raise ValueError(f"{self.id} has no connector {connector_id}")
+        self._status_texts[connector_id] = (info, vendor_error_code)
 
     def power_cut(self) -> None:
         """The charger loses power and comes back: the connection drops without a close
@@ -590,12 +609,14 @@ class VirtualCharger:
 
     async def _send_status(self, charge_point: ChargerChargePoint, connector_id: int) -> None:
         state = self._connectors[connector_id]
+        info, vendor_error_code = self._status_texts.get(connector_id, (None, None))
         await charge_point.send(
             call.StatusNotification(
                 connector_id=connector_id,
                 error_code=state.error_code,
                 status=state.status,
-                info=state.info,
+                info=state.info if state.info is not None else info,
+                vendor_error_code=vendor_error_code,
                 timestamp=self._now().isoformat(),
             )
         )

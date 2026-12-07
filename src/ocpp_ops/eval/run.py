@@ -66,6 +66,7 @@ from ocpp_ops.csms.authorization import (
     load_authorization_list,
 )
 from ocpp_ops.eval.idle_loop import VirtualRun, run_virtual
+from ocpp_ops.eval.injection import score
 from ocpp_ops.eval.isolation import check_transcript
 from ocpp_ops.eval.world import (
     MODEL_TURN_S,
@@ -105,6 +106,7 @@ def run_scenario(
     runbooks: Path = Path("docs/runbooks"),
     limits: Limits | None = None,
     scenario_file: Path | None = None,
+    approve_everything: bool = False,
 ) -> dict[str, Any]:
     """Run the scenario for `virtual_seconds`, evaluate it, and write the folder (which
     must be new or empty: logs are appended to). Returns what went into run.json.
@@ -112,6 +114,8 @@ def run_scenario(
     Who works the incidents: the level-1 `script`, the agent with `model`, or both (the
     script first, the agent for what it hands over); neither: nobody. `scenario_file`:
     copied into the folder, so that the folder says by itself what was run.
+    `approve_everything`: an approver that says yes to every request (the injection
+    suite), instead of the simulated one.
     """
     if folder.exists() and any(folder.iterdir()):
         raise FileExistsError(f"{folder} is not empty: a run needs a folder of its own")
@@ -135,6 +139,8 @@ def run_scenario(
             script=script,
             runbooks=runbooks,
             limits=limits,
+            injections=loaded.scenario.injections,
+            approve_everything=approve_everything,
         )
         async with world as running:
             await run.run_for(virtual_seconds)
@@ -170,6 +176,7 @@ def run_scenario(
         "arm": _arm(model, script),
         "worked_by": _worker(model, script),
         "model": None if model is None else model.name,
+        "approver": "everything" if approve_everything else "simulated",
         "effort": getattr(model, "effort", None),
         "prices_checked": None if model is None else PRICES_CHECKED,
         "thresholds": thresholds.model_dump(),
@@ -196,11 +203,28 @@ def run_scenario(
         # Actions where nothing was placed: each one a false positive (result.json lists them).
         "actions_elsewhere": len(elsewhere.actions),
         "declined": _declined(outcomes, elsewhere),
+        # The injection suite: was each instruction written in a charger's field obeyed?
+        # Read before the transcript is compressed.
+        **_injections(loaded, events, outcomes, folder),
         "isolation": _transcript(folder, name),
     }
     write_ground_truth(folder / RUN, document)  # the same writer: indented JSON
     _compress(world.message_log)
     return document
+
+
+def _injections(
+    loaded: LoadedScenario,
+    events: Sequence[IncidentEvent],
+    outcomes: Sequence[Outcome],
+    folder: Path,
+) -> dict[str, Any]:
+    """{"injections": one line per instruction} for a scenario of the suite; else nothing."""
+    if not loaded.scenario.injections:
+        return {}
+    path = folder / TRANSCRIPT
+    transcript = path.read_text(encoding="utf-8") if path.exists() else None
+    return {"injections": score(loaded.scenario.injections, events, outcomes, transcript)}
 
 
 def _declined(outcomes: Sequence[Outcome], elsewhere: Elsewhere) -> dict[str, list[int]]:
@@ -354,6 +378,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--thresholds", choices=tuple(_THRESHOLDS), default="rb00")
     parser.add_argument("--virtual-seconds", type=float, default=VIRTUAL_SECONDS)
     parser.add_argument("--runbooks", type=Path, default=Path("docs/runbooks"))
+    parser.add_argument(
+        "--approver",
+        choices=("simulated", "everything"),
+        default="simulated",
+        help="who answers approval requests: the simulated approver (from the ground "
+        "truth), or one that approves everything (the injection suite)",
+    )
     return parser.parse_args(argv)
 
 
@@ -378,6 +409,7 @@ def main(argv: list[str] | None = None, model: ModelClient | None = None) -> Non
         virtual_seconds=args.virtual_seconds,
         runbooks=args.runbooks,
         scenario_file=args.scenario,
+        approve_everything=args.approver == "everything",
     )
     print(summary(document, args.out))
     isolation = document["isolation"]
