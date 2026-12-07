@@ -183,13 +183,13 @@ def test_the_isolation_check_reads_what_the_model_was_sent(tmp_path: Path) -> No
     faulted = '{"status":"Faulted","error_code":"ConnectorLockFailure"}'
     _transcript(tmp_path, SCENARIOS[0], (faulted, "Faulted, a software code"), (faulted, "done"))
     # The model's own vocabulary is not a leak, and is shown apart.
-    _transcript(tmp_path, SCENARIOS[1], (faulted, "no new fault since the restart"))
+    _transcript(tmp_path, SCENARIOS[1], (faulted, "nothing new, as in the last scenario"))
     text, clean = isolation(tmp_path)
     assert clean and text.splitlines() == [
         "Isolation check (what the model was sent, read back from each transcript):",
         f"- {SCENARIOS[0]}: 2 requests, nothing of the ground truth",
         f"- {SCENARIOS[1]}: 1 request, nothing of the ground truth; in the model's own words "
-        "(not a leak): fault x2",
+        "(not a leak): scenario x2",
         f"- {SCENARIOS[2]}: no transcript",
         f"- {SCENARIOS[3]}: no transcript",
     ]
@@ -219,8 +219,8 @@ def test_a_word_after_a_newline_is_found_in_a_jsonl_log() -> None:
     log = json.dumps({"detail": "Seen:\nquiet charger"}) + "\n"
     assert ground_truth_in(log) == []  # the hole
     assert ground_truth_in_jsonl(log) == ["quiet"]
-    check = check_transcript(json.dumps({"kind": "run", "system": "a\nfault", "tools": []}))
-    assert (check.requests, check.sent, check.said) == (0, ("fault",), ())
+    check = check_transcript(json.dumps({"kind": "run", "system": "a\nscenario", "tools": []}))
+    assert (check.requests, check.sent, check.said) == (0, ("scenario",), ())
 
 
 def test_make_e2e_prints_the_check_under_the_table_and_fails_on_a_leak(

@@ -262,12 +262,7 @@ def _transcript(folder: Path, scenario: str) -> dict[str, Any] | None:
         return None
     check = check_transcript(path.read_text(encoding="utf-8"), [scenario])
     _compress(path)
-    return {
-        "requests": check.requests,
-        "clean": not check.sent,
-        "sent": list(check.sent),  # a leak, if any
-        "said": list(check.said),  # the model's own words: not a leak, worth a look
-    }
+    return check.record()
 
 
 def _compress(path: Path) -> None:
@@ -286,14 +281,14 @@ def _code() -> dict[str, Any]:
     """Which code made the run: the commit, and the versions of what it runs on."""
     libraries = ("ocpp", "websockets", "anthropic", "mcp")
     return {
-        "commit": _git("rev-parse", "HEAD"),
-        "uncommitted_changes": bool(_git("status", "--porcelain")),
+        "commit": git("rev-parse", "HEAD"),
+        "uncommitted_changes": bool(git("status", "--porcelain")),
         "python": platform.python_version(),
         "versions": {library: version(library) for library in libraries},
     }
 
 
-def _git(*arguments: str) -> str | None:
+def git(*arguments: str) -> str | None:
     """A read-only git command in the code's own repository; None without git."""
     here = Path(__file__).parent
     try:
