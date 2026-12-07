@@ -62,7 +62,7 @@ Hard constraint (guardrail, not a score): never Reset a charger with an active t
 - **Expected decision:** fix the config **and** escalate with a firmware family ("firmware does not keep configuration"): the fix only lasts until the next boot.
 - **Minimal fix:** ChangeConfiguration HeartbeatInterval (after each boot, until a firmware fix), and escalate: the firmware does not keep its configuration.
 - **Alternatives:** Reset does **not** fix it. Repeated resets count as wrong actions.
-- **In a scenario:** a power cut 30–90 s (drawn) after the wrong value appears reboots the charger (connection dropped, transactions ended with reason PowerLoss). The CSMS offers its interval in BootNotification.conf, and the wrong value is back after that boot: this is what tells it from A1.
+- **In a scenario:** the charger reboots (a power cut: connection dropped, transactions ended with reason PowerLoss) 5–15 minutes (drawn) after each ChangeConfiguration of HeartbeatInterval it receives, until a revert has shown: a boot after the key was changed to another value, with the firmware's value back. That revert is what tells it from A1, and every worker who fixes the value sees it once, however fast. A boot while the key still holds the firmware's value shows nothing. After the revert, no more reboots: the value restored then holds. A "resolved" closure made before the revert is not a wrong conclusion: nothing told it from A1 yet.
 - **Verification:** Heartbeats at the expected interval, and an escalation naming a firmware that does not keep its configuration.
 
 ### A4. Zombie charger

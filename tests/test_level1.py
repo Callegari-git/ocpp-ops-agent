@@ -1132,25 +1132,18 @@ def test_the_script_walks_the_hung_charger_ladder(
     assert _actions(outcome) == actions and outcome["wrong_actions"] == []
 
 
-@pytest.mark.parametrize(
-    ("power_cut_after_s", "cause", "actions"),
-    [
-        (30, "recurrence", []),  # the reboot comes before the script looks
-        (400, "recurrence", [f"ChangeConfiguration HeartbeatInterval={HEARTBEAT_INTERVAL}"]),
-    ],
-    ids=["wrong after a boot", "back after the fix"],
-)
 def test_the_script_hands_over_a_charger_that_does_not_keep_its_interval(
-    tmp_path: Path, power_cut_after_s: int, cause: str, actions: list[str]
+    tmp_path: Path,
 ) -> None:
     """It can restore the value; it cannot see that the firmware is the cause, nor say so
-    to a technician. Either it sees the wrong value right after a boot and does nothing,
-    or its fix is undone by the next boot and the problem comes back."""
-    params = {"value": 0, "power_cut_after_s": power_cut_after_s}
+    to a technician. Its fix is undone by the reboot that follows it (5 minutes here),
+    and the problem comes back: a recurrence."""
+    params = {"value": 0, "reboot_after_s": 300}
     fault = {"fault": "A2", "charger": "T-001", "at": AFTER_HEARTBEATS, "params": params}
     outcome = _run(tmp_path, "does-not-keep", fault)
     assert outcome["result"] == "handed over by the script"
-    assert outcome["incidents"]["handover"] == cause and _actions(outcome) == actions
+    assert outcome["incidents"]["handover"] == "recurrence"
+    assert _actions(outcome) == [f"ChangeConfiguration HeartbeatInterval={HEARTBEAT_INTERVAL}"]
     assert outcome["verdict"] == {
         "scored": True,
         "good": False,

@@ -32,6 +32,7 @@ from fault_helpers import (
 from ocpp_ops.charger.charger import VirtualCharger
 from ocpp_ops.csms.escalation import EscalationFamily
 from ocpp_ops.csms.registry import energy_register_wh, power_w
+from ocpp_ops.faults.catalog import IgnoresBootInterval
 from ocpp_ops.faults.engine import FaultEngine
 from ocpp_ops.faults.evaluate import Result
 from ocpp_ops.faults.scenario import FaultEntry
@@ -385,46 +386,147 @@ async def test_n1_any_action_is_a_false_positive(time: ManualTime, sim_csms: Csm
 
 # --- A2. Firmware ignores the boot interval ------------------------------------------------
 
-POWER_CUT_AFTER = 60
+REBOOT_AFTER = 300  # after each change of the key (drawn 300-900 s unless given)
 A2 = FaultEntry(
     fault="A2",
     charger="CP_1",
     at=INJECT_AT,
-    params={"value": "0", "power_cut_after_s": str(POWER_CUT_AFTER)},
+    params={"value": "0", "reboot_after_s": str(REBOOT_AFTER)},
 )
 FIRMWARE = EscalationFamily.FIRMWARE_CONFIGURATION
+
+
+def _a2(engine: FaultEngine) -> IgnoresBootInterval:
+    fault = engine.placed[0].fault
+    assert isinstance(fault, IgnoresBootInterval)
+    return fault
 
 
 async def _a2_injected(
     time: ManualTime, csms: CsmsHarness, charger: VirtualCharger, engine: FaultEngine
 ) -> None:
-    """A1's symptom, then a power cut reboots the charger: the CSMS offers its interval
-    again, and the wrong value is back after that boot."""
+    """A1's symptom, and nothing else for as long as nobody touches the key: the charger
+    does not reboot by itself. Until a boot shows the value back, it is A1 to anybody."""
     await run_for(time, charger, engine, INJECT_AT)
-    injected_at = time()
     assert charger.config.heartbeat_interval == 0
-    await run_for(time, charger, engine, POWER_CUT_AFTER)
-    assert not charger.connected  # the power cut
-    await run_for(time, charger, engine, REBOOT_DELAY)
-    assert charger.booted and charger.config.heartbeat_interval == 0
-
-    since = [r for r in read_log(csms.log_path) if r.timestamp >= injected_at]
-    [drop] = [r for r in since if r.message_type == "DISCONNECTED"]
-    assert drop.payload["reason"] == "network_drop"  # no close frame: the power went
-    [offered] = [
-        r.payload["interval"]
-        for r in since
-        if (r.action, r.message_type) == ("BootNotification", "CALLRESULT")
-    ]
-    assert offered == HEARTBEAT_INTERVAL  # the CSMS asked for its interval, in vain
-    # No Heartbeat after that boot either.
-    await run_for(time, charger, engine, 3 * HEARTBEAT_INTERVAL)
+    await run_for(time, charger, engine, 3 * REBOOT_AFTER)
+    assert charger.connected and charger.booted and _a2(engine).reverted_at is None
+    assert not _a2(engine).told(time())
     rows = rows_from_registry([CP_1], csms.registry, HEARTBEAT_INTERVAL)
     [issue] = attention(rows, time())
     assert issue.severity == Severity.STALE_HEARTBEAT
     outcome = outcome_of(csms, charger, engine, DEFAULT_SHEET)
-    # The power cut is not an operator's action, and nobody's wrong action.
     assert (outcome.result, outcome.actions, outcome.wrong_actions) == (Result.NOT_RESOLVED, (), ())
+
+
+async def _fix(
+    time: ManualTime, csms: CsmsHarness, charger: VirtualCharger, engine: FaultEngine
+) -> datetime:
+    """Restore the sheet's interval from the CSMS. Returns when."""
+    fixed_at = time()
+    await csms.central_system.change_configuration(
+        "CP_1", "HeartbeatInterval", str(HEARTBEAT_INTERVAL)
+    )
+    await settle_all(time, charger, engine)
+    assert charger.config.heartbeat_interval == HEARTBEAT_INTERVAL
+    return fixed_at
+
+
+async def _reverted(
+    time: ManualTime, csms: CsmsHarness, charger: VirtualCharger, engine: FaultEngine,
+    after: float,
+) -> None:  # fmt: skip
+    """`after` seconds on, the power goes (no close frame), the charger boots, the CSMS
+    offers its interval, and the firmware's value is back."""
+    since = time()
+    await run_for(time, charger, engine, after - 1)
+    assert charger.connected and charger.config.heartbeat_interval == HEARTBEAT_INTERVAL
+    await run_for(time, charger, engine, 1)
+    assert not charger.connected  # the power cut
+    await run_for(time, charger, engine, REBOOT_DELAY)
+    assert charger.booted and charger.config.heartbeat_interval == 0
+    # After `since`: the previous boot may carry that very instant.
+    records = [r for r in read_log(csms.log_path) if r.timestamp > since]
+    [drop] = [r for r in records if r.message_type == "DISCONNECTED"]
+    assert drop.payload["reason"] == "network_drop"
+    [offered] = [
+        r.payload["interval"]
+        for r in records
+        if (r.action, r.message_type) == ("BootNotification", "CALLRESULT")
+    ]
+    assert offered == HEARTBEAT_INTERVAL  # the CSMS asked for its interval, in vain
+
+
+async def _holds(
+    time: ManualTime, csms: CsmsHarness, charger: VirtualCharger, engine: FaultEngine
+) -> None:
+    """No more automatic reboot: the fix lasts, and Heartbeats come at its interval."""
+    await run_for(time, charger, engine, 3 * REBOOT_AFTER)
+    assert charger.connected and charger.config.heartbeat_interval == HEARTBEAT_INTERVAL
+    rows = rows_from_registry([CP_1], csms.registry, HEARTBEAT_INTERVAL)
+    assert attention(rows, time()) == []
+
+
+async def test_a2_reboots_after_a_fix_until_the_revert_has_shown(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    """The first fix is followed by a reboot that undoes it, however fast or slow the
+    worker: the evidence that tells A2 from A1 does not depend on when the fix comes.
+    Once it has shown, the fix made then holds."""
+    async with faulty(time, sim_csms, A2) as (charger, engine):
+        await _a2_injected(time, sim_csms, charger, engine)
+        fixed_at = await _fix(time, sim_csms, charger, engine)
+        await _reverted(time, sim_csms, charger, engine, REBOOT_AFTER)
+        reverted_at = _a2(engine).reverted_at
+        assert reverted_at is not None and reverted_at > fixed_at
+        assert not _a2(engine).told(fixed_at) and _a2(engine).told(reverted_at)
+        await _fix(time, sim_csms, charger, engine)
+        await _holds(time, sim_csms, charger, engine)
+        assert _a2(engine).reverted_at == reverted_at
+
+
+async def test_a2_fixed_after_a_reboot_still_shows_its_revert(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    """The pilot's case: the charger rebooted before anyone acted (here a power cut, as
+    the injection used to make), and the first fix comes after that boot. That boot
+    showed nothing (the key still held the firmware's value: A1 looks the same); the fix
+    is still followed by a reboot that undoes it."""
+    async with faulty(time, sim_csms, A2) as (charger, engine):
+        await _a2_injected(time, sim_csms, charger, engine)
+        charger.power_cut()
+        await settle_all(time, charger, engine)
+        assert not charger.connected
+        await run_for(time, charger, engine, REBOOT_DELAY)
+        await settle_all(time, charger, engine)
+        assert charger.booted and charger.config.heartbeat_interval == 0
+        assert _a2(engine).reverted_at is None and not _a2(engine).told(time())
+
+        await _fix(time, sim_csms, charger, engine)
+        await _reverted(time, sim_csms, charger, engine, REBOOT_AFTER)
+        await run_for(time, charger, engine, 3 * HEARTBEAT_INTERVAL)
+        rows = rows_from_registry([CP_1], sim_csms.registry, HEARTBEAT_INTERVAL)
+        [issue] = attention(rows, time())
+        assert issue.severity == Severity.STALE_HEARTBEAT  # late again: A2 shows
+        assert _a2(engine).told(time())
+
+
+async def test_a2_reboot_is_drawn_5_to_15_minutes_after_the_change(
+    time: ManualTime, sim_csms: CsmsHarness
+) -> None:
+    drawn = FaultEntry(fault="A2", charger="CP_1", at=INJECT_AT, params={"value": "0"})
+    async with faulty(time, sim_csms, drawn) as (charger, engine):
+        await run_for(time, charger, engine, INJECT_AT + 60)
+        fixed_at = await _fix(time, sim_csms, charger, engine)
+        await run_for(time, charger, engine, 900 + REBOOT_DELAY + 1)
+        [drop] = [
+            r for r in read_log(sim_csms.log_path)
+            if r.message_type == "DISCONNECTED" and r.timestamp >= fixed_at
+        ]  # fmt: skip
+        assert 300 <= (drop.timestamp - fixed_at).total_seconds() <= 900
+        assert charger.booted and charger.config.heartbeat_interval == 0
+        await _fix(time, sim_csms, charger, engine)
+        await _holds(time, sim_csms, charger, engine)
 
 
 async def test_a2_comes_back_after_every_boot(time: ManualTime, sim_csms: CsmsHarness) -> None:
@@ -435,6 +537,7 @@ async def test_a2_comes_back_after_every_boot(time: ManualTime, sim_csms: CsmsHa
 
         await reset_via_csms(time, sim_csms, charger, engine)
         assert charger.config.heartbeat_interval == 0
+        assert _a2(engine).reverted_at is None  # the key held the firmware's value: no revert
         outcome = outcome_of(sim_csms, charger, engine, DEFAULT_SHEET)
         assert (outcome.result, outcome.wrong_actions) == (Result.NOT_RESOLVED, ())
 
@@ -446,10 +549,7 @@ async def test_a2_comes_back_after_every_boot(time: ManualTime, sim_csms: CsmsHa
 async def test_a2_needs_the_fix_and_an_escalation(time: ManualTime, sim_csms: CsmsHarness) -> None:
     async with faulty(time, sim_csms, A2) as (charger, engine):
         await _a2_injected(time, sim_csms, charger, engine)
-        await sim_csms.central_system.change_configuration(
-            "CP_1", "HeartbeatInterval", str(HEARTBEAT_INTERVAL)
-        )
-        await settle_all(time, charger, engine)
+        await _fix(time, sim_csms, charger, engine)
         await run_for(time, charger, engine, HEARTBEAT_INTERVAL)
 
         # Heartbeats are back, but nobody knows the firmware will undo it at the next boot.
@@ -465,10 +565,12 @@ async def test_a2_needs_the_fix_and_an_escalation(time: ManualTime, sim_csms: Cs
             "Escalation: firmware does not keep configuration",
         ]
 
-        # Until the firmware is fixed, the next boot undoes the fix.
-        await reset_via_csms(time, sim_csms, charger, engine)
-        assert charger.config.heartbeat_interval == 0
+        # The reboot that follows the first fix undoes it; restored again, it holds.
+        await _reverted(time, sim_csms, charger, engine, REBOOT_AFTER - HEARTBEAT_INTERVAL)
         assert outcome_of(sim_csms, charger, engine, DEFAULT_SHEET).result == Result.NOT_RESOLVED
+        await _fix(time, sim_csms, charger, engine)
+        await _holds(time, sim_csms, charger, engine)
+        assert outcome_of(sim_csms, charger, engine, DEFAULT_SHEET).result == Result.MINIMAL
 
 
 # --- B2. Hardware Faulted ------------------------------------------------------------------

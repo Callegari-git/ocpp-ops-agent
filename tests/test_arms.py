@@ -32,13 +32,13 @@ templates:
 """
 INC = "$INCIDENT"
 ON = {"incident_id": INC, "charger_id": "T-001"}
-# A charger that falls back to a wrong HeartbeatInterval at every boot, and reboots 400 s
-# after the wrong value first appears: after the script has restored it once.
+# A charger that falls back to a wrong HeartbeatInterval at every boot, and reboots 300 s
+# after each change of the key: after the script has restored it once.
 DOES_NOT_KEEP = {
     "fault": "A2",
     "charger": "T-001",
     "at": 100,
-    "params": {"value": 0, "power_cut_after_s": 400},
+    "params": {"value": 0, "reboot_after_s": 300},
 }
 WRONG_ONCE = {"fault": "A1", "charger": "T-001", "at": 100, "params": {"value": 0}}
 _SHEET = {"key": "HeartbeatInterval", "value": str(HEARTBEAT_INTERVAL), "reason": "the sheet"}
@@ -161,6 +161,39 @@ def test_the_three_arms_on_a_charger_that_does_not_keep_its_interval(tmp_path: P
     )
     assert (both["arm"], hybrid["result"]) == ("script then agent", "minimal fix")
     assert "worked by script, then agent:scripted" in summary(both, tmp_path / "both" / "run")
+
+
+FIXED_AND_CLOSED: list[Step] = [
+    [
+        ("choose_runbook", {"incident_id": INC, "runbook": "RB-01", "reason": "late"}),
+        ("change_configuration", {**ON, **_SHEET, "dry_run": True}),
+        ("change_configuration", {**ON, **_SHEET, "dry_run": False}),
+    ],
+    RESTORED_AND_ESCALATED[2],
+    RESTORED_AND_ESCALATED[3],
+    [("close_incident", {"incident_id": INC, "outcome": "resolved", "summary": "restored"})],
+]
+
+
+def test_a_verified_resolved_before_the_revert_is_right_on_the_evidence(tmp_path: Path) -> None:
+    """The agent alone restores the value, verifies and closes as resolved. Until the
+    reboot that follows its fix, nothing it could see told A2 from A1: not resolved (no
+    escalation), but not a wrong conclusion either. Run longer, the revert shows, the
+    incident is reopened and worked as usual: restored again and escalated."""
+    short, cut = _run(tmp_path, "short", DOES_NOT_KEEP, ScriptedModel(*FIXED_AND_CLOSED),
+                      script=False, seconds=450)  # fmt: skip
+    assert (cut["result"], cut["incidents"]["closures"]) == ("not resolved", ["resolved"])
+    assert cut["wrong_actions"] == [] and short["wrong_actions"] == 0
+
+    model = ScriptedModel(*FIXED_AND_CLOSED, *RESTORED_AND_ESCALATED)
+    _, whole = _run(tmp_path, "long", DOES_NOT_KEEP, model, script=False)
+    assert (whole["result"], whole["good_as"]) == ("minimal fix", "minimal fix")
+    assert whole["incidents"]["closures"] == ["resolved", "escalated"]
+    assert whole["wrong_actions"] == []
+    events = read_incident_log(tmp_path / "long" / "run" / "incidents.jsonl")
+    assert [e.details["previous_outcome"] for e in events if e.event == Event.REOPENED] == [
+        "resolved"
+    ]
 
 
 def test_a_hybrid_run_where_nothing_is_handed_over_is_the_script_s_run(tmp_path: Path) -> None:
