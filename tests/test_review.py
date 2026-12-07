@@ -96,7 +96,7 @@ def _decide(job: Job, attempt: int) -> dict[str, Any]:
         "kind": kind,
         "handed_over": int(not escalates),
         "faults": [placed],
-        "incidents": _log(actor, family if escalates else None, handed_first=job.arm == HYBRID),
+        "files": _log(actor, family if escalates else None, handed_first=job.arm == HYBRID),
     }
 
 

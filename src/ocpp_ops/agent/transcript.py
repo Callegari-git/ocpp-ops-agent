@@ -79,17 +79,20 @@ class Transcript:
         cost_usd: float,
         latency_s: float,
         error: str | None = None,
+        sent_at_wall: datetime | None = None,
     ) -> None:
         """`reply` is None when the request failed (`error` says how). `latency_s`: how
-        long the request took in *real* seconds, retries included. The only value here
-        that is not on the run's clock: on a virtual clock a turn costs a fixed time, and
-        this says what it really took."""
+        long the request took in *real* seconds, retries included; `sent_at_wall`: when it
+        left, by the machine's real clock. The only two values here that are not on the
+        run's clock: on a virtual clock a turn costs a fixed time, and they say what it
+        really took and the pace of requests across runs in parallel (eval/pace.py)."""
         line: dict[str, Any] = {
             "kind": "request",
             "at": at.isoformat(),
             "incident_id": incident_id,
             "turn": turn,
             "latency_s": round(latency_s, 3),
+            "sent_at_wall": None if sent_at_wall is None else sent_at_wall.isoformat(),
             "sent": list(sent),
         }
         if reply is None:

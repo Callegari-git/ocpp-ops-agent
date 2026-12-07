@@ -2,6 +2,7 @@
 
   python -m ocpp_ops.eval.campaign --set scenarios/dev --out runs/dev \\
       --model claude-haiku-5-5 --compare claude-sonnet-5-5
+  python -m ocpp_ops.eval.campaign --set scenarios/dev --only dev-001,dev-006 ...  (a subset)
 
   script   the level-1 script alone: one run per scenario (it has no randomness)
   agent    the agent alone, with the campaign's model: 3 repetitions per scenario
@@ -222,8 +223,26 @@ class Plan:
             raise ValueError(f"the model to compare with is the campaign's own: {self.model}")
 
     @classmethod
-    def of(cls, folder: Path, model: str | None, compare: str | None, repetitions: int) -> Self:
-        return cls(scenarios_of(folder), model, compare, repetitions, problems_of(folder))
+    def of(
+        cls,
+        folder: Path,
+        model: str | None,
+        compare: str | None,
+        repetitions: int,
+        only: Sequence[str] | None = None,
+    ) -> Self:
+        """`only`: some scenarios of the set, by name (a pilot); None: all of them."""
+        scenarios = scenarios_of(folder)
+        if only is not None:
+            names = {name for name, _, _ in scenarios}
+            unknown = sorted(set(only) - names)
+            if unknown:
+                raise ValueError(f"no scenario {', '.join(unknown)} in {folder}")
+            scenarios = [one for one in scenarios if one[0] in set(only)]
+        problems = {
+            name: p for name, p in problems_of(folder).items() if only is None or name in only
+        }
+        return cls(scenarios, model, compare, repetitions, problems)
 
     def script_jobs(self) -> list[Job]:
         return [Job(SCRIPT, None, name, path) for name, path, _ in self.scenarios]
@@ -396,6 +415,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--set", type=Path, required=True, help="the folder of scenario files")
+    parser.add_argument(
+        "--only",
+        type=lambda text: [name.strip() for name in text.split(",") if name.strip()],
+        default=None,
+        help="some scenarios of the set, by name, comma-separated (e.g. a pilot)",
+    )
     parser.add_argument("--out", type=Path, required=True, help="the campaign's folder")
     parser.add_argument("--model", choices=MODELS, default=None, help="the campaign's model")
     parser.add_argument("--compare", choices=MODELS, default=None, help="the model to compare with")
@@ -412,7 +437,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     try:
-        plan = Plan.of(args.set, args.model, args.compare, args.repetitions)
+        plan = Plan.of(args.set, args.model, args.compare, args.repetitions, args.only)
         if args.model or args.compare:
             key_from_environment()  # now, not in the first of hundreds of runs
     except (FileNotFoundError, ValueError, MissingKeyError) as error:

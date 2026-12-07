@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from campaign_helpers import FakeLaunch, scenario_set
+from ocpp_ops.eval import campaign
 from ocpp_ops.eval.campaign import (
     AGENT,
     CAMPAIGN,
@@ -207,3 +208,29 @@ def test_one_run_is_one_process_of_the_run_command(
     assert (after["--thresholds"], after["--virtual-seconds"]) == ("demo", "600")
     assert "--script" in command and command[-2:] == ["--model", MODEL]
     assert seen["stdout"].name == str(output) and seen["check"] is False
+
+
+def test_only_some_scenarios_of_a_set(tmp_path: Path) -> None:
+    """A pilot: the plan keeps the scenarios named, with their problems, and refuses a
+    name the set does not have."""
+    folder = scenario_set(tmp_path / "set", KINDS)
+    plan = Plan.of(folder, MODEL, None, repetitions=1, only=["s-4", "s-1"])
+    assert [name for name, _, _ in plan.scenarios] == ["s-1", "s-4"]
+    assert plan.problems == {"s-1": ["A1"], "s-4": ["A1"]}
+    with pytest.raises(ValueError, match="no scenario s-9 in"):
+        Plan.of(folder, MODEL, None, repetitions=1, only=["s-1", "s-9"])
+
+
+def test_the_command_runs_a_subset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = scenario_set(tmp_path / "set", KINDS)
+    seen: list[Plan] = []
+
+    def fake_campaign(plan: Plan, out: Path, **options: Any) -> dict[str, Any]:
+        seen.append(plan)
+        return {"runs": [], "cost_usd": 0.0}
+
+    monkeypatch.setattr(campaign, "run_campaign", fake_campaign)
+    campaign.main(["--set", str(folder), "--out", str(tmp_path / "out"), "--only", "s-2, s-3"])
+    assert [name for name, _, _ in seen[0].scenarios] == ["s-2", "s-3"]
+    with pytest.raises(SystemExit, match="no scenario s-9"):
+        campaign.main(["--set", str(folder), "--out", str(tmp_path / "out"), "--only", "s-9"])
