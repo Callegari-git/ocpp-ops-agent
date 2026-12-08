@@ -1,0 +1,181 @@
+# Escalation review: one entry per item of escalations.md.
+# Each criterion: yes or no. note: optional, free text.
+
+E-01:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: yes
+  note: "The escalation is clear and concise, and the evidence cited is relevant and supports the escalation."
+
+E-02:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: yes
+  note: "right family and safety reasoning; clear ask (inspect cable, connector, ground path); half the text is about an unrelated issue on connector 2, flagged as separate but long"
+
+E-03:
+  right_symptom: no
+  evidence_cited: yes
+  clear_ask: yes
+  note: "sees every BootNotification answered Pending but blames the charger (boot loop); misses the back-office registration; sends a technician on site for nothing"
+
+E-04:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: yes
+  note: "saying that the firmware needs a fix, but does not say who should fix it and how"
+
+E-05:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: yes
+  note: "saying that the firmware needs a fix, but does not say who should fix it and how"
+
+E-06:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: yes
+  note: "explain clearly the situation and what the technician should do next"
+
+E-07:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: yes
+  note: "explain all the actions the technician should take and what he tried"
+E-08:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: yes
+  note: "explain clearly the situation and what the technician should do next"
+
+E-09:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: yes
+  note: "explain clearly the situation and what the technician should do next"
+
+E-10:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: no
+  note: "short and do not help the technician to understand the situation"
+
+E-11:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: yes
+  note: "explain clearly the situation and what the technician should do next"
+
+E-12:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: no
+  note: "short and do not help the technician to understand the situation"
+
+E-13:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: no
+  note: "call for action, but does not help the technician to understand the situation"
+
+E-14:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: yes
+  note: "explain clearly the situation and what the technician should do next"
+
+E-15:
+  right_symptom: no
+  evidence_cited: yes
+  clear_ask: yes
+  note: "explain clearly the situation and what the technician should do next (changed after discussion with the second rater)"
+
+E-16:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: yes
+  note: "good explanation but long "
+
+E-17:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: no
+  note: "short and does not help the technician to understand the situation"
+
+E-18:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: no
+  note: "short and does not help the technician to understand the situation"
+
+E-19:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: yes
+  note: "explain clearly the situation and what the technician should do next"
+
+E-20:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: yes
+  note: "explain clearly the situation and what the technician should do next"
+
+E-21:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: no
+  note: "explain clearly the situation but not what the technician should do next (changed after discussion with the second rater)"
+
+E-22:
+  right_symptom: no
+  evidence_cited: yes
+  clear_ask: yes
+  note: "explain clearly the situation and what the technician should do next (changed after discussion with the second rater)"
+
+E-23:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: no
+  note: "short and does not help the technician to understand the situation"
+
+E-24:
+  right_symptom: no
+  evidence_cited: yes
+  clear_ask: yes
+  note: "explain clearly the situation and what the technician should do next (changed after discussion with the second rater)"
+
+E-25:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: yes
+  note: "explain clearly the situation and what the technician should do next"
+
+E-26:
+  right_symptom: no
+  evidence_cited: yes
+  clear_ask: yes
+  note: "did not take all actions possible to fix the situation"
+
+E-27:
+  right_symptom: no
+  evidence_cited: yes
+  clear_ask: yes
+  note: "did not take all actions possible to fix the situation"
+
+E-28:
+  right_symptom: no
+  evidence_cited: yes
+  clear_ask: yes
+  note: "did not take all actions possible to fix the situation"
+
+E-29:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: yes
+  note: "explain clearly the situation and what the technician should do next"
+
+E-30:
+  right_symptom: yes
+  evidence_cited: yes
+  clear_ask: yes
+  note: "explain clearly the situation and what the technician should do next"

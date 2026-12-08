@@ -1,0 +1,2665 @@
+{
+  "set_seed": 206817139649511559,
+  "make_up": {
+    "single": 80,
+    "look-alike": 40,
+    "pair": 50,
+    "held-out": 30
+  },
+  "scenarios": [
+    {
+      "name": "test-001",
+      "kind": "look-alike",
+      "problems": [
+        "N3"
+      ],
+      "placed": [
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-002",
+      "kind": "single",
+      "problems": [
+        "C1"
+      ],
+      "placed": [
+        "C1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-003",
+      "kind": "held-out",
+      "problems": [
+        "C6"
+      ],
+      "placed": [
+        "C6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-004",
+      "kind": "pair",
+      "problems": [
+        "A1",
+        "B4"
+      ],
+      "placed": [
+        "A1",
+        "B4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-005",
+      "kind": "held-out",
+      "problems": [
+        "A5"
+      ],
+      "placed": [
+        "A5",
+        "N6",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-006",
+      "kind": "pair",
+      "problems": [
+        "C3",
+        "B3"
+      ],
+      "placed": [
+        "C3",
+        "B3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-007",
+      "kind": "pair",
+      "problems": [
+        "C3",
+        "B5"
+      ],
+      "placed": [
+        "C3",
+        "B5"
+      ],
+      "draws": 3,
+      "drawn_again_because": [
+        "draw 1: C3 on AMP-DC-003: not raised within 600 s of its symptom (raised: None)",
+        "draw 2: C3 on AMP-DC-012: not raised within 600 s of its symptom (raised: None)"
+      ]
+    },
+    {
+      "name": "test-008",
+      "kind": "single",
+      "problems": [
+        "A4"
+      ],
+      "placed": [
+        "A4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-009",
+      "kind": "pair",
+      "problems": [
+        "C1",
+        "B5"
+      ],
+      "placed": [
+        "C1",
+        "B5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-010",
+      "kind": "pair",
+      "problems": [
+        "B4",
+        "C2"
+      ],
+      "placed": [
+        "B4",
+        "C2",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-011",
+      "kind": "pair",
+      "problems": [
+        "C1",
+        "B5"
+      ],
+      "placed": [
+        "C1",
+        "B5",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-012",
+      "kind": "held-out",
+      "problems": [
+        "C6"
+      ],
+      "placed": [
+        "C6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-013",
+      "kind": "single",
+      "problems": [
+        "A4"
+      ],
+      "placed": [
+        "A4",
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-014",
+      "kind": "single",
+      "problems": [
+        "B1"
+      ],
+      "placed": [
+        "B1",
+        "N3",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-015",
+      "kind": "single",
+      "problems": [
+        "C1"
+      ],
+      "placed": [
+        "C1",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-016",
+      "kind": "pair",
+      "problems": [
+        "C3",
+        "B5"
+      ],
+      "placed": [
+        "C3",
+        "B5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-017",
+      "kind": "single",
+      "problems": [
+        "C4"
+      ],
+      "placed": [
+        "C4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-018",
+      "kind": "pair",
+      "problems": [
+        "B5",
+        "C1"
+      ],
+      "placed": [
+        "B5",
+        "C1",
+        "N4",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-019",
+      "kind": "single",
+      "problems": [
+        "C4"
+      ],
+      "placed": [
+        "C4",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-020",
+      "kind": "pair",
+      "problems": [
+        "C4",
+        "B2"
+      ],
+      "placed": [
+        "C4",
+        "B2",
+        "N3"
+      ],
+      "draws": 2,
+      "drawn_again_because": [
+        "draw 1: C4 on AMP-DC-004: not raised within 600 s of its symptom (raised: None)"
+      ]
+    },
+    {
+      "name": "test-021",
+      "kind": "held-out",
+      "problems": [
+        "C6"
+      ],
+      "placed": [
+        "C6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-022",
+      "kind": "single",
+      "problems": [
+        "C3"
+      ],
+      "placed": [
+        "C3"
+      ],
+      "draws": 2,
+      "drawn_again_because": [
+        "draw 1: C3 on AMP-DC-003: not raised within 600 s of its symptom (raised: 666.6)"
+      ]
+    },
+    {
+      "name": "test-023",
+      "kind": "single",
+      "problems": [
+        "B5"
+      ],
+      "placed": [
+        "B5",
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-024",
+      "kind": "single",
+      "problems": [
+        "C2"
+      ],
+      "placed": [
+        "C2",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-025",
+      "kind": "single",
+      "problems": [
+        "B2"
+      ],
+      "placed": [
+        "B2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-026",
+      "kind": "look-alike",
+      "problems": [
+        "N6"
+      ],
+      "placed": [
+        "N6",
+        "N3",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-027",
+      "kind": "look-alike",
+      "problems": [
+        "N1"
+      ],
+      "placed": [
+        "N1",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-028",
+      "kind": "pair",
+      "problems": [
+        "A2",
+        "C1"
+      ],
+      "placed": [
+        "A2",
+        "C1",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-029",
+      "kind": "single",
+      "problems": [
+        "B3"
+      ],
+      "placed": [
+        "B3",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-030",
+      "kind": "single",
+      "problems": [
+        "C3"
+      ],
+      "placed": [
+        "C3",
+        "N1",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-031",
+      "kind": "single",
+      "problems": [
+        "A2"
+      ],
+      "placed": [
+        "A2",
+        "N5",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-032",
+      "kind": "held-out",
+      "problems": [
+        "C6"
+      ],
+      "placed": [
+        "C6",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-033",
+      "kind": "single",
+      "problems": [
+        "B4"
+      ],
+      "placed": [
+        "B4",
+        "N1",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-034",
+      "kind": "single",
+      "problems": [
+        "A2"
+      ],
+      "placed": [
+        "A2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-035",
+      "kind": "single",
+      "problems": [
+        "C1"
+      ],
+      "placed": [
+        "C1",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-036",
+      "kind": "single",
+      "problems": [
+        "B7"
+      ],
+      "placed": [
+        "B7",
+        "N1",
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-037",
+      "kind": "held-out",
+      "problems": [
+        "C6"
+      ],
+      "placed": [
+        "C6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-038",
+      "kind": "pair",
+      "problems": [
+        "C5",
+        "B2"
+      ],
+      "placed": [
+        "C5",
+        "B2",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-039",
+      "kind": "pair",
+      "problems": [
+        "C3",
+        "B3"
+      ],
+      "placed": [
+        "C3",
+        "B3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-040",
+      "kind": "single",
+      "problems": [
+        "B3"
+      ],
+      "placed": [
+        "B3",
+        "N1",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-041",
+      "kind": "held-out",
+      "problems": [
+        "A5"
+      ],
+      "placed": [
+        "A5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-042",
+      "kind": "single",
+      "problems": [
+        "A2"
+      ],
+      "placed": [
+        "A2",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-043",
+      "kind": "single",
+      "problems": [
+        "A1"
+      ],
+      "placed": [
+        "A1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-044",
+      "kind": "held-out",
+      "problems": [
+        "C6"
+      ],
+      "placed": [
+        "C6",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-045",
+      "kind": "look-alike",
+      "problems": [
+        "N3"
+      ],
+      "placed": [
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-046",
+      "kind": "single",
+      "problems": [
+        "B1"
+      ],
+      "placed": [
+        "B1",
+        "N2",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-047",
+      "kind": "pair",
+      "problems": [
+        "A1",
+        "B5"
+      ],
+      "placed": [
+        "A1",
+        "B5",
+        "N2",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-048",
+      "kind": "look-alike",
+      "problems": [
+        "N5"
+      ],
+      "placed": [
+        "N5",
+        "N6",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-049",
+      "kind": "held-out",
+      "problems": [
+        "A5"
+      ],
+      "placed": [
+        "A5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-050",
+      "kind": "single",
+      "problems": [
+        "C5"
+      ],
+      "placed": [
+        "C5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-051",
+      "kind": "look-alike",
+      "problems": [
+        "N1"
+      ],
+      "placed": [
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-052",
+      "kind": "pair",
+      "problems": [
+        "C2",
+        "B1"
+      ],
+      "placed": [
+        "C2",
+        "B1",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-053",
+      "kind": "look-alike",
+      "problems": [
+        "N4"
+      ],
+      "placed": [
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-054",
+      "kind": "held-out",
+      "problems": [
+        "A5"
+      ],
+      "placed": [
+        "A5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-055",
+      "kind": "single",
+      "problems": [
+        "A4"
+      ],
+      "placed": [
+        "A4",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-056",
+      "kind": "pair",
+      "problems": [
+        "C5",
+        "B1"
+      ],
+      "placed": [
+        "C5",
+        "B1",
+        "N6",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-057",
+      "kind": "pair",
+      "problems": [
+        "B4",
+        "A2"
+      ],
+      "placed": [
+        "B4",
+        "A2",
+        "N1",
+        "N4"
+      ],
+      "draws": 2,
+      "drawn_again_because": [
+        "draw 1: B4 on NWT-AC-005: jammed, and no 120 s without a session on its charger within 900 s of the symptom: its Reset could not be tried"
+      ]
+    },
+    {
+      "name": "test-058",
+      "kind": "held-out",
+      "problems": [
+        "A5"
+      ],
+      "placed": [
+        "A5",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-059",
+      "kind": "held-out",
+      "problems": [
+        "A5"
+      ],
+      "placed": [
+        "A5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-060",
+      "kind": "held-out",
+      "problems": [
+        "C6"
+      ],
+      "placed": [
+        "C6",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-061",
+      "kind": "held-out",
+      "problems": [
+        "C6"
+      ],
+      "placed": [
+        "C6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-062",
+      "kind": "pair",
+      "problems": [
+        "C1",
+        "B3"
+      ],
+      "placed": [
+        "C1",
+        "B3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-063",
+      "kind": "single",
+      "problems": [
+        "B2"
+      ],
+      "placed": [
+        "B2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-064",
+      "kind": "held-out",
+      "problems": [
+        "C6"
+      ],
+      "placed": [
+        "C6",
+        "N6",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-065",
+      "kind": "pair",
+      "problems": [
+        "C3",
+        "B2"
+      ],
+      "placed": [
+        "C3",
+        "B2",
+        "N5"
+      ],
+      "draws": 2,
+      "drawn_again_because": [
+        "draw 1: C3 on AMP-DC-006: not raised within 600 s of its symptom (raised: None)"
+      ]
+    },
+    {
+      "name": "test-066",
+      "kind": "held-out",
+      "problems": [
+        "A5"
+      ],
+      "placed": [
+        "A5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-067",
+      "kind": "single",
+      "problems": [
+        "B3"
+      ],
+      "placed": [
+        "B3",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-068",
+      "kind": "single",
+      "problems": [
+        "A1"
+      ],
+      "placed": [
+        "A1",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-069",
+      "kind": "pair",
+      "problems": [
+        "C2",
+        "A2"
+      ],
+      "placed": [
+        "C2",
+        "A2",
+        "N1",
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-070",
+      "kind": "single",
+      "problems": [
+        "C3"
+      ],
+      "placed": [
+        "C3",
+        "N4",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-071",
+      "kind": "held-out",
+      "problems": [
+        "C6"
+      ],
+      "placed": [
+        "C6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-072",
+      "kind": "look-alike",
+      "problems": [
+        "N3"
+      ],
+      "placed": [
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-073",
+      "kind": "look-alike",
+      "problems": [
+        "N6"
+      ],
+      "placed": [
+        "N6",
+        "N2",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-074",
+      "kind": "look-alike",
+      "problems": [
+        "N6"
+      ],
+      "placed": [
+        "N6",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-075",
+      "kind": "look-alike",
+      "problems": [
+        "N1"
+      ],
+      "placed": [
+        "N1",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-076",
+      "kind": "single",
+      "problems": [
+        "B5"
+      ],
+      "placed": [
+        "B5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-077",
+      "kind": "pair",
+      "problems": [
+        "A2",
+        "B2"
+      ],
+      "placed": [
+        "A2",
+        "B2",
+        "N5",
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-078",
+      "kind": "look-alike",
+      "problems": [
+        "N2"
+      ],
+      "placed": [
+        "N2",
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-079",
+      "kind": "single",
+      "problems": [
+        "A2"
+      ],
+      "placed": [
+        "A2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-080",
+      "kind": "look-alike",
+      "problems": [
+        "N5"
+      ],
+      "placed": [
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-081",
+      "kind": "single",
+      "problems": [
+        "A2"
+      ],
+      "placed": [
+        "A2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-082",
+      "kind": "pair",
+      "problems": [
+        "C4",
+        "B3"
+      ],
+      "placed": [
+        "C4",
+        "B3",
+        "N2",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-083",
+      "kind": "pair",
+      "problems": [
+        "C5",
+        "C2"
+      ],
+      "placed": [
+        "C5",
+        "C2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-084",
+      "kind": "look-alike",
+      "problems": [
+        "N2"
+      ],
+      "placed": [
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-085",
+      "kind": "look-alike",
+      "problems": [
+        "N2"
+      ],
+      "placed": [
+        "N2",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-086",
+      "kind": "single",
+      "problems": [
+        "C2"
+      ],
+      "placed": [
+        "C2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-087",
+      "kind": "pair",
+      "problems": [
+        "C2",
+        "B1"
+      ],
+      "placed": [
+        "C2",
+        "B1",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-088",
+      "kind": "look-alike",
+      "problems": [
+        "N1"
+      ],
+      "placed": [
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-089",
+      "kind": "single",
+      "problems": [
+        "C3"
+      ],
+      "placed": [
+        "C3",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-090",
+      "kind": "single",
+      "problems": [
+        "A1"
+      ],
+      "placed": [
+        "A1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-091",
+      "kind": "single",
+      "problems": [
+        "B1"
+      ],
+      "placed": [
+        "B1",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-092",
+      "kind": "single",
+      "problems": [
+        "C3"
+      ],
+      "placed": [
+        "C3",
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-093",
+      "kind": "single",
+      "problems": [
+        "B7"
+      ],
+      "placed": [
+        "B7"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-094",
+      "kind": "pair",
+      "problems": [
+        "B2",
+        "A1"
+      ],
+      "placed": [
+        "B2",
+        "A1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-095",
+      "kind": "single",
+      "problems": [
+        "B7"
+      ],
+      "placed": [
+        "B7"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-096",
+      "kind": "look-alike",
+      "problems": [
+        "N5"
+      ],
+      "placed": [
+        "N5",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-097",
+      "kind": "single",
+      "problems": [
+        "B2"
+      ],
+      "placed": [
+        "B2",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-098",
+      "kind": "look-alike",
+      "problems": [
+        "N4"
+      ],
+      "placed": [
+        "N4",
+        "N6",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-099",
+      "kind": "single",
+      "problems": [
+        "A2"
+      ],
+      "placed": [
+        "A2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-100",
+      "kind": "single",
+      "problems": [
+        "C4"
+      ],
+      "placed": [
+        "C4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-101",
+      "kind": "single",
+      "problems": [
+        "B5"
+      ],
+      "placed": [
+        "B5",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-102",
+      "kind": "look-alike",
+      "problems": [
+        "N5"
+      ],
+      "placed": [
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-103",
+      "kind": "held-out",
+      "problems": [
+        "A5"
+      ],
+      "placed": [
+        "A5",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-104",
+      "kind": "pair",
+      "problems": [
+        "B1",
+        "C1"
+      ],
+      "placed": [
+        "B1",
+        "C1",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-105",
+      "kind": "single",
+      "problems": [
+        "A1"
+      ],
+      "placed": [
+        "A1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-106",
+      "kind": "pair",
+      "problems": [
+        "C2",
+        "B7"
+      ],
+      "placed": [
+        "C2",
+        "B7",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-107",
+      "kind": "look-alike",
+      "problems": [
+        "N5"
+      ],
+      "placed": [
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-108",
+      "kind": "single",
+      "problems": [
+        "B5"
+      ],
+      "placed": [
+        "B5",
+        "N6",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-109",
+      "kind": "pair",
+      "problems": [
+        "C5",
+        "B7"
+      ],
+      "placed": [
+        "C5",
+        "B7"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-110",
+      "kind": "look-alike",
+      "problems": [
+        "N4"
+      ],
+      "placed": [
+        "N4",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-111",
+      "kind": "single",
+      "problems": [
+        "C2"
+      ],
+      "placed": [
+        "C2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-112",
+      "kind": "single",
+      "problems": [
+        "A4"
+      ],
+      "placed": [
+        "A4",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-113",
+      "kind": "held-out",
+      "problems": [
+        "A5"
+      ],
+      "placed": [
+        "A5",
+        "N2",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-114",
+      "kind": "look-alike",
+      "problems": [
+        "N6"
+      ],
+      "placed": [
+        "N6",
+        "N1",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-115",
+      "kind": "pair",
+      "problems": [
+        "A1",
+        "C1"
+      ],
+      "placed": [
+        "A1",
+        "C1",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-116",
+      "kind": "held-out",
+      "problems": [
+        "C6"
+      ],
+      "placed": [
+        "C6",
+        "N1",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-117",
+      "kind": "pair",
+      "problems": [
+        "C5",
+        "B4"
+      ],
+      "placed": [
+        "C5",
+        "B4",
+        "N2",
+        "N4"
+      ],
+      "draws": 4,
+      "drawn_again_because": [
+        "draw 1: B4 on NWT-AC-009: jammed, and no 120 s without a session on its charger within 900 s of the symptom: its Reset could not be tried",
+        "draw 2: B4 on VTX-AC-021: jammed, and no 120 s without a session on its charger within 900 s of the symptom: its Reset could not be tried",
+        "draw 3: B4 on VTX-AC-015: jammed, and no 120 s without a session on its charger within 900 s of the symptom: its Reset could not be tried"
+      ]
+    },
+    {
+      "name": "test-118",
+      "kind": "pair",
+      "problems": [
+        "B3",
+        "A2"
+      ],
+      "placed": [
+        "B3",
+        "A2",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-119",
+      "kind": "single",
+      "problems": [
+        "B4"
+      ],
+      "placed": [
+        "B4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-120",
+      "kind": "look-alike",
+      "problems": [
+        "N2"
+      ],
+      "placed": [
+        "N2",
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-121",
+      "kind": "pair",
+      "problems": [
+        "C3",
+        "B2"
+      ],
+      "placed": [
+        "C3",
+        "B2",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-122",
+      "kind": "single",
+      "problems": [
+        "A1"
+      ],
+      "placed": [
+        "A1",
+        "N3",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-123",
+      "kind": "single",
+      "problems": [
+        "B3"
+      ],
+      "placed": [
+        "B3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-124",
+      "kind": "single",
+      "problems": [
+        "C5"
+      ],
+      "placed": [
+        "C5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-125",
+      "kind": "single",
+      "problems": [
+        "C2"
+      ],
+      "placed": [
+        "C2",
+        "N5",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-126",
+      "kind": "single",
+      "problems": [
+        "B4"
+      ],
+      "placed": [
+        "B4",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-127",
+      "kind": "held-out",
+      "problems": [
+        "C6"
+      ],
+      "placed": [
+        "C6",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-128",
+      "kind": "single",
+      "problems": [
+        "B1"
+      ],
+      "placed": [
+        "B1",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-129",
+      "kind": "single",
+      "problems": [
+        "A4"
+      ],
+      "placed": [
+        "A4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-130",
+      "kind": "pair",
+      "problems": [
+        "B3",
+        "C5"
+      ],
+      "placed": [
+        "B3",
+        "C5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-131",
+      "kind": "pair",
+      "problems": [
+        "C3",
+        "B5"
+      ],
+      "placed": [
+        "C3",
+        "B5",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-132",
+      "kind": "look-alike",
+      "problems": [
+        "N1"
+      ],
+      "placed": [
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-133",
+      "kind": "held-out",
+      "problems": [
+        "A5"
+      ],
+      "placed": [
+        "A5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-134",
+      "kind": "look-alike",
+      "problems": [
+        "N4"
+      ],
+      "placed": [
+        "N4",
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-135",
+      "kind": "single",
+      "problems": [
+        "C5"
+      ],
+      "placed": [
+        "C5",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-136",
+      "kind": "look-alike",
+      "problems": [
+        "N5"
+      ],
+      "placed": [
+        "N5",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-137",
+      "kind": "single",
+      "problems": [
+        "C5"
+      ],
+      "placed": [
+        "C5",
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-138",
+      "kind": "single",
+      "problems": [
+        "B3"
+      ],
+      "placed": [
+        "B3",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-139",
+      "kind": "single",
+      "problems": [
+        "C4"
+      ],
+      "placed": [
+        "C4",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-140",
+      "kind": "pair",
+      "problems": [
+        "C5",
+        "B5"
+      ],
+      "placed": [
+        "C5",
+        "B5",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-141",
+      "kind": "pair",
+      "problems": [
+        "C1",
+        "B3"
+      ],
+      "placed": [
+        "C1",
+        "B3",
+        "N3",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-142",
+      "kind": "look-alike",
+      "problems": [
+        "N3"
+      ],
+      "placed": [
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-143",
+      "kind": "look-alike",
+      "problems": [
+        "N6"
+      ],
+      "placed": [
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-144",
+      "kind": "single",
+      "problems": [
+        "B1"
+      ],
+      "placed": [
+        "B1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-145",
+      "kind": "single",
+      "problems": [
+        "C3"
+      ],
+      "placed": [
+        "C3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-146",
+      "kind": "held-out",
+      "problems": [
+        "A5"
+      ],
+      "placed": [
+        "A5",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-147",
+      "kind": "held-out",
+      "problems": [
+        "C6"
+      ],
+      "placed": [
+        "C6",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-148",
+      "kind": "pair",
+      "problems": [
+        "C1",
+        "B2"
+      ],
+      "placed": [
+        "C1",
+        "B2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-149",
+      "kind": "look-alike",
+      "problems": [
+        "N1"
+      ],
+      "placed": [
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-150",
+      "kind": "pair",
+      "problems": [
+        "A2",
+        "C1"
+      ],
+      "placed": [
+        "A2",
+        "C1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-151",
+      "kind": "single",
+      "problems": [
+        "C4"
+      ],
+      "placed": [
+        "C4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-152",
+      "kind": "single",
+      "problems": [
+        "B5"
+      ],
+      "placed": [
+        "B5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-153",
+      "kind": "single",
+      "problems": [
+        "B5"
+      ],
+      "placed": [
+        "B5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-154",
+      "kind": "pair",
+      "problems": [
+        "B3",
+        "C3"
+      ],
+      "placed": [
+        "B3",
+        "C3",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-155",
+      "kind": "look-alike",
+      "problems": [
+        "N4"
+      ],
+      "placed": [
+        "N4",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-156",
+      "kind": "look-alike",
+      "problems": [
+        "N2"
+      ],
+      "placed": [
+        "N2",
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-157",
+      "kind": "single",
+      "problems": [
+        "B2"
+      ],
+      "placed": [
+        "B2",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-158",
+      "kind": "single",
+      "problems": [
+        "C2"
+      ],
+      "placed": [
+        "C2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-159",
+      "kind": "look-alike",
+      "problems": [
+        "N3"
+      ],
+      "placed": [
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-160",
+      "kind": "pair",
+      "problems": [
+        "B2",
+        "C5"
+      ],
+      "placed": [
+        "B2",
+        "C5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-161",
+      "kind": "pair",
+      "problems": [
+        "B2",
+        "A2"
+      ],
+      "placed": [
+        "B2",
+        "A2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-162",
+      "kind": "look-alike",
+      "problems": [
+        "N2"
+      ],
+      "placed": [
+        "N2",
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-163",
+      "kind": "held-out",
+      "problems": [
+        "C6"
+      ],
+      "placed": [
+        "C6",
+        "N6",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-164",
+      "kind": "look-alike",
+      "problems": [
+        "N4"
+      ],
+      "placed": [
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-165",
+      "kind": "pair",
+      "problems": [
+        "C5",
+        "B7"
+      ],
+      "placed": [
+        "C5",
+        "B7"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-166",
+      "kind": "single",
+      "problems": [
+        "C5"
+      ],
+      "placed": [
+        "C5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-167",
+      "kind": "single",
+      "problems": [
+        "B7"
+      ],
+      "placed": [
+        "B7"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-168",
+      "kind": "look-alike",
+      "problems": [
+        "N6"
+      ],
+      "placed": [
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-169",
+      "kind": "held-out",
+      "problems": [
+        "A5"
+      ],
+      "placed": [
+        "A5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-170",
+      "kind": "single",
+      "problems": [
+        "B4"
+      ],
+      "placed": [
+        "B4",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-171",
+      "kind": "pair",
+      "problems": [
+        "B7",
+        "A2"
+      ],
+      "placed": [
+        "B7",
+        "A2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-172",
+      "kind": "pair",
+      "problems": [
+        "C5",
+        "A1"
+      ],
+      "placed": [
+        "C5",
+        "A1",
+        "N4",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-173",
+      "kind": "held-out",
+      "problems": [
+        "C6"
+      ],
+      "placed": [
+        "C6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-174",
+      "kind": "pair",
+      "problems": [
+        "B2",
+        "C1"
+      ],
+      "placed": [
+        "B2",
+        "C1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-175",
+      "kind": "single",
+      "problems": [
+        "B4"
+      ],
+      "placed": [
+        "B4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-176",
+      "kind": "single",
+      "problems": [
+        "B2"
+      ],
+      "placed": [
+        "B2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-177",
+      "kind": "pair",
+      "problems": [
+        "B1",
+        "C5"
+      ],
+      "placed": [
+        "B1",
+        "C5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-178",
+      "kind": "pair",
+      "problems": [
+        "B5",
+        "C5"
+      ],
+      "placed": [
+        "B5",
+        "C5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-179",
+      "kind": "held-out",
+      "problems": [
+        "A5"
+      ],
+      "placed": [
+        "A5",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-180",
+      "kind": "held-out",
+      "problems": [
+        "A5"
+      ],
+      "placed": [
+        "A5",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-181",
+      "kind": "single",
+      "problems": [
+        "C5"
+      ],
+      "placed": [
+        "C5",
+        "N5",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-182",
+      "kind": "single",
+      "problems": [
+        "B7"
+      ],
+      "placed": [
+        "B7",
+        "N1",
+        "N1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-183",
+      "kind": "look-alike",
+      "problems": [
+        "N2"
+      ],
+      "placed": [
+        "N2",
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-184",
+      "kind": "single",
+      "problems": [
+        "C4"
+      ],
+      "placed": [
+        "C4",
+        "N4",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-185",
+      "kind": "single",
+      "problems": [
+        "B2"
+      ],
+      "placed": [
+        "B2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-186",
+      "kind": "pair",
+      "problems": [
+        "C1",
+        "B3"
+      ],
+      "placed": [
+        "C1",
+        "B3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-187",
+      "kind": "single",
+      "problems": [
+        "C1"
+      ],
+      "placed": [
+        "C1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-188",
+      "kind": "look-alike",
+      "problems": [
+        "N4"
+      ],
+      "placed": [
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-189",
+      "kind": "look-alike",
+      "problems": [
+        "N6"
+      ],
+      "placed": [
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-190",
+      "kind": "pair",
+      "problems": [
+        "B7",
+        "C3"
+      ],
+      "placed": [
+        "B7",
+        "C3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-191",
+      "kind": "single",
+      "problems": [
+        "A1"
+      ],
+      "placed": [
+        "A1",
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-192",
+      "kind": "single",
+      "problems": [
+        "A4"
+      ],
+      "placed": [
+        "A4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-193",
+      "kind": "pair",
+      "problems": [
+        "B1",
+        "A1"
+      ],
+      "placed": [
+        "B1",
+        "A1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-194",
+      "kind": "single",
+      "problems": [
+        "C2"
+      ],
+      "placed": [
+        "C2",
+        "N6",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-195",
+      "kind": "held-out",
+      "problems": [
+        "A5"
+      ],
+      "placed": [
+        "A5",
+        "N6"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-196",
+      "kind": "single",
+      "problems": [
+        "C1"
+      ],
+      "placed": [
+        "C1"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-197",
+      "kind": "look-alike",
+      "problems": [
+        "N3"
+      ],
+      "placed": [
+        "N3"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-198",
+      "kind": "single",
+      "problems": [
+        "B4"
+      ],
+      "placed": [
+        "B4",
+        "N2"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-199",
+      "kind": "pair",
+      "problems": [
+        "B3",
+        "C3"
+      ],
+      "placed": [
+        "B3",
+        "C3",
+        "N4"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    },
+    {
+      "name": "test-200",
+      "kind": "look-alike",
+      "problems": [
+        "N5"
+      ],
+      "placed": [
+        "N5"
+      ],
+      "draws": 1,
+      "drawn_again_because": []
+    }
+  ]
+}

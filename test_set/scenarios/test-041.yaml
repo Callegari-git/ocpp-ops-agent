@@ -1,0 +1,8 @@
+# Generated: python -m ocpp_ops.eval.generator (set seed 206817139649511559).
+# Ground truth: which problem is on which charger. Never shown to the agent.
+name: test-041
+seed: 1839359348
+fleet: ../../fleet.yaml
+kind: held-out
+faults:
+- {fault: A5, charger: VTX-AC-021, at: 912}
