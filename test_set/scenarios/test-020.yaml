@@ -1,0 +1,14 @@
+# Generated: python -m ocpp_ops.eval.generator (set seed 206817139649511559).
+# Ground truth: which problem is on which charger. Never shown to the agent.
+name: test-020
+seed: 363697509
+fleet: ../../fleet.yaml
+kind: pair
+faults:
+- {fault: C4, charger: VTX-AC-012, at: 546}
+- {fault: B2, charger: VTX-AC-012, at: 1130, connector: 1}
+- fault: N3
+  charger: AMP-DC-006
+  at: 196
+  connector: 1
+  params: {id_tag: TAG-0007}

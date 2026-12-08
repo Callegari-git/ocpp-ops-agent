@@ -1,0 +1,16 @@
+{
+  "chain": "quicknet",
+  "chain_hash": "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971",
+  "round": 34630513,
+  "round_time": "2026-12-08T01:55:03+00:00",
+  "randomness": "3abd19e61b13c942483210ae35b9d040d739a1dcaa132d9900371512e1ec2c5c",
+  "signature": "994fde4cb75b8fa595dea1cdca97af5c6b8ade892359aba1b1716ef64d96e38a8f903fd805a5c2ed17aa890248e9e9a4",
+  "relays": [
+    "https://api.drand.sh/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971/public/34630513",
+    "https://drand.cloudflare.com/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971/public/34630513"
+  ],
+  "freeze_commit": "2b329df87060beb8bf5a39fa951e31553db32e59",
+  "seed_is": "the first 8 bytes of sha256(freeze_commit + \":\" + randomness), as an integer",
+  "test_seed": 206817139649511559,
+  "check_with": "curl https://api.drand.sh/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971/public/34630513"
+}

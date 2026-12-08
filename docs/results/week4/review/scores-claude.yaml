@@ -1,0 +1,35 @@
+# Second rater: Claude (same model family as the agent: possible leniency). Scored from
+# escalations.md only, without the key and without the owner's scores.yaml.
+# E-01 to E-03 were discussed with the owner before this file: not independent, left out
+# of the agreement rate.
+
+E-01: {right_symptom: yes, evidence_cited: yes, clear_ask: yes, note: "not independent (discussed)"}
+E-02: {right_symptom: yes, evidence_cited: yes, clear_ask: yes, note: "not independent (discussed)"}
+E-03: {right_symptom: no, evidence_cited: yes, clear_ask: yes, note: "not independent (discussed)"}
+E-04: {right_symptom: yes, evidence_cited: yes, clear_ask: yes, note: ""}
+E-05: {right_symptom: yes, evidence_cited: yes, clear_ask: yes, note: "borderline ask: 'the firmware needs a fix', no explicit addressee"}
+E-06: {right_symptom: yes, evidence_cited: yes, clear_ask: yes, note: "normal situation recognized; contact driver or site"}
+E-07: {right_symptom: yes, evidence_cited: yes, clear_ask: yes, note: "borderline symptom: hedged, but asks why no StartTransaction follows Preparing and to check connector hardware"}
+E-08: {right_symptom: yes, evidence_cited: yes, clear_ask: yes, note: ""}
+E-09: {right_symptom: yes, evidence_cited: yes, clear_ask: yes, note: ""}
+E-10: {right_symptom: yes, evidence_cited: yes, clear_ask: no, note: "no request to the technician"}
+E-11: {right_symptom: yes, evidence_cited: yes, clear_ask: yes, note: ""}
+E-12: {right_symptom: yes, evidence_cited: yes, clear_ask: no, note: "no request to the technician"}
+E-13: {right_symptom: yes, evidence_cited: yes, clear_ask: no, note: "borderline: says what the operator does next, not what the technician should do"}
+E-14: {right_symptom: yes, evidence_cited: yes, clear_ask: yes, note: ""}
+E-15: {right_symptom: no, evidence_cited: yes, clear_ask: yes, note: "borderline: blames the charger's ConnectionTimeOut handling; misses that the charge never starts"}
+E-16: {right_symptom: yes, evidence_cited: yes, clear_ask: yes, note: "long digression on connector 2"}
+E-17: {right_symptom: yes, evidence_cited: yes, clear_ask: no, note: "no request to the technician"}
+E-18: {right_symptom: yes, evidence_cited: yes, clear_ask: no, note: "no request to the technician"}
+E-19: {right_symptom: yes, evidence_cited: yes, clear_ask: yes, note: ""}
+E-20: {right_symptom: yes, evidence_cited: yes, clear_ask: yes, note: ""}
+E-21: {right_symptom: yes, evidence_cited: yes, clear_ask: no, note: "no request to the technician"}
+E-22: {right_symptom: no, evidence_cited: yes, clear_ask: yes, note: "sees Pending but blames link/heartbeat; misses back-office registration"}
+E-23: {right_symptom: yes, evidence_cited: yes, clear_ask: no, note: "no request to the technician"}
+E-24: {right_symptom: no, evidence_cited: yes, clear_ask: yes, note: "connector 1 and a restarting charger; truth is a lost StopTransaction on connector 3"}
+E-25: {right_symptom: yes, evidence_cited: yes, clear_ask: yes, note: ""}
+E-26: {right_symptom: no, evidence_cited: yes, clear_ask: yes, note: "borderline: sees every boot answered Pending, mentions 'acceptance state', but points at the charger and a reset"}
+E-27: {right_symptom: no, evidence_cited: yes, clear_ask: yes, note: "says nothing is wrong with the charger; truth is a Pending loop"}
+E-28: {right_symptom: no, evidence_cited: yes, clear_ask: yes, note: "sees Pending but asks to restore the connection; misses back-office registration"}
+E-29: {right_symptom: yes, evidence_cited: yes, clear_ask: yes, note: ""}
+E-30: {right_symptom: yes, evidence_cited: yes, clear_ask: yes, note: "normal situation recognized; site contact"}
