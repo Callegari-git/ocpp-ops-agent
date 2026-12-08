@@ -2,7 +2,7 @@
 
 OCPP operations agent: an open-source simulator of an OCPP 1.6J charging-station fleet that injects realistic faults, plus an AI agent that diagnoses, verifies and fixes them under guardrails, benchmarked against a rule-based script.
 
-Plan, current status and past decisions: @ROADMAP.md
+Plan and current status: @ROADMAP.md. Past decisions: `docs/adr/` (the ones an engineer reading the code needs, index in `docs/adr/README.md`) and `docs/decisions-log.md` (the full history).
 Read the current week's section before starting any task.
 
 ## Commands
@@ -67,7 +67,7 @@ logs/         # JSONL message logs (git-ignored)
 - Before coding a task that involves a design decision, give a short plan and wait for my OK. A clear task: code it, then report.
 - Explain non-obvious code you write, briefly.
 - If a request conflicts with the roadmap or the rules above, say so instead of silently doing it.
-- **At the end of each session:** tick completed boxes in `ROADMAP.md`, add any new decision to its "Decisions log" with the reason, and note open questions.
+- **At the end of each session:** tick completed boxes in `ROADMAP.md`, add any new decision with its reason at the end of `docs/decisions-log.md` (a decision an engineer reading the code would need also gets an ADR in `docs/adr/`), and note open questions.
 
 ## Speed rules (2026-12-01)
 

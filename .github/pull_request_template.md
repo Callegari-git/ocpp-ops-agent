@@ -15,5 +15,5 @@
 ## Checklist
 
 - [ ] `make test` and `make lint` pass
-- [ ] `ROADMAP.md` updated if a decision changed (decisions log, open questions)
+- [ ] If a decision changed: added to `docs/decisions-log.md` (and an ADR in `docs/adr/` if an engineer reading the code needs it); open questions updated in `ROADMAP.md`
 - [ ] No secret (API key, `.env`) and nothing from TotalEnergies (data, config, logs, code)
